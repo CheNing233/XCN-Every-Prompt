@@ -1,0 +1,1746 @@
+import * as React from "react";
+import {
+  Check,
+  Download,
+  ImagePlus,
+  Pencil,
+  Plus,
+  Save,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import {
+  showToast,
+  xcnApi,
+  type AssembledOutput,
+  type AttachmentMeta,
+  type ChatMessage,
+  type ChatSession,
+  type ChatTurn,
+  type FinalOutputSnapshotEntry,
+  type InputBinding,
+  type LifecycleStatus,
+  type LlmModelInfo,
+  type OutputSpec,
+  type ProcessorSpecInfo,
+  type SkillItem,
+  type SnapshotMode,
+  type TaggerModelInfo,
+  type XcnConfig,
+} from "@/lib/api";
+import {
+  applyHighlightSnippetToOutputs,
+  collectExcerptReferencedMessageIds,
+  createImageOutput,
+  createOutputFromMessage,
+  createSnippetAssemblyItem,
+  createStringOutput,
+  exportImageToOutputs,
+  resolveSessionOutputs,
+  resolveTargetStringOutput,
+  toggleMessageInStringOutput,
+} from "@/lib/assembly";
+import { buildMsgToken } from "@/lib/jinja-tokens";
+import { resolveProcessorMeta, type ProcessorItem } from "@/lib/processor-catalog";
+import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useXcnAssistantRuntime";
+import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
+import { PromptComposer, type StudioTabId } from "@/components/composer/PromptComposer";
+import { OutputPatchbay } from "@/components/assembly/OutputPatchbay";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import type { CanvasPortInfo, ComposerStateData, NodeBinding } from "./StudioDialog";
+
+export interface PendingComposerInsert {
+  seq: number;
+  text: string;
+  mode: "append" | "replace";
+}
+
+export interface ComposeTabProps {
+  active: boolean;
+  portalContainer?: HTMLElement | null;
+  binding: NodeBinding | null;
+  openTick: number;
+  config: XcnConfig | null;
+  skills: SkillItem[];
+  llmModels: LlmModelInfo[];
+  taggerModels: TaggerModelInfo[];
+  processors?: ProcessorSpecInfo[];
+  pendingInsert: PendingComposerInsert | null;
+  onConsumePendingInsert: (seq: number) => void;
+  onSwitchTab: (tab: StudioTabId) => void;
+  onLifecycleUpdate?: (lifecycle: LifecycleStatus) => void;
+  onMetaChanged?: () => void;
+}
+
+function readAssembledPrompt(a?: AssembledOutput | null): string {
+  if (!a) return "";
+  if (typeof a.prompt === "string") return a.prompt;
+  if (typeof a.final_prompt === "string") return a.final_prompt;
+  return "";
+}
+
+function readAssembledNegative(a?: AssembledOutput | null): string {
+  if (!a) return "";
+  if (typeof a.negative === "string") return a.negative;
+  if (typeof a.negative_prompt === "string") return a.negative_prompt;
+  return "";
+}
+
+function readAssembledRaw(a?: AssembledOutput | null): string {
+  if (!a) return "";
+  if (typeof a.raw_prompt === "string") return a.raw_prompt;
+  if (typeof a.core_text === "string") return a.core_text;
+  return "";
+}
+
+function buildCachedOutputEntries(a?: AssembledOutput | null): FinalOutputSnapshotEntry[] | undefined {
+  if (!a || !Array.isArray(a.outputs) || a.outputs.length === 0) return undefined;
+  return a.outputs.map((o) =>
+    o.kind === "image"
+      ? { id: o.id, name: o.name, kind: "image" as const, unbound_final_only: true }
+      : { id: o.id, name: o.name, kind: "string" as const, value: String(o.value || "") }
+  );
+}
+
+const DEFAULT_SESSION: ChatSession = {
+  id: "default",
+  title: "默认会话",
+  join_mode: "newline",
+  append_latest: false,
+  assembly_items: [],
+  outputs: [{ id: "out_prompt", name: "prompt", kind: "string", items: [] }],
+  created_at: 0,
+  updated_at: 0,
+};
+
+export const ComposeTab: React.FC<ComposeTabProps> = ({
+  active,
+  portalContainer,
+  binding,
+  openTick,
+  config,
+  skills,
+  llmModels,
+  taggerModels,
+  processors,
+  pendingInsert,
+  onConsumePendingInsert,
+  onSwitchTab,
+  onLifecycleUpdate,
+  onMetaChanged,
+}) => {
+  const profiles = config?.llm?.profiles;
+  const taggerRoles = config?.tagger?.roles;
+  const allowUnmanagedLocalModels = config?.roles?.allow_unmanaged_local_models;
+  const disabledFnIds = config?.roles?.disabled_fn_ids;
+  const catalogSources = React.useMemo(
+    () => ({ profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds }),
+    [profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds]
+  );
+
+  const initial = binding?.getState();
+  const [prompt, setPrompt] = React.useState<string>(initial?.prompt || "");
+  const [engine, setEngine] = React.useState<string>(String(initial?.engine || "template"));
+  const [composerState, setComposerState] = React.useState<ComposerStateData>(() => {
+    const raw = initial?.composer_state || {};
+    const pureFinal = Boolean(
+      raw.snapshot_mode === "final_only" && !String(raw.session_id || "").trim() && raw.final_snapshot
+    );
+    return pureFinal ? raw : { session_id: "default", snapshot_mode: "session", use_context: true, ...raw };
+  });
+
+  const [sessionsList, setSessionsList] = React.useState<ChatSession[]>([]);
+  const [activeSession, setActiveSession] = React.useState<ChatSession>(DEFAULT_SESSION);
+  const [activeMessages, setActiveMessages] = React.useState<ChatMessage[]>([]);
+  const [activeTurns, setActiveTurns] = React.useState<ChatTurn[]>([]);
+  const [sessionImages, setSessionImages] = React.useState<AttachmentMeta[]>([]);
+  const [assembled, setAssembled] = React.useState<AssembledOutput | null>(initial?.assembled || null);
+  const [activeOutputId, setActiveOutputId] = React.useState<string>("out_prompt");
+  const [canvasPorts, setCanvasPorts] = React.useState<CanvasPortInfo[]>(() =>
+    binding?.getCanvasPorts?.() || []
+  );
+  const [highlightedMessageId, setHighlightedMessageId] = React.useState<number | null>(null);
+  const [secondaryEngines, setSecondaryEngines] = React.useState<string[]>([]);
+  const [primaryDismissed, setPrimaryDismissed] = React.useState<boolean>(false);
+  const [isRunning, setIsRunning] = React.useState(false);
+
+  // Rename, Delete-Session & Save-to-Library overlays
+  const [renameOpen, setRenameOpen] = React.useState(false);
+  const [renameTitle, setRenameTitle] = React.useState("");
+  const [deleteSessionOpen, setDeleteSessionOpen] = React.useState(false);
+  const [deletingSession, setDeletingSession] = React.useState(false);
+  const [saveLibOpen, setSaveLibOpen] = React.useState(false);
+  const [saveLibTitle, setSaveLibTitle] = React.useState("");
+
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const handoffImportRef = React.useRef<HTMLInputElement | null>(null);
+  const isPureFinalMode = Boolean(
+    composerState.snapshot_mode === "final_only" &&
+      !String(composerState.session_id || "").trim() &&
+      composerState.final_snapshot
+  );
+  const snapshotMode: SnapshotMode = composerState.snapshot_mode === "final_only" ? "final_only" : "session";
+  const activeSid = isPureFinalMode ? "" : String(composerState.session_id || activeSession.id || "default");
+
+  const activeSidRef = React.useRef<string>(activeSid);
+  activeSidRef.current = activeSid;
+  const promptRef = React.useRef<string>(prompt);
+  promptRef.current = prompt;
+  const composerStateRef = React.useRef<ComposerStateData>(composerState);
+  composerStateRef.current = composerState;
+  const sessionGenRef = React.useRef<number>(0);
+  const sendingLockRef = React.useRef<boolean>(false);
+  const loadReqSeqRef = React.useRef<number>(0);
+  const deletingPortCountRef = React.useRef<number>(0);
+  const deferredReloadRef = React.useRef<string | null>(null);
+
+  const syncToNode = React.useCallback(
+    async (
+      next: {
+        prompt?: string;
+        engine?: string;
+        queue_mode?: "frozen" | "live";
+        composer_state?: ComposerStateData;
+        assembled?: AssembledOutput | null;
+      },
+      reloadNodeSess = false
+    ) => {
+      if (!binding?.setState) return;
+      const nextRawCstate = next.composer_state ?? composerState;
+      const targetIsPureFinal = Boolean(
+        nextRawCstate.snapshot_mode === "final_only" &&
+          !String(nextRawCstate.session_id || "").trim() &&
+          nextRawCstate.final_snapshot
+      );
+      if (targetIsPureFinal) {
+        // Pure final_only snapshot stays read-only until user explicitly creates/switches to an editable session
+        return;
+      }
+
+      const sid = String(next.composer_state?.session_id ?? activeSid);
+      const hasExplicitCachedSnap =
+        next.assembled === undefined &&
+        next.composer_state !== undefined &&
+        "cached_output_snapshot" in next.composer_state;
+      const asm = next.assembled !== undefined ? next.assembled : assembled;
+      const outEntries = buildCachedOutputEntries(asm);
+      const hasNonEmptyOutput = Boolean(
+        asm &&
+          (asm.mode !== "empty" ||
+            (outEntries && outEntries.length > 1) ||
+            outEntries?.some((o) => o.kind === "string" && o.value))
+      );
+      const snap = hasExplicitCachedSnap
+        ? next.composer_state?.cached_output_snapshot ?? null
+        : !hasNonEmptyOutput || !asm
+          ? null
+          : {
+              session_id: sid,
+              prompt: readAssembledPrompt(asm),
+              negative: readAssembledNegative(asm),
+              raw_prompt: readAssembledRaw(asm),
+              ...(outEntries ? { outputs: outEntries } : {}),
+            };
+      const nextCstate: ComposerStateData = {
+        ...nextRawCstate,
+        session_id: sid,
+        cached_output_snapshot: snap,
+      };
+      delete nextCstate.final_snapshot;
+      delete nextCstate.session_snapshot;
+      binding.setState({
+        ...(next.prompt !== undefined ? { prompt: next.prompt } : {}),
+        ...(next.engine !== undefined ? { engine: next.engine } : {}),
+        ...(next.queue_mode !== undefined ? { queue_mode: next.queue_mode } : {}),
+        composer_state: nextCstate,
+      });
+      await binding.syncUI?.();
+      if (reloadNodeSess) {
+        await binding.reloadSession?.(sid);
+      }
+    },
+    [binding, activeSid, assembled, composerState]
+  );
+
+  const loadSession = React.useCallback(
+    async (
+      sid: string,
+      overrideState?: ComposerStateData,
+      overridePrompt?: string
+    ): Promise<AssembledOutput | null> => {
+      if (deletingPortCountRef.current > 0) {
+        deferredReloadRef.current = sid;
+        return null;
+      }
+      const reqSeq = ++loadReqSeqRef.current;
+      try {
+        const [listRes, sessRes] = await Promise.all([
+          xcnApi.listSessions(),
+          xcnApi.getSession(sid),
+        ]);
+        if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== sid) return null;
+        const list = listRes.items || [];
+        const sess = sessRes.session || { ...DEFAULT_SESSION, id: sid };
+        const msgs = sessRes.messages || [];
+        const turns = sessRes.turns || [];
+        const images = sessRes.images || [];
+        setSessionsList(list);
+        setActiveSession(sess);
+        setActiveMessages(msgs);
+        setActiveTurns(turns);
+        setSessionImages(images);
+
+        const baseCstate = overrideState ?? composerState;
+        const cstate: ComposerStateData =
+          sess.replay_config?.privacy_mode === "final_only" && baseCstate.snapshot_mode !== "final_only"
+            ? { ...baseCstate, snapshot_mode: "final_only" }
+            : baseCstate;
+        if (cstate !== baseCstate) {
+          setComposerState(cstate);
+        }
+        const asmRes = await xcnApi.assembleSession(sid, {
+          composer_state: { ...cstate, session_id: sid },
+          draft_prompt: overridePrompt ?? prompt,
+          seed: Number(binding?.getState().seed ?? 0),
+        });
+        if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== sid) return null;
+        const nextAsm = asmRes.assembled || sessRes.assembled || null;
+        setAssembled(nextAsm);
+        const effOutputs = resolveSessionOutputs(nextAsm?.session || sess, turns, msgs);
+        const nextPorts = binding?.syncOutputPorts?.(effOutputs, {
+          sessionId: sid,
+          preserveWiredExtras: true,
+        });
+        if (nextPorts) setCanvasPorts(nextPorts);
+        if (binding?.nodeId !== undefined) {
+          void xcnApi
+            .reportSessionFocus(sid, {
+              node_id: String(binding.nodeId),
+              node_title: binding.nodeTitle || "",
+            })
+            .catch(() => {});
+        }
+        return nextAsm;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return null;
+      }
+    },
+    [binding, composerState, prompt]
+  );
+
+  // Sync from bound node whenever Studio opens, binding changes, or an async snapshot restore forks session_id
+  React.useEffect(() => {
+    let cancelled = false;
+    const syncFromBinding = async () => {
+      await binding?.waitForRestore?.();
+      if (cancelled) return;
+      const st = binding?.getState();
+      const nextPrompt = st?.prompt ?? "";
+      const nextEngine = String(st?.engine || "template");
+      const rawCstate = st?.composer_state || {};
+      const pureFinal = Boolean(
+        rawCstate.snapshot_mode === "final_only" &&
+          !String(rawCstate.session_id || "").trim() &&
+          rawCstate.final_snapshot
+      );
+      const nextCstate: ComposerStateData = pureFinal
+        ? rawCstate
+        : {
+            session_id: "default",
+            snapshot_mode: "session",
+            use_context: true,
+            ...rawCstate,
+          };
+      setPrompt(nextPrompt);
+      setEngine(nextEngine);
+      setComposerState(nextCstate);
+      if (pureFinal && rawCstate.final_snapshot) {
+        const fp = String(rawCstate.final_snapshot.prompt || "");
+        const fr =
+          rawCstate.final_snapshot.raw_prompt !== undefined &&
+          rawCstate.final_snapshot.raw_prompt !== null
+            ? String(rawCstate.final_snapshot.raw_prompt)
+            : fp;
+        setActiveMessages([]);
+        setActiveTurns([]);
+        setSessionImages([]);
+        setAssembled({
+          mode: "final_snapshot",
+          label: "纯净快照",
+          selected_turn_ids: [],
+          selected_seqs: [],
+          assembly_items: [],
+          core_text: fp,
+          final_prompt: fp,
+          negative_prompt: String(rawCstate.final_snapshot.negative || ""),
+          prompt: fp,
+          negative: String(rawCstate.final_snapshot.negative || ""),
+          raw_prompt: fr,
+        });
+        void xcnApi.listSessions().then((r) => {
+          if (!cancelled) setSessionsList(r.items || []);
+        }).catch(() => {});
+      } else {
+        const sid = String(nextCstate.session_id || "default");
+        void loadSession(sid, nextCstate, nextPrompt);
+      }
+    };
+
+    void syncFromBinding();
+
+    const unsub = binding?.subscribeState?.(() => {
+      if (cancelled) return;
+      if (binding.getCanvasPorts) {
+        setCanvasPorts(binding.getCanvasPorts());
+      }
+      const st = binding.getState();
+      const nodeSid = String(st?.composer_state?.session_id || "");
+      if (nodeSid && nodeSid !== activeSidRef.current) {
+        if (deletingPortCountRef.current > 0) {
+          deferredReloadRef.current = nodeSid;
+          return;
+        }
+        void syncFromBinding();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [binding, openTick]);
+
+  const sessionOutputs = React.useMemo(
+    () => resolveSessionOutputs(assembled?.session || activeSession, activeTurns, activeMessages),
+    [assembled?.session, activeSession, activeTurns, activeMessages]
+  );
+
+  const targetStringOutput = React.useMemo(
+    () => resolveTargetStringOutput(sessionOutputs, activeOutputId),
+    [sessionOutputs, activeOutputId]
+  );
+
+  const pinnedMessageIdsInTarget = React.useMemo(() => {
+    const ids = new Set<number>();
+    for (const item of targetStringOutput?.items || []) {
+      if (item.type === "turn") ids.add(Number(item.turn_id));
+      else if (item.type === "message") ids.add(Number(item.message_id));
+    }
+    return ids;
+  }, [targetStringOutput]);
+
+  const referencedMessageIds = React.useMemo(
+    () => collectExcerptReferencedMessageIds(sessionOutputs),
+    [sessionOutputs]
+  );
+
+  React.useEffect(() => {
+    if (!sessionOutputs.some((o) => o.id === activeOutputId)) {
+      setActiveOutputId(sessionOutputs[0]?.id || "out_prompt");
+    }
+  }, [sessionOutputs, activeOutputId]);
+
+  const assemblyItems = React.useMemo(
+    () => (targetStringOutput ? targetStringOutput.items || [] : []),
+    [targetStringOutput]
+  );
+
+  const syncEmptyDraftPreview = React.useCallback(
+    (nextPrompt: string) => {
+      const hasContentItems = assemblyItems.some((i) => i.type !== "separator");
+      if (activeMessages.length === 0 && activeTurns.length === 0 && !hasContentItems) {
+        const trimmed = nextPrompt.trim();
+        setAssembled((prev) => ({
+          ...(prev || {
+            selected_turn_ids: [],
+            selected_seqs: [],
+            assembly_items: [],
+            core_text: trimmed,
+            final_prompt: trimmed,
+            negative_prompt: "",
+          }),
+          mode: trimmed ? "draft" : "empty",
+          label: trimmed ? "草稿直出" : "空会话",
+          prompt: trimmed,
+          raw_prompt: trimmed,
+          final_prompt: trimmed,
+          negative: "",
+        }));
+      }
+    },
+    [activeMessages.length, activeTurns.length, assemblyItems]
+  );
+
+  // Apply pending insertions forwarded from Library / History / Tags / Random tabs
+  React.useEffect(() => {
+    if (!pendingInsert) return;
+    const nextPrompt =
+      pendingInsert.mode === "replace"
+        ? pendingInsert.text
+        : prompt.trim()
+        ? `${prompt.trim().replace(/,\s*$/, "")}, ${pendingInsert.text}`
+        : pendingInsert.text;
+    setPrompt(nextPrompt);
+    syncEmptyDraftPreview(nextPrompt);
+    onConsumePendingInsert(pendingInsert.seq);
+    void syncToNode({ prompt: nextPrompt }, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingInsert]);
+
+  const handlePromptChange = React.useCallback(
+    (nextPrompt: string) => {
+      setPrompt(nextPrompt);
+      syncEmptyDraftPreview(nextPrompt);
+      if (binding?.setState) {
+        binding.setState({ prompt: nextPrompt });
+        void binding.syncUI?.();
+      }
+    },
+    [binding, syncEmptyDraftPreview]
+  );
+
+  const handleEngineChange = React.useCallback(
+    (nextEngine: string, _item: ProcessorItem) => {
+      setEngine(nextEngine);
+      setSecondaryEngines((prev) => prev.filter((v) => v !== nextEngine));
+      void syncToNode({ engine: nextEngine }, false);
+    },
+    [syncToNode]
+  );
+
+  const handleAttachmentsChange = React.useCallback(
+    (nextAtts: AttachmentMeta[]) => {
+      const nextCstate = { ...composerState, attachments: nextAtts };
+      setComposerState(nextCstate);
+      void syncToNode({ composer_state: nextCstate }, false);
+    },
+    [composerState, syncToNode]
+  );
+
+  const handleUploadFiles = React.useCallback(
+    async (files: FileList | File[]) => {
+      const imgs = Array.from(files || []).filter((f) => f && f.type.startsWith("image/"));
+      if (!imgs.length) return;
+      try {
+        const nextAtts = [...(composerState.attachments || [])];
+        for (const f of imgs) {
+          const res = await xcnApi.uploadAttachmentFile(f);
+          if (res.attachment) nextAtts.push(res.attachment);
+        }
+        handleAttachmentsChange(nextAtts);
+        showToast(`已附带 ${nextAtts.length} 张参考图`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [composerState.attachments, handleAttachmentsChange]
+  );
+
+  const handlePullWiredImage = React.useCallback(async () => {
+    const fname = binding?.getState().wired_image_name;
+    if (!fname) {
+      showToast("未检测到上游图片连线", true);
+      return;
+    }
+    try {
+      const res = await xcnApi.importComfyInputImage(fname);
+      if (res.attachment) {
+        const cur = composerState.attachments || [];
+        if (!cur.some((a) => a.filename === res.attachment.filename)) {
+          handleAttachmentsChange([...cur, res.attachment]);
+        }
+        showToast(`已带入连线图: ${fname}`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [binding, composerState.attachments, handleAttachmentsChange]);
+
+  const handleSendTurn = React.useCallback(
+    async (overrideText?: string) => {
+      if (sendingLockRef.current) return;
+      sendingLockRef.current = true;
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      const st = binding?.getState();
+      const primaryCap = resolveProcessorMeta(engine, catalogSources);
+
+      let dispatchedEngines: string[];
+      if (primaryDismissed && secondaryEngines.length > 0) {
+        dispatchedEngines = [...secondaryEngines];
+      } else if (primaryCap.isSpeakOnly && secondaryEngines.length > 0) {
+        dispatchedEngines = [...secondaryEngines];
+      } else {
+        dispatchedEngines = [engine, ...secondaryEngines];
+      }
+      dispatchedEngines = Array.from(new Set(dispatchedEngines.filter(Boolean)));
+      const dispatchedCaps = dispatchedEngines.map((e) => resolveProcessorMeta(e, catalogSources));
+      const anySupportsText = dispatchedCaps.some((c) => c.supportsText);
+      const anyNeedsTaggerImg = dispatchedCaps.some((c) => c.kind === "tagger");
+
+      const textToSend = overrideText !== undefined ? overrideText : prompt;
+
+      let atts = [...(composerState.attachments || [])];
+      setIsRunning(true);
+      try {
+        if (anyNeedsTaggerImg && atts.length === 0 && st?.wired_image_name) {
+          try {
+            const imp = await xcnApi.importComfyInputImage(st.wired_image_name);
+            if (imp.attachment) atts = [imp.attachment];
+          } catch {
+            // let backend report error if missing
+          }
+        }
+
+        const explicitCtxIds =
+          Array.isArray(composerState.context_message_ids) &&
+          composerState.context_message_ids.length > 0
+            ? composerState.context_message_ids
+            : Array.isArray(composerState.context_turn_ids) &&
+              composerState.context_turn_ids.length > 0
+            ? composerState.context_turn_ids
+            : [];
+
+        const res = await xcnApi.sendMessages(reqSid, {
+          engines: dispatchedEngines,
+          engine: dispatchedEngines[0] || engine,
+          text: anySupportsText ? textToSend : "",
+          attachments: atts,
+          llm_task: st?.llm_task || "auto",
+          use_context: composerState.use_context !== false,
+          ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
+          seed: Number(st?.seed ?? 0),
+          composer_state: composerState,
+        });
+
+        const listRes = await xcnApi.listSessions().catch(() => null);
+        if (listRes?.items) setSessionsList(listRes.items);
+        if (res.lifecycle) onLifecycleUpdate?.(res.lifecycle);
+
+        if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return;
+        }
+
+        const nextMsgs = res.messages || activeMessages;
+        const nextTurns = res.turns || activeTurns;
+        const nextImages = res.images || sessionImages;
+        const nextAsm = res.assembled || assembled;
+        setActiveMessages(nextMsgs);
+        setActiveTurns(nextTurns);
+        setSessionImages(nextImages);
+        setAssembled(nextAsm);
+        if (nextAsm?.session) setActiveSession(nextAsm.session);
+
+        setSecondaryEngines([]);
+        setPrimaryDismissed(false);
+
+        const isTemplate = textToSend.includes("{{") || textToSend.includes("{%");
+        const onlySpeakOnly = dispatchedCaps.every((c) => c.isSpeakOnly);
+        const shouldClearDraft = anySupportsText && !(onlySpeakOnly && isTemplate);
+        const nextPrompt =
+          shouldClearDraft && promptRef.current === textToSend ? "" : promptRef.current;
+        const nextCstate: ComposerStateData = {
+          ...composerStateRef.current,
+          session_id: reqSid,
+          attachments: [],
+          context_turn_ids: [],
+          context_message_ids: [],
+        };
+        setPrompt(nextPrompt);
+        setComposerState(nextCstate);
+
+        await syncToNode(
+          {
+            prompt: nextPrompt,
+            composer_state: nextCstate,
+            assembled: nextAsm,
+          },
+          true
+        );
+        onMetaChanged?.();
+
+        const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
+        const notice = typeof res.notice === "string" ? res.notice : "";
+        if (errCount > 0) {
+          showToast(`部分角色执行失败（${errCount} 个），其余角色已保留`, true);
+        } else {
+          showToast(notice || `已完成（${dispatchedCaps.map((c) => c.label).join(" + ")}），已释放显存`);
+        }
+      } catch (err) {
+        if (activeSidRef.current === reqSid && sessionGenRef.current === reqGen) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      } finally {
+        sendingLockRef.current = false;
+        setIsRunning(false);
+      }
+    },
+    [
+      binding,
+      engine,
+      secondaryEngines,
+      primaryDismissed,
+      catalogSources,
+      prompt,
+      composerState,
+      activeSid,
+      activeMessages,
+      activeTurns,
+      sessionImages,
+      assembled,
+      onLifecycleUpdate,
+      syncToNode,
+      onMetaChanged,
+    ]
+  );
+
+  const handleUpdateMessage = React.useCallback(
+    async (
+      messageId: number,
+      patch: {
+        text?: string;
+        raw_text?: string;
+        locked?: boolean;
+        pinned?: boolean;
+        starred?: boolean;
+        muted_from_ctx?: boolean;
+        input_binding?: InputBinding | null;
+        fallback_policy?: "fail_fast" | "fallback_to_cache";
+        max_retries?: number;
+      }
+    ) => {
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      try {
+        const res = await xcnApi.updateMessage(messageId, {
+          ...patch,
+          composer_state: composerState,
+        });
+        if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        setAssembled(res.assembled || assembled);
+        await syncToNode({ assembled: res.assembled }, true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [activeSid, composerState, assembled, syncToNode]
+  );
+
+  const handleStarMessage = React.useCallback(
+    async (messageId: number) => {
+      try {
+        await xcnApi.starMessage(messageId, { folder: "From Chat" });
+        setActiveMessages((prev) =>
+          prev.map((m) => (m.id === messageId ? { ...m, starred: true } : m))
+        );
+        onMetaChanged?.();
+        showToast("★ 已收藏进提示词库");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [onMetaChanged]
+  );
+
+  const handleDeleteMessage = React.useCallback(
+    async (messageId: number) => {
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        cached_output_snapshot: null,
+      };
+      setComposerState(nextCstate);
+      try {
+        const res = await xcnApi.deleteMessage(messageId, {
+          composer_state: nextCstate,
+          draft_prompt: prompt,
+          seed: Number(binding?.getState().seed ?? 0),
+        });
+        const listRes = await xcnApi.listSessions().catch(() => null);
+        if (listRes?.items) setSessionsList(listRes.items);
+        if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        if (res.images) setSessionImages(res.images);
+        setAssembled(res.assembled || null);
+        await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [activeSid, composerState, prompt, binding, syncToNode]
+  );
+
+  const handleRetryMessage = React.useCallback(
+    async (messageId: number, opts?: RetryMessageOptions) => {
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      setIsRunning(true);
+      try {
+        const baseSeed = Number(binding?.getState().seed ?? 0);
+        let runSeed = baseSeed;
+        if (opts?.freshSeed) {
+          do {
+            runSeed = Math.floor(Math.random() * 2147483646) + 1;
+          } while (runSeed === opts.prevSeed || runSeed === baseSeed);
+        }
+        const res = await xcnApi.retryMessage(messageId, {
+          seed: runSeed,
+          composer_state: composerState,
+        });
+        if (res.lifecycle) onLifecycleUpdate?.(res.lifecycle);
+        if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        if (res.images) setSessionImages(res.images);
+        setAssembled(res.assembled || null);
+        await syncToNode({ assembled: res.assembled }, true);
+        showToast(opts?.freshSeed ? "已重新计算该步骤" : "步骤重试成功");
+      } catch (err) {
+        if (activeSidRef.current === reqSid && sessionGenRef.current === reqGen) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      } finally {
+        setIsRunning(false);
+      }
+    },
+    [activeSid, binding, composerState, onLifecycleUpdate, syncToNode]
+  );
+
+  const handleLockAllMessages = React.useCallback(async () => {
+    const reqSid = activeSid;
+    const reqGen = sessionGenRef.current;
+    try {
+      const res = await xcnApi.lockAllMessages(reqSid);
+      if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+      if (res.messages) setActiveMessages(res.messages);
+      if (res.turns) setActiveTurns(res.turns);
+      setAssembled(res.assembled || null);
+      await syncToNode({ assembled: res.assembled }, true);
+      showToast("已锁定全部步骤");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [activeSid, syncToNode]);
+
+  const handleQuoteMessage = React.useCallback(
+    (msg: ChatMessage) => {
+      const proc = resolveProcessorMeta(engine, catalogSources);
+      if (proc.contextPolicy === "single_turn" || !proc.supportsContext) {
+        const tok = buildMsgToken(msg.seq);
+        const nextPrompt = prompt.trim() ? `${prompt.trimEnd()} ${tok}` : tok;
+        handlePromptChange(nextPrompt);
+        showToast(`已插入 ${tok}`);
+        return;
+      }
+      const qids = [
+        ...(composerState.context_message_ids || composerState.context_turn_ids || []),
+      ];
+      if (!qids.includes(msg.id)) qids.push(msg.id);
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        context_message_ids: qids,
+        context_turn_ids: qids,
+        use_context: true,
+      };
+      setComposerState(nextCstate);
+      void syncToNode({ composer_state: nextCstate }, false);
+    },
+    [
+      engine,
+      catalogSources,
+      prompt,
+      handlePromptChange,
+      composerState,
+      syncToNode,
+    ]
+  );
+
+  const handleReuseImage = React.useCallback(
+    (att: AttachmentMeta) => {
+      const cur = composerState.attachments || [];
+      if (!cur.some((a) => a.filename === att.filename)) {
+        handleAttachmentsChange([
+          ...cur,
+          { filename: att.filename, name: att.name || att.filename, url: att.url },
+        ]);
+        showToast(`已带入图片: ${att.name || att.filename}`);
+      }
+    },
+    [composerState.attachments, handleAttachmentsChange]
+  );
+
+  const handleCommitOutputs = React.useCallback(
+    async (
+      nextOutputs: OutputSpec[],
+      meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string }
+    ): Promise<boolean> => {
+      const targetSid = activeSid;
+      const reqSeq = ++loadReqSeqRef.current;
+      const isDeleting = meta?.removedIndex !== undefined;
+      if (isDeleting) {
+        deletingPortCountRef.current += 1;
+      }
+      try {
+        const nextCstate: ComposerStateData = {
+          ...composerState,
+          cached_output_snapshot: null,
+        };
+        const res = await xcnApi.updateSession(targetSid, {
+          outputs: nextOutputs,
+          composer_state: nextCstate,
+          draft_prompt: prompt,
+          seed: Number(binding?.getState().seed ?? 0),
+        });
+        if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== targetSid) {
+          return false;
+        }
+        setComposerState(nextCstate);
+        const finalOutputs = resolveSessionOutputs(
+          res.session || { outputs: nextOutputs },
+          res.turns || activeTurns,
+          res.messages || activeMessages
+        );
+        const syncedPorts = binding?.syncOutputPorts?.(finalOutputs, {
+          removedIndex: meta?.removedIndex,
+          removedPortId: meta?.removedPortId,
+          preserveWiredExtras: true,
+        });
+        if (syncedPorts) setCanvasPorts(syncedPorts);
+        if (meta?.nextActiveId) setActiveOutputId(meta.nextActiveId);
+        if (res.session) setActiveSession(res.session);
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        if (res.images) setSessionImages(res.images);
+        setAssembled(res.assembled || null);
+        await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, !isDeleting);
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return false;
+      } finally {
+        if (isDeleting) {
+          deletingPortCountRef.current = Math.max(0, deletingPortCountRef.current - 1);
+          if (deletingPortCountRef.current === 0 && deferredReloadRef.current) {
+            const deferredSid = deferredReloadRef.current;
+            deferredReloadRef.current = null;
+            void loadSession(deferredSid);
+          }
+        }
+      }
+    },
+    [composerState, activeSid, activeTurns, activeMessages, prompt, binding, syncToNode, loadSession]
+  );
+
+  const handleTogglePinToTarget = React.useCallback(
+    async (msg: ChatMessage) => {
+      if (!targetStringOutput) {
+        const { nextOutputs, created } = createOutputFromMessage(sessionOutputs, msg);
+        const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: created.id });
+        if (ok) showToast(`已新建文本端口「${created.name}」并加入 #${msg.seq}`);
+        return;
+      }
+      const nextOutputs = toggleMessageInStringOutput(
+        sessionOutputs,
+        targetStringOutput.id,
+        Number(msg.id)
+      );
+      await handleCommitOutputs(nextOutputs);
+    },
+    [targetStringOutput, sessionOutputs, handleCommitOutputs]
+  );
+
+  const handleCreateOutputFromMessage = React.useCallback(
+    async (msg: ChatMessage) => {
+      const { nextOutputs, created } = createOutputFromMessage(sessionOutputs, msg);
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: created.id });
+      if (ok) showToast(`已新开文本端口「${created.name}」`);
+    },
+    [sessionOutputs, handleCommitOutputs]
+  );
+
+  const handleSendDraftToAssembly = React.useCallback(
+    async (text: string): Promise<boolean> => {
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      const capsule = createSnippetAssemblyItem(trimmed);
+      const { nextOutputs, focusOutputId, targetName } = applyHighlightSnippetToOutputs(
+        sessionOutputs,
+        activeOutputId,
+        capsule,
+        false
+      );
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: focusOutputId });
+      if (ok) {
+        showToast(`已创建匿名胶囊并拼入「${targetName}」`);
+      }
+      return ok;
+    },
+    [sessionOutputs, activeOutputId, handleCommitOutputs]
+  );
+
+  const handleAddHighlightSnippet = React.useCallback(
+    async (payload: HighlightSnippetPayload) => {
+      const sourceId = payload.messageId ?? payload.turnId;
+      const sourceSeq = payload.messageSeq ?? payload.turnSeq;
+      const snippet = createSnippetAssemblyItem(payload.text, {
+        sourceTurnId: sourceId,
+        sourceMessageId: sourceId,
+        sourceSeq,
+        sourceRole: payload.role,
+      });
+      const { nextOutputs, focusOutputId, targetName } = applyHighlightSnippetToOutputs(
+        sessionOutputs,
+        activeOutputId,
+        snippet,
+        payload.createNewPort
+      );
+      if (sourceId != null) {
+        const srcMsg = activeMessages.find((m) => m.id === sourceId);
+        if (srcMsg && !srcMsg.locked) {
+          await handleUpdateMessage(sourceId, { locked: true });
+        }
+      }
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: focusOutputId });
+      if (ok) {
+        showToast(
+          payload.createNewPort
+            ? `已划词新建文本端口「${targetName}」并锁定源气泡`
+            : `已将划词片段加入端口「${targetName}」并锁定源气泡`
+        );
+      }
+    },
+    [sessionOutputs, activeOutputId, activeMessages, handleUpdateMessage, handleCommitOutputs]
+  );
+
+  const handleExportImageOutput = React.useCallback(
+    async (att: AttachmentMeta, meta: { turnSeq: number; role: "request" | "response" }) => {
+      const { nextOutputs, focusOutputId, targetName, reusedExisting } = exportImageToOutputs(
+        sessionOutputs,
+        activeOutputId,
+        att,
+        meta
+      );
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: focusOutputId });
+      if (ok) {
+        showToast(
+          reusedExisting
+            ? `已将图片绑定至端口「${targetName}」`
+            : `已新建图片端口「${targetName}」`
+        );
+      }
+    },
+    [sessionOutputs, activeOutputId, handleCommitOutputs]
+  );
+
+  const handleUploadImageForOutput = React.useCallback(
+    async (outputId: string, file: File) => {
+      try {
+        const res = await xcnApi.uploadAttachmentFile(file);
+        if (!res.attachment) return;
+        const att = res.attachment;
+        const nextOutputs = sessionOutputs.map((o) =>
+          o.id === outputId && o.kind === "image"
+            ? {
+                ...o,
+                source: "attachment" as const,
+                filename: att.filename,
+                image_name: att.name || att.filename,
+                turn_seq: null,
+                turn_role: "upload",
+              }
+            : o
+        );
+        const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: outputId });
+        if (ok) showToast(`已上传并绑定图片：${att.name || att.filename}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [sessionOutputs, handleCommitOutputs]
+  );
+
+  const handleAdoptExtraCanvasSlot = React.useCallback(
+    (slot: CanvasPortInfo) => {
+      const next = [...sessionOutputs];
+      let adoptedId = "";
+      for (let i = next.length; i <= slot.slotIndex; i += 1) {
+        const cp = canvasPorts[i] || (i === slot.slotIndex ? slot : null);
+        const kind = cp && cp.type.toUpperCase() === "IMAGE" ? "image" : "string";
+        const created =
+          kind === "image"
+            ? createImageOutput(cp?.name || `image_${i + 1}`, next)
+            : createStringOutput(cp?.name || `text_${i + 1}`, next, []);
+        next.push(created);
+        if (i === slot.slotIndex) adoptedId = created.id;
+      }
+      void handleCommitOutputs(next, { nextActiveId: adoptedId || next[next.length - 1]?.id });
+    },
+    [sessionOutputs, canvasPorts, handleCommitOutputs]
+  );
+
+  const handleRemoveExtraCanvasSlot = React.useCallback(
+    (slotIndex: number) => {
+      const nextPorts = binding?.syncOutputPorts?.(sessionOutputs, {
+        removedIndex: slotIndex,
+        preserveWiredExtras: true,
+      });
+      if (nextPorts) setCanvasPorts(nextPorts);
+    },
+    [binding, sessionOutputs]
+  );
+
+  const handleRulesEnabledChange = React.useCallback(
+    async (enabled: boolean) => {
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        session_id: activeSid,
+        rules_enabled: enabled,
+      };
+      setComposerState(nextCstate);
+      try {
+        const res = await xcnApi.assembleSession(activeSid, {
+          composer_state: nextCstate,
+          draft_prompt: prompt,
+          seed: Number(binding?.getState().seed ?? 0),
+        });
+        setAssembled(res.assembled || null);
+        await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [composerState, activeSid, prompt, binding, syncToNode]
+  );
+
+  const handleSwitchSession = React.useCallback(
+    async (nextSid: string) => {
+      if (!nextSid || nextSid === activeSid) return;
+      sessionGenRef.current += 1;
+      activeSidRef.current = nextSid;
+      const reqGen = sessionGenRef.current;
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        session_id: nextSid,
+        snapshot_mode: isPureFinalMode ? "session" : composerState.snapshot_mode || "session",
+        context_turn_ids: [],
+        context_message_ids: [],
+        cached_output_snapshot: null,
+      };
+      delete nextCstate.final_snapshot;
+      delete nextCstate.session_snapshot;
+      setComposerState(nextCstate);
+      const nextAsm = await loadSession(nextSid, nextCstate, prompt);
+      if (activeSidRef.current !== nextSid || sessionGenRef.current !== reqGen || nextAsm === null) {
+        return;
+      }
+      await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
+    },
+    [activeSid, composerState, isPureFinalMode, loadSession, prompt, syncToNode]
+  );
+
+  const handleCreateSession = React.useCallback(async () => {
+    try {
+      const res = await xcnApi.createSession();
+      const sid = res.session.id;
+      sessionGenRef.current += 1;
+      activeSidRef.current = sid;
+      const reqGen = sessionGenRef.current;
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        session_id: sid,
+        snapshot_mode: "session",
+        attachments: [],
+        context_turn_ids: [],
+        context_message_ids: [],
+        cached_output_snapshot: null,
+      };
+      delete nextCstate.final_snapshot;
+      delete nextCstate.session_snapshot;
+      setComposerState(nextCstate);
+      const nextAsm = await loadSession(sid, nextCstate, prompt);
+      if (activeSidRef.current === sid && sessionGenRef.current === reqGen && nextAsm !== null) {
+        await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
+      }
+      showToast(`已新建会话: ${res.session.title}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [composerState, loadSession, prompt, syncToNode]);
+
+  const handleDeleteSession = React.useCallback(async () => {
+    if (activeSid === "default") {
+      showToast("默认会话不可删除", true);
+      setDeleteSessionOpen(false);
+      return;
+    }
+    if (deletingSession) return;
+    setDeletingSession(true);
+    try {
+      const targetSid = activeSid;
+      await xcnApi.deleteSession(targetSid);
+      sessionGenRef.current += 1;
+      activeSidRef.current = "default";
+      const reqGen = sessionGenRef.current;
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        session_id: "default",
+        context_turn_ids: [],
+        context_message_ids: [],
+        cached_output_snapshot: null,
+      };
+      delete nextCstate.final_snapshot;
+      delete nextCstate.session_snapshot;
+      setComposerState(nextCstate);
+      setDeleteSessionOpen(false);
+      const nextAsm = await loadSession("default", nextCstate, prompt);
+      if (activeSidRef.current === "default" && sessionGenRef.current === reqGen && nextAsm !== null) {
+        await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
+      }
+      showToast("已删除会话");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setDeletingSession(false);
+    }
+  }, [activeSid, deletingSession, composerState, loadSession, prompt, syncToNode]);
+
+  const handleSnapshotModeChange = React.useCallback(
+    async (nextMode: SnapshotMode) => {
+      const prevCstate = composerState;
+      const nextCstate: ComposerStateData = {
+        ...composerState,
+        snapshot_mode: nextMode,
+      };
+      setComposerState(nextCstate);
+      if (activeSid) {
+        try {
+          const res = await xcnApi.updateSession(activeSid, {
+            snapshot_mode: nextMode,
+            privacy_mode: nextMode,
+          });
+          if (res.session) setActiveSession(res.session);
+          await xcnApi
+            .reportSessionFocus(activeSid, {
+              node_id: binding?.nodeId != null ? String(binding.nodeId) : "",
+              node_title: binding?.nodeTitle || "",
+              snapshot_mode: nextMode,
+            })
+            .catch(() => {});
+        } catch (err) {
+          setComposerState(prevCstate);
+          showToast(
+            `切换快照模式失败: ${err instanceof Error ? err.message : String(err)}`,
+            true
+          );
+          return;
+        }
+      }
+      await syncToNode({ composer_state: nextCstate }, false);
+      showToast(
+        nextMode === "final_only"
+          ? "已切换为「仅存结果」：导出时只保留最终输出"
+          : "已切换为「完整会话」：导出时保留完整对话与输出配置"
+      );
+    },
+    [composerState, activeSid, binding, syncToNode]
+  );
+
+  const handleExportHandoff = React.useCallback(() => {
+    if (isPureFinalMode || !activeSid) {
+      showToast("当前为仅存结果模式，无完整会话可导出", true);
+      return;
+    }
+    const url = xcnApi.getSessionExportHandoffUrl(activeSid);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast("正在导出会话包");
+  }, [activeSid]);
+
+  const handleImportHandoffFile = React.useCallback(
+    async (file: File) => {
+      try {
+        const res = await xcnApi.importSessionHandoffZip(file);
+        const sid = res.session_id;
+        const nextCstate: ComposerStateData = {
+          ...composerState,
+          session_id: sid,
+          snapshot_mode: "session",
+          attachments: [],
+          context_turn_ids: [],
+          cached_output_snapshot: null,
+        };
+        delete nextCstate.final_snapshot;
+        delete nextCstate.session_snapshot;
+        setComposerState(nextCstate);
+        const listRes = await xcnApi.listSessions();
+        setSessionsList(listRes.items || []);
+        if (res.session) setActiveSession(res.session);
+        setActiveMessages((res as { messages?: ChatMessage[] }).messages || []);
+        setActiveTurns(res.turns || []);
+        setSessionImages(res.images || []);
+        setAssembled(res.assembled || null);
+        await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, true);
+        const missNote = res.stats.missing_attachments
+          ? `（${res.stats.missing_attachments} 张附件缺失）`
+          : "";
+        showToast(
+          `已导入会话「${res.session?.title || sid}」（${res.stats.turns_imported} 轮 · ${res.stats.attachments_imported} 张图片）${missNote}`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [composerState, syncToNode]
+  );
+
+  const handleSlashAction = React.useCallback(
+    async (command: string) => {
+      if (command === "/studio") onSwitchTab("compose");
+      else if (command === "/library") onSwitchTab("library");
+      else if (command === "/history") onSwitchTab("history");
+      else if (command === "/tags") onSwitchTab("tags");
+      else if (command === "/clear") handlePromptChange("");
+      else if (command === "/unload") {
+        const res = await xcnApi.unloadVram(true);
+        if (res.lifecycle) onLifecycleUpdate?.(res.lifecycle);
+        showToast("已释放全部显存");
+      }
+    },
+    [onSwitchTab, handlePromptChange, onLifecycleUpdate]
+  );
+
+  const runtime = useXcnAssistantRuntime({
+    messages: activeMessages,
+    isRunning,
+    prompt,
+    onPromptChange: handlePromptChange,
+    onSend: handleSendTurn,
+    onDeleteMessage: handleDeleteMessage,
+    onEditMessage: (messageId, nextText) => handleUpdateMessage(messageId, { text: nextText }),
+  });
+
+  const sessionOptions = React.useMemo(() => {
+    const hasCurrent = sessionsList.some((s) => s.id === activeSid);
+    return hasCurrent ? sessionsList : [activeSession, ...sessionsList];
+  }, [sessionsList, activeSid, activeSession]);
+
+  const finalAssembledText = React.useMemo(() => {
+    const resolvedTarget = assembled?.outputs?.find(
+      (o) => o.id === targetStringOutput?.id && o.kind === "string"
+    );
+    if (resolvedTarget && resolvedTarget.kind === "string") {
+      return resolvedTarget.value || "";
+    }
+    return readAssembledPrompt(assembled);
+  }, [assembled, targetStringOutput?.id]);
+
+  if (!active) return null;
+
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 max-[719px]:overflow-y-auto min-[720px]:grid-cols-[minmax(0,1fr)_minmax(320px,380px)]">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) void handleUploadFiles(e.target.files);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={handoffImportRef}
+        type="file"
+        accept=".zip,.xcn-session.zip"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleImportHandoffFile(f);
+          e.target.value = "";
+        }}
+      />
+
+      {/* Left Pane: Session Switcher + Timeline + Composer */}
+      <div className="flex min-h-0 min-w-0 flex-col gap-2 min-[720px]:overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-2.5 py-2">
+          <div className="flex min-w-[min(280px,100%)] flex-1 items-center gap-1.5">
+            <Select value={activeSid} onValueChange={(v) => void handleSwitchSession(v)}>
+              <SelectTrigger className="h-7.5 min-w-0 flex-1 max-w-[240px] text-xs" aria-label="切换会话">
+                <SelectValue placeholder="选择会话" />
+              </SelectTrigger>
+              <SelectContent container={portalContainer}>
+                {sessionOptions.map((s) => (
+                  <SelectItem key={s.id} value={s.id}>
+                    {s.alias ? `${s.title} (@${s.alias})` : s.title} ({s.message_count ?? s.turn_count ?? 0}条)
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Button size="sm" variant="outline" className="shrink-0" onClick={() => void handleCreateSession()}>
+              <Plus className="h-3.5 w-3.5" />
+              新会话
+            </Button>
+
+            <Popover
+              open={renameOpen}
+              onOpenChange={(open) => {
+                setRenameOpen(open);
+                if (open) setRenameTitle(activeSession.title || "");
+              }}
+            >
+              <PopoverTrigger asChild>
+                <Button size="icon" variant="ghost" className="shrink-0" title="重命名当前会话" aria-label="重命名当前会话">
+                  <Pencil className="h-3.5 w-3.5" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent container={portalContainer} className="w-64 space-y-2 p-2.5">
+                <div className="text-xs font-semibold">重命名会话</div>
+                <Input
+                  value={renameTitle}
+                  onChange={(e) => setRenameTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && renameTitle.trim()) {
+                      e.preventDefault();
+                      void xcnApi
+                        .updateSession(activeSid, { title: renameTitle.trim() })
+                        .then(() => loadSession(activeSid))
+                        .then(() => syncToNode({}, true))
+                        .then(() => setRenameOpen(false));
+                    }
+                  }}
+                  placeholder="输入会话名称..."
+                  className="h-7 text-xs"
+                />
+                <div className="flex justify-end gap-1">
+                  <Button size="xs" variant="ghost" onClick={() => setRenameOpen(false)}>
+                    <X className="h-3 w-3" /> 取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    disabled={!renameTitle.trim()}
+                    onClick={() => {
+                      void xcnApi
+                        .updateSession(activeSid, { title: renameTitle.trim() })
+                        .then(() => loadSession(activeSid))
+                        .then(() => syncToNode({}, true))
+                        .then(() => setRenameOpen(false));
+                    }}
+                  >
+                    <Check className="h-3 w-3" /> 保存
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+
+            {activeSid !== "default" && (
+              <Button
+                size="icon"
+                variant="ghost"
+                onClick={() => setDeleteSessionOpen(true)}
+                title="删除当前会话"
+                aria-label="删除当前会话"
+                className="shrink-0 text-muted-foreground hover:text-destructive"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleExportHandoff}
+              title="导出完整会话包（含全部消息、输出配置与图片）"
+            >
+              <Download className="h-3.5 w-3.5 text-muted-foreground" />
+              导出
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => handoffImportRef.current?.click()}
+              title="导入会话包（还原完整消息、输出配置与图片）"
+            >
+              <Upload className="h-3.5 w-3.5 text-muted-foreground" />
+              导入
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()}>
+              <ImagePlus className="h-3.5 w-3.5 text-muted-foreground" />
+              添加图片
+            </Button>
+          </div>
+        </div>
+
+        <AssistantRuntimeProvider runtime={runtime}>
+          <ChatTimeline
+            messages={activeMessages}
+            highlightedMessageId={highlightedMessageId}
+            dependencyNotices={assembled?.replay_summary?.dependency_notices || {}}
+            referencedMessageIds={referencedMessageIds}
+            onUpdateMessage={handleUpdateMessage}
+            onStarMessage={handleStarMessage}
+            onDeleteMessage={handleDeleteMessage}
+            onRetryMessage={handleRetryMessage}
+            onQuoteMessage={handleQuoteMessage}
+            onReuseImage={handleReuseImage}
+            onExportImageOutput={handleExportImageOutput}
+            targetStringOutputName={targetStringOutput?.name || "prompt"}
+            pinnedMessageIdsInTarget={pinnedMessageIdsInTarget}
+            onTogglePinToTarget={handleTogglePinToTarget}
+            onCreateOutputFromMessage={handleCreateOutputFromMessage}
+            onAddHighlightSnippet={handleAddHighlightSnippet}
+            portalContainer={portalContainer}
+            className="min-h-[140px]"
+          />
+
+          <PromptComposer
+            prompt={prompt}
+            onPromptChange={handlePromptChange}
+            engine={engine}
+            onEngineChange={handleEngineChange}
+            secondaryEngines={secondaryEngines}
+            onSecondaryEnginesChange={setSecondaryEngines}
+            primaryDismissed={primaryDismissed}
+            onPrimaryDismissedChange={setPrimaryDismissed}
+            attachments={composerState.attachments || []}
+            onAttachmentsChange={handleAttachmentsChange}
+            onUploadFiles={handleUploadFiles}
+            sessionImages={sessionImages}
+            wiredImageName={binding?.getState().wired_image_name ?? null}
+            onPullWiredImage={handlePullWiredImage}
+            useContext={composerState.use_context !== false}
+            onUseContextChange={(next) => {
+              const nextCstate = { ...composerState, use_context: next };
+              setComposerState(nextCstate);
+              void syncToNode({ composer_state: nextCstate }, false);
+            }}
+            contextMessageIds={
+              composerState.context_message_ids || composerState.context_turn_ids || []
+            }
+            onContextMessageIdsChange={(nextIds) => {
+              const nextCstate = {
+                ...composerState,
+                context_message_ids: nextIds,
+                context_turn_ids: nextIds,
+              };
+              setComposerState(nextCstate);
+              void syncToNode({ composer_state: nextCstate }, false);
+            }}
+            messages={activeMessages}
+            skills={skills}
+            {...catalogSources}
+            autocompleteSettings={config?.autocomplete}
+            isRunning={isRunning}
+            onSend={handleSendTurn}
+            onSendToAssembly={handleSendDraftToAssembly}
+            activeOutputName={targetStringOutput?.name || "prompt"}
+            onSlashAction={handleSlashAction}
+            onOpenStudioTab={onSwitchTab}
+            portalContainer={portalContainer}
+          />
+        </AssistantRuntimeProvider>
+      </div>
+
+      {/* Right Pane: Output Patchbay + Snapshot Mode + Save to Library */}
+      <div className="flex min-h-0 min-w-0 flex-col gap-2 min-[720px]:overflow-hidden">
+        <OutputPatchbay
+          layout="panel"
+          outputs={sessionOutputs}
+          resolvedOutputs={assembled?.outputs}
+          activeOutputId={activeOutputId}
+          onSelectOutput={setActiveOutputId}
+          onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}
+          turns={activeTurns}
+          messages={activeMessages}
+          replaySummary={assembled?.replay_summary || null}
+          onLockAllMessages={handleLockAllMessages}
+          sessionImages={sessionImages}
+          wiredImageName={binding?.getState().wired_image_name ?? null}
+          onUploadImageForOutput={handleUploadImageForOutput}
+          canvasPorts={canvasPorts}
+          onAdoptExtraCanvasSlot={handleAdoptExtraCanvasSlot}
+          onRemoveExtraCanvasSlot={handleRemoveExtraCanvasSlot}
+          draftPrompt={prompt}
+          joinMode={activeSession.join_mode}
+          onFocusTurn={(msgId) => {
+            setHighlightedMessageId(msgId);
+            window.setTimeout(() => setHighlightedMessageId(null), 1100);
+          }}
+          rulesEnabled={Boolean(composerState.rules_enabled)}
+          onRulesEnabledChange={(enabled) => void handleRulesEnabledChange(enabled)}
+          portalContainer={portalContainer}
+          className="min-h-0 flex-1"
+        />
+
+        <div className="flex shrink-0 flex-col gap-2 rounded-xl border border-border bg-card px-2.5 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="text-[11px] text-muted-foreground"
+              title="设置保存工作流时携带的信息范围"
+            >
+              保存方式
+            </span>
+            <div
+              role="group"
+              aria-label="选择工作流保存方式"
+              className="inline-flex items-center rounded-md bg-muted p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={() => handleSnapshotModeChange("session")}
+                aria-pressed={snapshotMode === "session"}
+                title="保留完整对话记录、输出配置与最终结果"
+                className={
+                  snapshotMode === "session"
+                    ? "rounded bg-background px-2 py-0.5 font-medium text-foreground ring-1 ring-border transition-colors duration-150"
+                    : "rounded px-2 py-0.5 text-muted-foreground hover:text-foreground transition-colors duration-150"
+                }
+              >
+                完整会话
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSnapshotModeChange("final_only")}
+                aria-pressed={snapshotMode === "final_only"}
+                title="仅保留本次最终结果，不包含历史对话与草稿"
+                className={
+                  snapshotMode === "final_only"
+                    ? "rounded bg-background px-2 py-0.5 font-medium text-foreground ring-1 ring-border transition-colors duration-150"
+                    : "rounded px-2 py-0.5 text-muted-foreground hover:text-foreground transition-colors duration-150"
+                }
+              >
+                仅存结果
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-muted-foreground">
+              {binding ? "已同步至节点" : "独立模式"}
+            </span>
+
+            <Popover
+              open={saveLibOpen}
+              onOpenChange={(open) => {
+                setSaveLibOpen(open);
+                if (open) {
+                  const firstSeg = finalAssembledText.split(/[,\n]/)[0]?.trim() || "Assembled Prompt";
+                  setSaveLibTitle(firstSeg.slice(0, 32));
+                }
+              }}
+            >
+              <PopoverTrigger asChild>
+                <Button size="sm" variant="outline" disabled={!finalAssembledText}>
+                  <Save className="h-3.5 w-3.5 text-muted-foreground" />
+                  存入词库
+                </Button>
+              </PopoverTrigger>
+            <PopoverContent container={portalContainer} align="end" className="w-72 space-y-2 p-2.5">
+              <div className="text-xs font-semibold">存入提示词库</div>
+              <Input
+                value={saveLibTitle}
+                onChange={(e) => setSaveLibTitle(e.target.value)}
+                placeholder="条目标题..."
+                className="h-7 text-xs"
+              />
+              <div className="flex justify-end gap-1">
+                <Button size="xs" variant="ghost" onClick={() => setSaveLibOpen(false)}>
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="default"
+                  onClick={() => {
+                    if (!finalAssembledText) return;
+                    void xcnApi
+                      .createPrompt({
+                        title: saveLibTitle.trim() || "Assembled Prompt",
+                        content: finalAssembledText,
+                        kind: "full",
+                        folder: "Assembled",
+                      })
+                      .then(() => {
+                        setSaveLibOpen(false);
+                        onMetaChanged?.();
+                        showToast("已存入提示词库");
+                      })
+                      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+                  }}
+                >
+                  确认存入
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+          </div>
+        </div>
+      </div>
+
+      <Dialog
+        open={deleteSessionOpen}
+        onOpenChange={(open) => {
+          if (!open && !deletingSession) setDeleteSessionOpen(false);
+        }}
+      >
+        <DialogContent container={portalContainer} className="w-[min(28rem,88vw)]" hideClose>
+          <DialogHeader>
+            <DialogTitle>删除会话</DialogTitle>
+            <DialogDescription>
+              确认永久删除会话「{activeSession.title || activeSid}」？其全部对话消息与运行快照将一并清除且无法恢复。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={deletingSession}
+              onClick={() => setDeleteSessionOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deletingSession}
+              onClick={() => void handleDeleteSession()}
+            >
+              {deletingSession ? "删除中…" : "确认删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+};

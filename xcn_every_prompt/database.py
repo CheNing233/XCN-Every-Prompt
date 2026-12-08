@@ -1,0 +1,3364 @@
+"""SQLite + FTS5 persistent storage for prompts library, auto-history, and rule sets."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config import DATA_DIR
+
+VALID_KINDS = ("full", "prefix", "artist", "negative", "snippet")
+_PUBLIC_SNAPSHOT_SESSION = """
+    s.id IS NOT NULL AND COALESCE(
+        CASE WHEN json_valid(s.replay_config_json)
+             THEN LOWER(TRIM(json_extract(s.replay_config_json, '$.privacy_mode')))
+        END, ''
+    ) != 'final_only'
+"""
+
+
+class MessageUpdateConflict(ValueError):
+    """An optimistic message update was rejected because its input is stale."""
+
+
+def _now_ts() -> float:
+    return round(time.time(), 3)
+
+
+def _to_sqlite_i64(val: Any) -> int:
+    try:
+        u = int(val or 0) & 0xFFFFFFFFFFFFFFFF
+    except (TypeError, ValueError):
+        return 0
+    return u - 0x10000000000000000 if u >= 0x8000000000000000 else u
+
+
+def _from_sqlite_i64(val: Any) -> int:
+    try:
+        n = int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+    return (n & 0xFFFFFFFFFFFFFFFF) if n < 0 else n
+
+
+def _content_hash(final_prompt: str, negative_prompt: str = "") -> str:
+    payload = f"{(final_prompt or '').strip()}\x00{(negative_prompt or '').strip()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class PromptDatabase:
+    """Thread-safe SQLite database for XCN Every Prompt."""
+
+    def __init__(self, db_path: Optional[Path] = None):
+        self.db_path = Path(db_path) if db_path else (DATA_DIR / "every_prompt.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+        self._ensure_defaults()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS prompts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'full',
+                    folder TEXT NOT NULL DEFAULT 'Default',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT NOT NULL DEFAULT '',
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_prompts_kind ON prompts(kind);
+                CREATE INDEX IF NOT EXISTS idx_prompts_folder ON prompts(folder);
+                CREATE INDEX IF NOT EXISTS idx_prompts_fav ON prompts(favorite);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
+                    title,
+                    content,
+                    notes,
+                    tags_text,
+                    folder,
+                    content='prompts',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS prompts_ai AFTER INSERT ON prompts BEGIN
+                    INSERT INTO prompts_fts(rowid, title, content, notes, tags_text, folder)
+                    VALUES (new.id, new.title, new.content, new.notes, new.tags_json, new.folder);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS prompts_ad AFTER DELETE ON prompts BEGIN
+                    INSERT INTO prompts_fts(prompts_fts, rowid, title, content, notes, tags_text, folder)
+                    VALUES ('delete', old.id, old.title, old.content, old.notes, old.tags_json, old.folder);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS prompts_au AFTER UPDATE ON prompts BEGIN
+                    INSERT INTO prompts_fts(prompts_fts, rowid, title, content, notes, tags_text, folder)
+                    VALUES ('delete', old.id, old.title, old.content, old.notes, old.tags_json, old.folder);
+                    INSERT INTO prompts_fts(rowid, title, content, notes, tags_text, folder)
+                    VALUES (new.id, new.title, new.content, new.notes, new.tags_json, new.folder);
+                END;
+
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    final_prompt TEXT NOT NULL,
+                    negative_prompt TEXT NOT NULL DEFAULT '',
+                    raw_prompt TEXT NOT NULL DEFAULT '',
+                    source_mode TEXT NOT NULL DEFAULT 'manual',
+                    llm_mode TEXT NOT NULL DEFAULT 'off',
+                    llm_profile TEXT NOT NULL DEFAULT '',
+                    seed INTEGER NOT NULL DEFAULT 0,
+                    content_hash TEXT NOT NULL,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    use_count INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    last_used_at REAL NOT NULL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_history_hash ON history(content_hash);
+                CREATE INDEX IF NOT EXISTS idx_history_last_used ON history(last_used_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_history_fav ON history(favorite);
+
+                CREATE TABLE IF NOT EXISTS rule_sets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT NOT NULL DEFAULT '',
+                    deduplicate INTEGER NOT NULL DEFAULT 1,
+                    normalize_commas INTEGER NOT NULL DEFAULT 1,
+                    rules_json TEXT NOT NULL DEFAULT '[]',
+                    expose_as_role INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    join_mode TEXT NOT NULL DEFAULT 'newline',
+                    append_latest INTEGER NOT NULL DEFAULT 0,
+                    assembly_json TEXT NOT NULL DEFAULT '[]',
+                    outputs_json TEXT NOT NULL DEFAULT '[]',
+                    focused_node_id TEXT NOT NULL DEFAULT '',
+                    focused_node_title TEXT NOT NULL DEFAULT '',
+                    focused_at REAL NOT NULL DEFAULT 0,
+                    replay_config_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    engine TEXT NOT NULL DEFAULT 'direct',
+                    model_used TEXT NOT NULL DEFAULT '',
+                    request_json TEXT NOT NULL DEFAULT '{}',
+                    response_text TEXT NOT NULL DEFAULT '',
+                    response_meta_json TEXT NOT NULL DEFAULT '{}',
+                    pinned_order INTEGER,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    muted_from_ctx INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_turns_session ON chat_turns(session_id, seq ASC);
+                CREATE INDEX IF NOT EXISTS idx_chat_turns_pin ON chat_turns(session_id, pinned_order ASC);
+
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    actor_json TEXT NOT NULL DEFAULT '{}',
+                    locked INTEGER NOT NULL DEFAULT 1,
+                    reply_to INTEGER,
+                    input_binding_json TEXT,
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    rendered_text TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL DEFAULT '',
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    muted_from_ctx INTEGER NOT NULL DEFAULT 0,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    pinned_order INTEGER,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, seq ASC);
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_reply ON chat_messages(reply_to);
+
+                CREATE TABLE IF NOT EXISTS run_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seed INTEGER NOT NULL DEFAULT 0,
+                    trigger_source TEXT NOT NULL DEFAULT 'comfy_queue',
+                    replayed_seqs_json TEXT NOT NULL DEFAULT '[]',
+                    outputs_json TEXT NOT NULL DEFAULT '[]',
+                    snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_run_snapshots_session ON run_snapshots(session_id, created_at DESC);
+                """
+            )
+            rs_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rule_sets)").fetchall()}
+            if "expose_as_role" not in rs_cols:
+                conn.execute("ALTER TABLE rule_sets ADD COLUMN expose_as_role INTEGER NOT NULL DEFAULT 0")
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+            if "assembly_json" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN assembly_json TEXT NOT NULL DEFAULT '[]'")
+            if "outputs_json" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN outputs_json TEXT NOT NULL DEFAULT '[]'")
+            if "alias" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
+            if "focused_node_id" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN focused_node_id TEXT NOT NULL DEFAULT ''")
+            if "focused_node_title" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN focused_node_title TEXT NOT NULL DEFAULT ''")
+            if "focused_at" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN focused_at REAL NOT NULL DEFAULT 0")
+            if "replay_config_json" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN replay_config_json TEXT NOT NULL DEFAULT '{}'")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_alias ON chat_sessions(LOWER(alias)) WHERE alias != ''"
+            )
+            self._migrate_chat_turns_to_messages_locked(conn)
+
+    def _ensure_defaults(self) -> None:
+        with self._lock, self._connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM rule_sets").fetchone()[0]
+            if count == 0:
+                now = _now_ts()
+                default_rules = [
+                    {"find": "censored", "replace": "", "mode": "exclude_tag", "enabled": True},
+                    {"find": "bar censor", "replace": "", "mode": "exclude_tag", "enabled": True},
+                    {"find": "mosaic censoring", "replace": "", "mode": "exclude_tag", "enabled": True},
+                ]
+                conn.execute(
+                    """
+                    INSERT INTO rule_sets(name, description, deduplicate, normalize_commas, rules_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "Default Tag Cleanup",
+                        "整词去重与安全屏蔽示例（整词匹配，绝不误伤 uncensored 等包含子串的标签）",
+                        1,
+                        1,
+                        json.dumps(default_rules, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+
+    @staticmethod
+    def _row_to_prompt(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            tags = json.loads(row["tags_json"] or "[]")
+            if not isinstance(tags, list):
+                tags = []
+        except Exception:
+            tags = []
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "content": row["content"],
+            "kind": row["kind"],
+            "folder": row["folder"],
+            "tags": tags,
+            "notes": row["notes"],
+            "favorite": bool(row["favorite"]),
+            "use_count": row["use_count"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_history(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "final_prompt": row["final_prompt"],
+            "negative_prompt": row["negative_prompt"],
+            "raw_prompt": row["raw_prompt"],
+            "source_mode": row["source_mode"],
+            "llm_mode": row["llm_mode"],
+            "llm_profile": row["llm_profile"],
+            "seed": _from_sqlite_i64(row["seed"]),
+            "content_hash": row["content_hash"],
+            "favorite": bool(row["favorite"]),
+            "notes": row["notes"],
+            "use_count": row["use_count"],
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+        }
+
+    @staticmethod
+    def _row_to_ruleset(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            rules = json.loads(row["rules_json"] or "[]")
+            if not isinstance(rules, list):
+                rules = []
+        except Exception:
+            rules = []
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"],
+            "deduplicate": bool(row["deduplicate"]),
+            "normalize_commas": bool(row["normalize_commas"]),
+            "rules": rules,
+            "expose_as_role": bool(row["expose_as_role"]) if "expose_as_role" in row.keys() else False,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    # --- Prompt Library CRUD ---
+
+    def create_prompt(
+        self,
+        *,
+        title: str,
+        content: str,
+        kind: str = "full",
+        folder: str = "Default",
+        tags: Optional[List[str]] = None,
+        notes: str = "",
+        favorite: bool = False,
+    ) -> Dict[str, Any]:
+        kind = kind if kind in VALID_KINDS else "full"
+        title = (title or "").strip() or (content.strip()[:40] or "Untitled Prompt")
+        folder = (folder or "").strip() or "Default"
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO prompts(title, content, kind, folder, tags_json, notes, favorite, use_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    title,
+                    content,
+                    kind,
+                    folder,
+                    json.dumps(clean_tags, ensure_ascii=False),
+                    notes or "",
+                    1 if favorite else 0,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM prompts WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_prompt(row)
+
+    def get_prompt(self, prompt_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
+            return self._row_to_prompt(row) if row else None
+
+    def update_prompt(self, prompt_id: int, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            existing = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
+            if not existing:
+                return None
+            title = str(patch.get("title", existing["title"])).strip() or existing["title"]
+            content = str(patch.get("content", existing["content"]))
+            kind = str(patch.get("kind", existing["kind"]))
+            if kind not in VALID_KINDS:
+                kind = existing["kind"]
+            folder = str(patch.get("folder", existing["folder"])).strip() or "Default"
+            notes = str(patch.get("notes", existing["notes"]))
+            favorite = 1 if patch.get("favorite", bool(existing["favorite"])) else 0
+            if "tags" in patch:
+                clean_tags = [str(t).strip() for t in (patch["tags"] or []) if str(t).strip()]
+                tags_json = json.dumps(clean_tags, ensure_ascii=False)
+            else:
+                tags_json = existing["tags_json"]
+            now = _now_ts()
+            conn.execute(
+                """
+                UPDATE prompts
+                SET title = ?, content = ?, kind = ?, folder = ?, tags_json = ?, notes = ?, favorite = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (title, content, kind, folder, tags_json, notes, favorite, now, int(prompt_id)),
+            )
+            row = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
+            return self._row_to_prompt(row)
+
+    def delete_prompt(self, prompt_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM prompts WHERE id = ?", (int(prompt_id),))
+            return cur.rowcount > 0
+
+    def increment_prompt_use(self, prompt_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE prompts SET use_count = use_count + 1, updated_at = ? WHERE id = ?",
+                (_now_ts(), int(prompt_id)),
+            )
+
+    def list_folders(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if kind and kind in VALID_KINDS:
+                rows = conn.execute(
+                    "SELECT folder, COUNT(*) AS cnt FROM prompts WHERE kind = ? GROUP BY folder ORDER BY folder",
+                    (kind,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT folder, COUNT(*) AS cnt FROM prompts GROUP BY folder ORDER BY folder"
+                ).fetchall()
+            return [{"folder": r["folder"], "count": r["cnt"]} for r in rows]
+
+    def search_prompts(
+        self,
+        *,
+        query: str = "",
+        kind: str = "",
+        folder: str = "",
+        favorite_only: bool = False,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        where_clauses: List[str] = []
+        params: List[Any] = []
+
+        if kind and kind in VALID_KINDS:
+            where_clauses.append("p.kind = ?")
+            params.append(kind)
+        if folder and folder != "ALL":
+            where_clauses.append("p.folder = ?")
+            params.append(folder)
+        if favorite_only:
+            where_clauses.append("p.favorite = 1")
+
+        q = (query or "").strip()
+        with self._lock, self._connect() as conn:
+            if q:
+                # Combine FTS5 match + LIKE substring fallback for reliable CJK & partial tag search
+                like_pat = f"%{q}%"
+                fts_tokens = [tok.replace('"', "") for tok in q.split() if tok.strip()]
+                fts_expr = " AND ".join(f'"{t}"*' for t in fts_tokens) if fts_tokens else ""
+                fts_ids: List[int] = []
+                if fts_expr:
+                    try:
+                        fts_rows = conn.execute(
+                            "SELECT rowid FROM prompts_fts WHERE prompts_fts MATCH ? LIMIT 500",
+                            (fts_expr,),
+                        ).fetchall()
+                        fts_ids = [int(r[0]) for r in fts_rows]
+                    except sqlite3.OperationalError:
+                        fts_ids = []
+
+                like_clause = "(p.title LIKE ? OR p.content LIKE ? OR p.notes LIKE ? OR p.tags_json LIKE ? OR p.folder LIKE ?)"
+                if fts_ids:
+                    placeholders = ",".join("?" for _ in fts_ids)
+                    where_clauses.append(f"(p.id IN ({placeholders}) OR {like_clause})")
+                    params.extend(fts_ids)
+                else:
+                    where_clauses.append(like_clause)
+                params.extend([like_pat, like_pat, like_pat, like_pat, like_pat])
+
+            where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            sql = f"""
+                SELECT p.* FROM prompts p
+                {where_sql}
+                ORDER BY p.favorite DESC, p.updated_at DESC, p.id DESC
+                LIMIT ? OFFSET ?
+            """
+            params.extend([int(limit), int(offset)])
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_prompt(r) for r in rows]
+
+    def roll_random_prompt(
+        self,
+        *,
+        kind: str = "full",
+        folder: str = "",
+        favorite_only: bool = False,
+        query: str = "",
+        seed: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        candidates = self.search_prompts(
+            query=query,
+            kind=kind,
+            folder=folder,
+            favorite_only=favorite_only,
+            limit=5000,
+            offset=0,
+        )
+        if not candidates:
+            return None
+        rng = random.Random(seed) if seed is not None else random.Random()
+        chosen = rng.choice(candidates)
+        return chosen
+
+    def export_library(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "exported_at": _now_ts(),
+            "prompts": self.search_prompts(limit=100000),
+            "rule_sets": self.list_rule_sets(),
+        }
+
+    def import_library(self, payload: Dict[str, Any]) -> Dict[str, int]:
+        prompts_in = payload.get("prompts", [])
+        rules_in = payload.get("rule_sets", [])
+        imported_prompts = 0
+        skipped_prompts = 0
+        imported_rules = 0
+
+        existing_keys = set()
+        for p in self.search_prompts(limit=100000):
+            existing_keys.add((p["kind"], p["title"].strip(), p["content"].strip()))
+
+        for item in prompts_in:
+            if not isinstance(item, dict) or not str(item.get("content", "")).strip():
+                continue
+            kind = str(item.get("kind", "full"))
+            if kind not in VALID_KINDS:
+                kind = "full"
+            title = str(item.get("title", "")).strip() or str(item["content"]).strip()[:40]
+            content = str(item["content"]).strip()
+            key = (kind, title, content)
+            if key in existing_keys:
+                skipped_prompts += 1
+                continue
+            existing_keys.add(key)
+            self.create_prompt(
+                title=title,
+                content=content,
+                kind=kind,
+                folder=str(item.get("folder", "Imported")),
+                tags=item.get("tags") if isinstance(item.get("tags"), list) else [],
+                notes=str(item.get("notes", "")),
+                favorite=bool(item.get("favorite", False)),
+            )
+            imported_prompts += 1
+
+        for rs in rules_in:
+            if not isinstance(rs, dict) or not str(rs.get("name", "")).strip():
+                continue
+            self.upsert_rule_set(
+                name=str(rs["name"]).strip(),
+                description=str(rs.get("description", "")),
+                deduplicate=bool(rs.get("deduplicate", True)),
+                normalize_commas=bool(rs.get("normalize_commas", True)),
+                rules=rs.get("rules") if isinstance(rs.get("rules"), list) else [],
+                expose_as_role=bool(rs["expose_as_role"]) if "expose_as_role" in rs else None,
+            )
+            imported_rules += 1
+
+        return {
+            "imported_prompts": imported_prompts,
+            "skipped_prompts": skipped_prompts,
+            "imported_rules": imported_rules,
+        }
+
+    # --- Auto-History Archive ---
+
+    def record_history(
+        self,
+        *,
+        final_prompt: str,
+        negative_prompt: str = "",
+        raw_prompt: str = "",
+        source_mode: str = "manual",
+        llm_mode: str = "off",
+        llm_profile: str = "",
+        seed: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        final_clean = (final_prompt or "").strip()
+        if not final_clean:
+            return None
+        chash = _content_hash(final_clean, negative_prompt)
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute("SELECT * FROM history WHERE content_hash = ?", (chash,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE history
+                    SET use_count = use_count + 1,
+                        last_used_at = ?,
+                        raw_prompt = ?,
+                        source_mode = ?,
+                        llm_mode = ?,
+                        llm_profile = ?,
+                        seed = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        now,
+                        raw_prompt or existing["raw_prompt"],
+                        source_mode,
+                        llm_mode,
+                        llm_profile,
+                        _to_sqlite_i64(seed),
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM history WHERE id = ?", (existing["id"],)).fetchone()
+                return self._row_to_history(row)
+
+            cur = conn.execute(
+                """
+                INSERT INTO history(
+                    final_prompt, negative_prompt, raw_prompt, source_mode, llm_mode,
+                    llm_profile, seed, content_hash, favorite, notes, use_count, created_at, last_used_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', 1, ?, ?)
+                """,
+                (
+                    final_clean,
+                    (negative_prompt or "").strip(),
+                    (raw_prompt or "").strip(),
+                    source_mode,
+                    llm_mode,
+                    llm_profile,
+                    _to_sqlite_i64(seed),
+                    chash,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM history WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_history(row)
+
+    def list_history(
+        self,
+        *,
+        query: str = "",
+        favorite_only: bool = False,
+        source_mode: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if favorite_only:
+            clauses.append("favorite = 1")
+        if source_mode:
+            clauses.append("source_mode = ?")
+            params.append(source_mode)
+        q = (query or "").strip()
+        if q:
+            pat = f"%{q}%"
+            clauses.append("(final_prompt LIKE ? OR raw_prompt LIKE ? OR negative_prompt LIKE ? OR notes LIKE ?)")
+            params.extend([pat, pat, pat, pat])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM history {where_sql} ORDER BY last_used_at DESC, id DESC LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_history(r) for r in rows]
+
+    def set_history_favorite(self, history_id: int, favorite: bool, notes: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM history WHERE id = ?", (int(history_id),)).fetchone()
+            if not row:
+                return None
+            new_notes = row["notes"] if notes is None else str(notes)
+            conn.execute(
+                "UPDATE history SET favorite = ?, notes = ? WHERE id = ?",
+                (1 if favorite else 0, new_notes, int(history_id)),
+            )
+            updated = conn.execute("SELECT * FROM history WHERE id = ?", (int(history_id),)).fetchone()
+            return self._row_to_history(updated)
+
+    def delete_history(self, history_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM history WHERE id = ?", (int(history_id),))
+            return cur.rowcount > 0
+
+    def clear_unstarred_history(self) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM history WHERE favorite = 0")
+            return cur.rowcount
+
+    def promote_history_to_library(
+        self,
+        history_id: int,
+        *,
+        title: str = "",
+        kind: str = "full",
+        folder: str = "From History",
+        use_raw: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM history WHERE id = ?", (int(history_id),)).fetchone()
+            if not row:
+                return None
+            item = self._row_to_history(row)
+        content = item["raw_prompt"] if (use_raw and item["raw_prompt"]) else item["final_prompt"]
+        auto_title = (title or "").strip() or (content.splitlines()[0][:44].strip() if content else "Archived Prompt")
+        return self.create_prompt(
+            title=auto_title,
+            content=content,
+            kind=kind,
+            folder=folder,
+            notes=item["notes"],
+            favorite=item["favorite"],
+        )
+
+    # --- Rule Sets ---
+
+    def list_rule_sets(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM rule_sets ORDER BY id ASC").fetchall()
+            return [self._row_to_ruleset(r) for r in rows]
+
+    def get_rule_set(self, rule_set_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (int(rule_set_id),)).fetchone()
+            return self._row_to_ruleset(row) if row else None
+
+    def upsert_rule_set(
+        self,
+        *,
+        rule_set_id: Optional[int] = None,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        deduplicate: Optional[bool] = None,
+        normalize_commas: Optional[bool] = None,
+        rules: Optional[List[Dict[str, Any]]] = None,
+        expose_as_role: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        now = _now_ts()
+        clean_name = name.strip() if name is not None else None
+        if clean_name == "":
+            raise ValueError("Rule set name is required")
+        rules_json = json.dumps(rules, ensure_ascii=False) if isinstance(rules, list) else None
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if rule_set_id:
+                existing_by_id = conn.execute(
+                    "SELECT id FROM rule_sets WHERE id = ?",
+                    (int(rule_set_id),),
+                ).fetchone()
+                if existing_by_id:
+                    conn.execute(
+                        """
+                        UPDATE rule_sets
+                        SET name = COALESCE(?, name), description = COALESCE(?, description),
+                            deduplicate = COALESCE(?, deduplicate), normalize_commas = COALESCE(?, normalize_commas),
+                            rules_json = COALESCE(?, rules_json), expose_as_role = COALESCE(?, expose_as_role),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (clean_name, description, deduplicate, normalize_commas, rules_json,
+                         expose_as_role, now, existing_by_id["id"]),
+                    )
+                    row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (int(rule_set_id),)).fetchone()
+                    return self._row_to_ruleset(row)
+
+            if not clean_name:
+                raise ValueError("Rule set name is required")
+            description = description or ""
+            deduplicate = True if deduplicate is None else deduplicate
+            normalize_commas = True if normalize_commas is None else normalize_commas
+            rules_json = rules_json or "[]"
+            existing = conn.execute("SELECT id, expose_as_role FROM rule_sets WHERE name = ?", (clean_name,)).fetchone()
+            if existing:
+                eff_expose = (
+                    int(existing["expose_as_role"])
+                    if expose_as_role is None
+                    else (1 if expose_as_role else 0)
+                )
+                conn.execute(
+                    """
+                    UPDATE rule_sets
+                    SET description = ?, deduplicate = ?, normalize_commas = ?, rules_json = ?, expose_as_role = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        description,
+                        1 if deduplicate else 0,
+                        1 if normalize_commas else 0,
+                        rules_json,
+                        eff_expose,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (existing["id"],)).fetchone()
+                return self._row_to_ruleset(row)
+
+            eff_expose = 1 if expose_as_role else 0
+            cur = conn.execute(
+                """
+                INSERT INTO rule_sets(name, description, deduplicate, normalize_commas, rules_json, expose_as_role, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_name,
+                    description,
+                    1 if deduplicate else 0,
+                    1 if normalize_commas else 0,
+                    rules_json,
+                    eff_expose,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_ruleset(row)
+
+    def delete_rule_set(self, rule_set_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM rule_sets WHERE id = ?", (int(rule_set_id),))
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _default_user_actor() -> Dict[str, Any]:
+        return {"id": "user", "name": "用户", "origin": "user", "protocol": "LOCAL"}
+
+    @staticmethod
+    def _infer_actor_from_engine(engine: str, model_used: str = "") -> Dict[str, Any]:
+        eng = (engine or "direct").strip()
+        mu = (model_used or "").strip()
+        if eng in ("direct", "template", "speak_only", "external") or eng.startswith("random"):
+            return PromptDatabase._default_user_actor()
+        if eng.startswith("fn:"):
+            return {"id": eng, "name": eng, "origin": "local", "protocol": "FN"}
+        if eng in ("tagger", "tagger_merge") or eng.startswith("tagger:"):
+            proto = "LOCAL" if (mu.lower().endswith(".onnx") or eng.lower().endswith(".onnx")) else "TORCH"
+            return {"id": eng, "name": "WD14", "origin": "local", "protocol": proto}
+        if eng == "mcp" or eng.startswith("mcp:"):
+            return {"id": eng, "name": mu or "External AI", "origin": "mcp", "protocol": "MCP"}
+        if eng == "llm" or eng.startswith("llm:"):
+            if mu.startswith("openai_api:") or "api" in eng.lower():
+                proto = "API"
+                origin = "api"
+            else:
+                proto = "LOCAL" if mu.startswith("transformers") else "GGUF"
+                origin = "local"
+            display = mu.split(":", 1)[1] if ":" in mu else (mu or eng.split(":", 1)[-1] or "LLM")
+            return {"id": eng, "name": display, "origin": origin, "protocol": proto}
+        return {"id": eng, "name": mu or eng, "origin": "local", "protocol": "LOCAL"}
+
+    def _migrate_chat_turns_to_messages_locked(self, conn: sqlite3.Connection) -> int:
+        """Lossless, idempotent migration from legacy chat_turns -> chat_messages."""
+        has_turns_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_turns'"
+        ).fetchone()
+        if not has_turns_tbl:
+            return 0
+        turn_rows = conn.execute(
+            "SELECT * FROM chat_turns ORDER BY session_id ASC, seq ASC, id ASC"
+        ).fetchall()
+        if not turn_rows:
+            return 0
+
+        existing_msgs = conn.execute("SELECT id, session_id, meta_json FROM chat_messages").fetchall()
+        migrated_turn_ids = set()
+        used_msg_ids = set()
+        for mr in existing_msgs:
+            used_msg_ids.add(int(mr["id"]))
+            try:
+                mmeta = json.loads(mr["meta_json"] or "{}")
+                if isinstance(mmeta, dict) and mmeta.get("legacy_turn_id") is not None:
+                    migrated_turn_ids.add(int(mmeta["legacy_turn_id"]))
+            except Exception:
+                pass
+
+        existing_sids = {
+            str(r["id"]) for r in conn.execute("SELECT id FROM chat_sessions").fetchall()
+        }
+        pending = [
+            r
+            for r in turn_rows
+            if int(r["id"]) not in migrated_turn_ids and str(r["session_id"]) in existing_sids
+        ]
+        if not pending:
+            return 0
+
+        max_turn_id = max(int(r["id"]) for r in turn_rows)
+        max_msg_id = max(used_msg_ids) if used_msg_ids else 0
+        next_extra_id = max(max_turn_id, max_msg_id) + 1
+        touched_sessions = set()
+        migrated_count = 0
+
+        for old in pending:
+            old_id = int(old["id"])
+            sid = old["session_id"]
+            touched_sessions.add(sid)
+            eng = str(old["engine"] or "direct").strip()
+            mu = str(old["model_used"] or "").strip()
+            try:
+                req = json.loads(old["request_json"] or "{}")
+                if not isinstance(req, dict):
+                    req = {}
+            except Exception:
+                req = {}
+            try:
+                resp_meta = json.loads(old["response_meta_json"] or "{}")
+                if not isinstance(resp_meta, dict):
+                    resp_meta = {}
+            except Exception:
+                resp_meta = {}
+
+            raw_text = str(req.get("raw_template") or req.get("raw_text") or req.get("text") or "")
+            rendered_text = str(req.get("rendered_text") or req.get("text") or "")
+            resp_text = str(old["response_text"] or "")
+            req_atts = req.get("attachments") if isinstance(req.get("attachments"), list) else []
+            resp_atts = resp_meta.get("attachments") if isinstance(resp_meta.get("attachments"), list) else []
+            is_speak_eng = eng in ("direct", "template", "external") or eng.startswith("random")
+            same_text = (resp_text == rendered_text) or (resp_text == str(req.get("text") or ""))
+
+            base_req_meta: Dict[str, Any] = {
+                "engine": eng,
+                "model_used": mu,
+                "replayable": True,
+                "legacy_turn_id": old_id,
+                "modality": req.get("modality") or "text",
+                "params_summary": req.get("params_summary") or "",
+                "skills": req.get("skills") if isinstance(req.get("skills"), list) else [],
+                "skill_instruction": req.get("skill_instruction") or "",
+                "seed": int(req.get("seed") or 0),
+                "use_context": bool(req.get("use_context", False)),
+                "context_seqs": req.get("context_seqs") if isinstance(req.get("context_seqs"), list) else [],
+                "task": req.get("task") or "auto",
+            }
+            if req.get("rendered_from_template"):
+                base_req_meta["rendered_from_template"] = True
+
+            if is_speak_eng and same_text and not resp_atts:
+                user_meta = {**base_req_meta, **resp_meta, "speak_only": True, "legacy_turn_id": old_id}
+                user_meta.pop("attachments", None)
+                if resp_text:
+                    user_meta.setdefault("last_good_cache", {"text": resp_text, "attachments": req_atts})
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO chat_messages(
+                        id, session_id, seq, kind, actor_json, locked, reply_to, input_binding_json,
+                        raw_text, rendered_text, text, attachments_json, muted_from_ctx, starred,
+                        pinned_order, meta_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'user', ?, 1, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        old_id,
+                        sid,
+                        int(old["seq"]) * 2,
+                        json.dumps(self._default_user_actor(), ensure_ascii=False),
+                        raw_text,
+                        rendered_text or resp_text,
+                        resp_text or rendered_text,
+                        json.dumps(req_atts, ensure_ascii=False),
+                        int(old["muted_from_ctx"]),
+                        int(old["starred"]),
+                        old["pinned_order"],
+                        json.dumps(user_meta, ensure_ascii=False),
+                        float(old["created_at"]),
+                        float(old["updated_at"]),
+                    ),
+                )
+            else:
+                new_user_id = next_extra_id
+                next_extra_id += 1
+                user_meta = {**base_req_meta, "legacy_role": "request"}
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO chat_messages(
+                        id, session_id, seq, kind, actor_json, locked, reply_to, input_binding_json,
+                        raw_text, rendered_text, text, attachments_json, muted_from_ctx, starred,
+                        pinned_order, meta_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'user', ?, 1, NULL, NULL, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+                    """,
+                    (
+                        new_user_id,
+                        sid,
+                        int(old["seq"]) * 2 - 1,
+                        json.dumps(self._default_user_actor(), ensure_ascii=False),
+                        raw_text,
+                        rendered_text,
+                        rendered_text,
+                        json.dumps(req_atts, ensure_ascii=False),
+                        int(old["muted_from_ctx"]),
+                        json.dumps(user_meta, ensure_ascii=False),
+                        float(old["created_at"]),
+                        float(old["updated_at"]),
+                    ),
+                )
+
+                agent_actor = self._infer_actor_from_engine(eng, mu)
+                agent_meta = {
+                    **base_req_meta,
+                    **resp_meta,
+                    "replayable": agent_actor.get("protocol") != "MCP",
+                    "legacy_turn_id": old_id,
+                    "legacy_role": "response",
+                    "status": resp_meta.get("status") or "ok",
+                }
+                agent_meta.pop("attachments", None)
+                if resp_text or resp_atts:
+                    agent_meta.setdefault("last_good_cache", {"text": resp_text, "attachments": resp_atts})
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO chat_messages(
+                        id, session_id, seq, kind, actor_json, locked, reply_to, input_binding_json,
+                        raw_text, rendered_text, text, attachments_json, muted_from_ctx, starred,
+                        pinned_order, meta_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'agent', ?, 1, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        old_id,
+                        sid,
+                        int(old["seq"]) * 2,
+                        json.dumps(agent_actor, ensure_ascii=False),
+                        new_user_id,
+                        raw_text,
+                        rendered_text,
+                        resp_text,
+                        json.dumps(resp_atts, ensure_ascii=False),
+                        int(old["muted_from_ctx"]),
+                        int(old["starred"]),
+                        old["pinned_order"],
+                        json.dumps(agent_meta, ensure_ascii=False),
+                        float(old["created_at"]),
+                        float(old["updated_at"]),
+                    ),
+                )
+            migrated_count += 1
+
+        for sid in touched_sessions:
+            rows = conn.execute(
+                "SELECT id FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
+                (sid,),
+            ).fetchall()
+            for idx, r in enumerate(rows, start=1):
+                conn.execute("UPDATE chat_messages SET seq = ? WHERE id = ?", (idx, r["id"]))
+
+        # Ensure sqlite_sequence stays above all inserted IDs
+        max_id_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM chat_messages").fetchone()
+        max_id_val = int(max_id_row[0] or 0)
+        seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='chat_messages'").fetchone()
+        if seq_row is None:
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('chat_messages', ?)", (max_id_val,))
+        elif int(seq_row[0] or 0) < max_id_val:
+            conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name='chat_messages'", (max_id_val,))
+        return migrated_count
+
+    def migrate_legacy_turns(self) -> int:
+        with self._lock, self._connect() as conn:
+            return self._migrate_chat_turns_to_messages_locked(conn)
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            prompts_cnt = conn.execute("SELECT COUNT(*) FROM prompts").fetchone()[0]
+            history_cnt = conn.execute("SELECT COUNT(*) FROM history").fetchone()[0]
+            rules_cnt = conn.execute("SELECT COUNT(*) FROM rule_sets").fetchone()[0]
+            sessions_cnt = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
+            messages_cnt = conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0]
+            turns_cnt = conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0]
+            by_kind = {
+                r["kind"]: r["cnt"]
+                for r in conn.execute("SELECT kind, COUNT(*) AS cnt FROM prompts GROUP BY kind").fetchall()
+            }
+            return {
+                "prompts": prompts_cnt,
+                "history": history_cnt,
+                "rule_sets": rules_cnt,
+                "sessions": sessions_cnt,
+                "messages": messages_cnt,
+                "turns": max(turns_cnt, messages_cnt),
+                "by_kind": by_kind,
+                "db_path": str(self.db_path),
+            }
+
+    # --- Chat Sessions & QAAAAAA Atomic Messages ---
+
+    @staticmethod
+    def _normalize_assembly_items(raw_items: Any, valid_turn_ids: Optional[set] = None) -> List[Dict[str, Any]]:
+        if not isinstance(raw_items, list):
+            return []
+        # Pre-reserve canonical IDs for valid "turn", "message", and "latest" items so earlier
+        # non-turn/non-latest items cannot hijack their deterministic IDs.
+        reserved_ids = set()
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            rt = str(raw.get("type") or "").strip().lower()
+            if rt == "turn":
+                try:
+                    tid = int(raw.get("turn_id") if raw.get("turn_id") is not None else raw.get("message_id"))
+                except (TypeError, ValueError):
+                    continue
+                if valid_turn_ids is None or tid in valid_turn_ids:
+                    reserved_ids.add(f"turn_{tid}")
+            elif rt == "message":
+                try:
+                    mid = int(raw.get("message_id") if raw.get("message_id") is not None else raw.get("turn_id"))
+                except (TypeError, ValueError):
+                    continue
+                if valid_turn_ids is None or mid in valid_turn_ids:
+                    reserved_ids.add(f"msg_{mid}")
+            elif rt == "latest":
+                reserved_ids.add("latest")
+
+        out: List[Dict[str, Any]] = []
+        seen_ids = set()
+        seen_turns = set()
+        seen_messages = set()
+        seen_latest = False
+
+        def _alloc_id(raw_id: Any, prefix: str) -> str:
+            cand = str(raw_id or "").strip()
+            if not cand or cand in seen_ids or cand in reserved_ids:
+                cand = f"{prefix}_{uuid.uuid4().hex[:6]}"
+                while cand in seen_ids or cand in reserved_ids:
+                    cand = f"{prefix}_{uuid.uuid4().hex[:6]}"
+            seen_ids.add(cand)
+            return cand
+
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            itype = str(raw.get("type") or "").strip().lower()
+            if itype == "turn":
+                try:
+                    tid = int(raw.get("turn_id") if raw.get("turn_id") is not None else raw.get("message_id"))
+                except (TypeError, ValueError):
+                    continue
+                if valid_turn_ids is not None and tid not in valid_turn_ids:
+                    continue
+                if tid in seen_turns:
+                    continue
+                seen_turns.add(tid)
+                item_id = f"turn_{tid}"
+                seen_ids.add(item_id)
+                out.append({"id": item_id, "type": "turn", "turn_id": tid})
+            elif itype == "message":
+                try:
+                    mid = int(raw.get("message_id") if raw.get("message_id") is not None else raw.get("turn_id"))
+                except (TypeError, ValueError):
+                    continue
+                if valid_turn_ids is not None and mid not in valid_turn_ids:
+                    continue
+                if mid in seen_messages:
+                    continue
+                seen_messages.add(mid)
+                item_id = f"msg_{mid}"
+                seen_ids.add(item_id)
+                out.append({"id": item_id, "type": "message", "message_id": mid})
+            elif itype == "latest":
+                if seen_latest:
+                    continue
+                seen_latest = True
+                seen_ids.add("latest")
+                out.append({"id": "latest", "type": "latest"})
+            elif itype == "external":
+                item_id = _alloc_id(raw.get("id"), "ext")
+                out.append({"id": item_id, "type": "external", "label": str(raw.get("label") or "外部输入").strip() or "外部输入"})
+            elif itype == "text":
+                item_id = _alloc_id(raw.get("id"), "txt")
+                content = str(raw.get("content") or "")
+                label = str(raw.get("label") or "").strip() or (content.strip().splitlines()[0][:18] if content.strip() else "固定文本")
+                entry: Dict[str, Any] = {"id": item_id, "type": "text", "label": label, "content": content}
+                if raw.get("source_turn_id") is not None:
+                    try:
+                        entry["source_turn_id"] = int(raw.get("source_turn_id"))
+                    except (TypeError, ValueError):
+                        pass
+                if raw.get("source_message_id") is not None:
+                    try:
+                        entry["source_message_id"] = int(raw.get("source_message_id"))
+                    except (TypeError, ValueError):
+                        pass
+                if raw.get("source_seq") is not None:
+                    try:
+                        entry["source_seq"] = int(raw.get("source_seq"))
+                    except (TypeError, ValueError):
+                        pass
+                srole = str(raw.get("source_role") or "").strip().lower()
+                if srole in ("request", "response"):
+                    entry["source_role"] = srole
+                out.append(entry)
+            elif itype == "separator":
+                item_id = _alloc_id(raw.get("id"), "sep")
+                sep_kind = str(raw.get("sep_kind") or "newline").strip().lower()
+                if sep_kind not in ("newline", "comma"):
+                    sep_kind = "newline"
+                out.append({"id": item_id, "type": "separator", "sep_kind": sep_kind})
+        return out
+
+    @staticmethod
+    def _sanitize_output_name(raw_name: Any, fallback: str, used_names: set) -> str:
+        base = re.sub(r"[\r\n\t]+", " ", str(raw_name or "")).strip()[:40]
+        if not base:
+            base = fallback
+        cand = base
+        idx = 2
+        while cand.casefold() in used_names:
+            cand = f"{base}_{idx}"
+            idx += 1
+        used_names.add(cand.casefold())
+        return cand
+
+    @classmethod
+    def _normalize_outputs(
+        cls,
+        raw_outputs: Any,
+        *,
+        fallback_assembly: Optional[List[Dict[str, Any]]] = None,
+        valid_turn_ids: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        used_ids = set()
+        used_names = set()
+
+        def _alloc_out_id(raw_id: Any, prefix: str) -> str:
+            cand = str(raw_id or "").strip()
+            if not cand or cand in used_ids:
+                cand = f"{prefix}_{uuid.uuid4().hex[:6]}"
+                while cand in used_ids:
+                    cand = f"{prefix}_{uuid.uuid4().hex[:6]}"
+            used_ids.add(cand)
+            return cand
+
+        if isinstance(raw_outputs, list) and len(raw_outputs) > 0:
+            for idx, raw in enumerate(raw_outputs):
+                if not isinstance(raw, dict):
+                    continue
+                kind = str(raw.get("kind") or "string").strip().lower()
+                if kind not in ("string", "image"):
+                    kind = "string"
+                if kind == "string":
+                    default_name = "prompt" if idx == 0 else f"text_{idx + 1}"
+                    oid = _alloc_out_id(raw.get("id") or ("out_prompt" if idx == 0 else ""), "out")
+                    name = cls._sanitize_output_name(raw.get("name"), default_name, used_names)
+                    items = cls._normalize_assembly_items(raw.get("items") or [], valid_turn_ids=valid_turn_ids)
+                    out.append({
+                        "id": oid,
+                        "name": name,
+                        "kind": "string",
+                        "items": items,
+                    })
+                else:
+                    default_name = f"image_{idx + 1}" if idx > 0 else "image"
+                    oid = _alloc_out_id(raw.get("id"), "out_img")
+                    name = cls._sanitize_output_name(raw.get("name"), default_name, used_names)
+                    source = str(raw.get("source") or "unbound").strip().lower()
+                    if source not in ("attachment", "wired", "unbound"):
+                        source = "unbound"
+                    fname = Path(str(raw.get("filename") or "")).name if raw.get("filename") else ""
+                    if source == "attachment" and not fname:
+                        source = "unbound"
+                    if source == "unbound" and fname:
+                        source = "attachment"
+                    img_entry: Dict[str, Any] = {
+                        "id": oid,
+                        "name": name,
+                        "kind": "image",
+                        "source": source,
+                        "filename": fname if source == "attachment" else "",
+                        "image_name": str(raw.get("image_name") or fname)[:64] if source == "attachment" else "",
+                    }
+                    if raw.get("turn_seq") is not None:
+                        try:
+                            img_entry["turn_seq"] = int(raw.get("turn_seq"))
+                        except (TypeError, ValueError):
+                            pass
+                    trole = str(raw.get("turn_role") or "").strip().lower()
+                    if trole in ("request", "response", "upload", "wired"):
+                        img_entry["turn_role"] = trole
+                    out.append(img_entry)
+
+        if not out:
+            base_items = cls._normalize_assembly_items(fallback_assembly or [], valid_turn_ids=valid_turn_ids)
+            out.append({
+                "id": "out_prompt",
+                "name": "prompt",
+                "kind": "string",
+                "items": base_items,
+            })
+        elif out[0].get("kind") != "string":
+            # Slot 0 MUST remain STRING to match ComfyUI RETURN_TYPES[0] == "STRING"
+            base_items = cls._normalize_assembly_items(fallback_assembly or [], valid_turn_ids=valid_turn_ids)
+            out.insert(
+                0,
+                {
+                    "id": _alloc_out_id("out_prompt", "out"),
+                    "name": cls._sanitize_output_name("prompt", "prompt", used_names),
+                    "kind": "string",
+                    "items": base_items,
+                },
+            )
+        return out
+
+    @staticmethod
+    def _first_string_output_index(outputs: List[Dict[str, Any]]) -> int:
+        for idx, o in enumerate(outputs):
+            if isinstance(o, dict) and o.get("kind") == "string":
+                return idx
+        return -1
+
+    @staticmethod
+    def _row_to_session(
+        row: sqlite3.Row,
+        turn_count: Optional[int] = None,
+        message_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        keys = row.keys()
+        try:
+            raw_asm = json.loads(row["assembly_json"] or "[]") if "assembly_json" in keys else []
+        except Exception:
+            raw_asm = []
+        try:
+            raw_outputs = json.loads(row["outputs_json"] or "[]") if "outputs_json" in keys else []
+        except Exception:
+            raw_outputs = []
+        try:
+            raw_rcfg = json.loads(row["replay_config_json"] or "{}") if "replay_config_json" in keys else {}
+            if not isinstance(raw_rcfg, dict):
+                raw_rcfg = {}
+        except Exception:
+            raw_rcfg = {}
+        replay_config = {k: v for k, v in raw_rcfg.items()}
+        if "privacy_mode" in replay_config and replay_config["privacy_mode"] not in ("session", "final_only"):
+            replay_config["privacy_mode"] = "session"
+
+        norm_asm = PromptDatabase._normalize_assembly_items(raw_asm)
+        norm_outputs = PromptDatabase._normalize_outputs(raw_outputs, fallback_assembly=norm_asm)
+        primary_idx = PromptDatabase._first_string_output_index(norm_outputs)
+        primary_items = list(norm_outputs[primary_idx]["items"]) if primary_idx >= 0 else norm_asm
+        out = {
+            "id": row["id"],
+            "title": row["title"],
+            "alias": str(row["alias"] or "") if "alias" in keys else "",
+            "join_mode": row["join_mode"] or "newline",
+            "append_latest": bool(row["append_latest"]),
+            "assembly_items": primary_items,
+            "outputs": norm_outputs,
+            "has_explicit_outputs": bool(isinstance(raw_outputs, list) and len(raw_outputs) > 0),
+            "focused_node_id": str(row["focused_node_id"] or "") if "focused_node_id" in keys else "",
+            "focused_node_title": str(row["focused_node_title"] or "") if "focused_node_title" in keys else "",
+            "focused_at": float(row["focused_at"] or 0.0) if "focused_at" in keys else 0.0,
+            "replay_config": replay_config,
+            "privacy_mode": str(replay_config.get("privacy_mode") or "session"),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if turn_count is not None:
+            out["turn_count"] = turn_count
+        if message_count is not None:
+            out["message_count"] = message_count
+        return out
+
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            actor = json.loads(row["actor_json"] or "{}")
+            if not isinstance(actor, dict):
+                actor = {}
+        except Exception:
+            actor = {}
+        try:
+            atts = json.loads(row["attachments_json"] or "[]")
+            if not isinstance(atts, list):
+                atts = []
+        except Exception:
+            atts = []
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        input_binding = None
+        if row["input_binding_json"]:
+            try:
+                parsed_ib = json.loads(row["input_binding_json"])
+                if isinstance(parsed_ib, dict):
+                    input_binding = parsed_ib
+            except Exception:
+                input_binding = None
+        return {
+            "id": int(row["id"]),
+            "session_id": row["session_id"],
+            "seq": int(row["seq"]),
+            "kind": row["kind"],
+            "actor": actor,
+            "locked": bool(row["locked"]),
+            "reply_to": int(row["reply_to"]) if row["reply_to"] is not None else None,
+            "input_binding": input_binding,
+            "raw_text": row["raw_text"],
+            "rendered_text": row["rendered_text"],
+            "text": row["text"],
+            "attachments": atts,
+            "muted_from_ctx": bool(row["muted_from_ctx"]),
+            "starred": bool(row["starred"]),
+            "pinned_order": row["pinned_order"],
+            "meta": meta,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_run_snapshot(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            replayed_seqs = json.loads(row["replayed_seqs_json"] or "[]")
+        except Exception:
+            replayed_seqs = []
+        try:
+            outputs = json.loads(row["outputs_json"] or "[]")
+        except Exception:
+            outputs = []
+        try:
+            snapshot = json.loads(row["snapshot_json"] or "{}")
+        except Exception:
+            snapshot = {}
+        return {
+            "id": int(row["id"]),
+            "session_id": row["session_id"],
+            "seed": _from_sqlite_i64(row["seed"]),
+            "trigger_source": row["trigger_source"],
+            "replayed_seqs": replayed_seqs if isinstance(replayed_seqs, list) else [],
+            "outputs": outputs if isinstance(outputs, list) else [],
+            "snapshot": snapshot if isinstance(snapshot, dict) else {},
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _row_to_turn(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            req = json.loads(row["request_json"] or "{}")
+            if not isinstance(req, dict):
+                req = {}
+        except Exception:
+            req = {}
+        try:
+            meta = json.loads(row["response_meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "seq": row["seq"],
+            "engine": row["engine"],
+            "model_used": row["model_used"],
+            "request": req,
+            "response_text": row["response_text"],
+            "response_meta": meta,
+            "pinned_order": row["pinned_order"],
+            "starred": bool(row["starred"]),
+            "muted_from_ctx": bool(row["muted_from_ctx"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def resolve_session_id(self, id_or_alias: str) -> Optional[str]:
+        """Resolve a session ID or case-insensitive alias to a canonical session_id."""
+        key = (id_or_alias or "").strip()
+        if not key:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT id FROM chat_sessions WHERE id = ?", (key,)).fetchone()
+            if row:
+                return str(row["id"])
+            row = conn.execute(
+                "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != ''",
+                (key,),
+            ).fetchone()
+            return str(row["id"]) if row else None
+
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Read-only lookup for an existing chat session without implicitly creating it."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+            if not row:
+                return None
+            mcnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (sid,)).fetchone()[0]
+            turns_cnt = len(self.project_turns_from_messages(
+                [self._row_to_message(r) for r in conn.execute(
+                    "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (sid,)
+                ).fetchall()]
+            ))
+            return self._row_to_session(row, turn_count=turns_cnt, message_count=mcnt)
+
+    def ensure_session(self, session_id: Optional[str] = None, title: str = "默认会话") -> Dict[str, Any]:
+        sid = (session_id or "").strip() or "default"
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+            if row:
+                mcnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (sid,)).fetchone()[0]
+                turns_cnt = len(self.project_turns_from_messages(
+                    [self._row_to_message(r) for r in conn.execute(
+                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (sid,)
+                    ).fetchall()]
+                ))
+                return self._row_to_session(row, turn_count=turns_cnt, message_count=mcnt)
+            conn.execute(
+                """
+                INSERT INTO chat_sessions(id, title, join_mode, append_latest, created_at, updated_at)
+                VALUES (?, ?, 'newline', 0, ?, ?)
+                """,
+                (sid, title or "默认会话", now, now),
+            )
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+            return self._row_to_session(row, turn_count=0, message_count=0)
+
+    def create_session(self, title: str = "", *, alias: str = "") -> Dict[str, Any]:
+        sid = f"sess_{uuid.uuid4().hex[:10]}"
+        now = _now_ts()
+        clean_alias = re.sub(r"[\r\n\t]+", " ", str(alias or "")).strip()[:64]
+        with self._lock, self._connect() as conn:
+            if clean_alias:
+                clash = conn.execute(
+                    "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != ''",
+                    (clean_alias,),
+                ).fetchone()
+                if clash:
+                    raise ValueError(f"会话别名 '{clean_alias}' 已被占用。")
+            cnt = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
+            final_title = (title or "").strip() or f"会话 #{cnt + 1}"
+            conn.execute(
+                """
+                INSERT INTO chat_sessions(id, title, alias, join_mode, append_latest, created_at, updated_at)
+                VALUES (?, ?, ?, 'newline', 0, ?, ?)
+                """,
+                (sid, final_title, clean_alias, now, now),
+            )
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+            return self._row_to_session(row, turn_count=0, message_count=0)
+
+    def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, COUNT(m.id) AS message_count
+                FROM chat_sessions s
+                LEFT JOIN chat_messages m ON m.session_id = s.id
+                GROUP BY s.id
+                ORDER BY s.updated_at DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            if not rows:
+                return [self.ensure_session("default")]
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                mcnt = int(r["message_count"] or 0)
+                tcnt = len(self.project_turns_from_messages(
+                    [self._row_to_message(mr) for mr in conn.execute(
+                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (r["id"],)
+                    ).fetchall()]
+                )) if mcnt else 0
+                out.append(self._row_to_session(r, turn_count=tcnt, message_count=mcnt))
+            return out
+
+    def list_sessions_with_focus(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """List sessions with the most recently focused canvas session sorted to the top."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, COUNT(m.id) AS message_count
+                FROM chat_sessions s
+                LEFT JOIN chat_messages m ON m.session_id = s.id
+                GROUP BY s.id
+                ORDER BY s.focused_at DESC, s.updated_at DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            if not rows:
+                sess = self.ensure_session("default")
+                sess["focused"] = False
+                return [sess]
+            top_focused_id = rows[0]["id"] if float(rows[0]["focused_at"] or 0) > 0 else None
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                mcnt = int(r["message_count"] or 0)
+                tcnt = len(self.project_turns_from_messages(
+                    [self._row_to_message(mr) for mr in conn.execute(
+                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (r["id"],)
+                    ).fetchall()]
+                )) if mcnt else 0
+                item = self._row_to_session(r, turn_count=tcnt, message_count=mcnt)
+                item["focused"] = bool(top_focused_id and r["id"] == top_focused_id)
+                out.append(item)
+            return out
+
+    def set_session_alias(self, session_id: str, alias: str) -> Dict[str, Any]:
+        self.ensure_session(session_id)
+        clean_alias = re.sub(r"[\r\n\t]+", " ", str(alias or "")).strip()[:64]
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            if clean_alias:
+                clash = conn.execute(
+                    "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != '' AND id != ?",
+                    (clean_alias, session_id),
+                ).fetchone()
+                if clash:
+                    raise ValueError(f"会话别名 '{clean_alias}' 已被其他会话占用。")
+            conn.execute(
+                "UPDATE chat_sessions SET alias = ?, updated_at = ? WHERE id = ?",
+                (clean_alias, now, session_id),
+            )
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            return self._row_to_session(row)
+
+    def set_session_focus(
+        self,
+        session_id: str,
+        *,
+        node_id: str = "",
+        node_title: str = "",
+        snapshot_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        self.ensure_session(session_id)
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            try:
+                rcfg = json.loads(row["replay_config_json"] or "{}")
+                if not isinstance(rcfg, dict):
+                    rcfg = {}
+            except Exception:
+                rcfg = {}
+            if snapshot_mode is not None:
+                sm = str(snapshot_mode).strip().lower()
+                if sm == "final_only":
+                    rcfg["privacy_mode"] = "final_only"
+                elif sm == "session" and rcfg.get("privacy_mode") != "final_only":
+                    rcfg["privacy_mode"] = "session"
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET focused_node_id = ?, focused_node_title = ?, focused_at = ?, replay_config_json = ?
+                WHERE id = ?
+                """,
+                (
+                    str(node_id or "")[:64],
+                    str(node_title or "")[:120],
+                    now,
+                    json.dumps(rcfg, ensure_ascii=False),
+                    session_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            return self._row_to_session(updated)
+
+    @staticmethod
+    def validate_outputs_mutation(
+        existing_outputs: List[Dict[str, Any]],
+        proposed_outputs: List[Dict[str, Any]],
+    ) -> Tuple[bool, str]:
+        """Anti-disconnect guardrail: forbid deleting/reordering existing ports, changing kind, or non-string slot 0."""
+        if not isinstance(proposed_outputs, list) or not proposed_outputs:
+            return False, "ANTI_DISCONNECT: 输出端口列表不能为空。"
+        first_output = proposed_outputs[0]
+        if not isinstance(first_output, dict) or str(first_output.get("kind") or "string").lower() != "string":
+            return False, "ANTI_DISCONNECT: 0 号输出端口必须保持为 STRING 类型。"
+        if len(proposed_outputs) < len(existing_outputs):
+            return False, "ANTI_DISCONNECT: 严禁删除既有输出端口，以免画布下游连线静默断线。"
+        for idx, old_port in enumerate(existing_outputs):
+            new_port = proposed_outputs[idx]
+            if not isinstance(new_port, dict):
+                return False, f"ANTI_DISCONNECT: 端口 #{idx + 1} 结构无效。"
+            old_id = str(old_port.get("id") or "")
+            new_id = str(new_port.get("id") or "")
+            old_name = str(old_port.get("name") or "")
+            new_name = str(new_port.get("name") or "")
+            if old_id and new_id != old_id:
+                return False, f"ANTI_DISCONNECT: 不能修改已存在端口「{old_name or idx + 1}」的 id（{old_id} -> {new_id}）。"
+            if old_name and new_name and old_name.casefold() != new_name.casefold() and not old_id:
+                return False, f"ANTI_DISCONNECT: 严禁重排或替换既有端口「{old_name}」(#{idx + 1})。"
+            old_kind = str(old_port.get("kind") or "string").lower()
+            new_kind = str(new_port.get("kind") or "string").lower()
+            if old_kind != new_kind:
+                return False, f"ANTI_DISCONNECT: 严禁变更既有端口「{old_name or idx + 1}」的类型（{old_kind} -> {new_kind}）。"
+        return True, ""
+
+    def bind_session_output(
+        self,
+        session_id: str,
+        *,
+        port_name: str = "prompt",
+        kind: str = "string",
+        items: Optional[List[Dict[str, Any]]] = None,
+        image_filename: Optional[str] = None,
+        image_source: Optional[str] = None,
+        create_if_missing: bool = True,
+        turn_seq: Optional[int] = None,
+        turn_role: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update an existing named output port or append a new one under anti-disconnect guardrails."""
+        sess = self.ensure_session(session_id)
+        if not sess.get("has_explicit_outputs"):
+            existing_outputs = [dict(o) for o in self.get_effective_outputs(session_id)]
+        else:
+            existing_outputs = [dict(o) for o in (sess.get("outputs") or [])]
+        target_name = str(port_name or "prompt").strip() or "prompt"
+        target_kind = "image" if str(kind or "string").strip().lower() == "image" else "string"
+
+        match_idx = -1
+        for idx, o in enumerate(existing_outputs):
+            if str(o.get("name") or "").strip().casefold() == target_name.casefold() or str(o.get("id") or "") == target_name:
+                match_idx = idx
+                break
+
+        proposed = [dict(o) for o in existing_outputs]
+        if match_idx >= 0:
+            cur_port = dict(proposed[match_idx])
+            cur_kind = str(cur_port.get("kind") or "string").lower()
+            if cur_kind != target_kind:
+                raise ValueError(
+                    f"ANTI_DISCONNECT: 既有端口「{cur_port.get('name')}」类型为 {cur_kind}，严禁变更为 {target_kind}。"
+                )
+            if cur_kind == "string":
+                cur_port["items"] = list(items) if items is not None else list(cur_port.get("items") or [])
+            else:
+                src = str(image_source or ("attachment" if image_filename else cur_port.get("source") or "unbound")).lower()
+                if src not in ("attachment", "wired", "unbound"):
+                    src = "unbound"
+                cur_port["source"] = src
+                if src == "attachment":
+                    fn = Path(str(image_filename or cur_port.get("filename") or "")).name
+                    cur_port["filename"] = fn
+                    cur_port["image_name"] = fn[:64]
+                else:
+                    cur_port["filename"] = ""
+                    cur_port["image_name"] = ""
+                if turn_seq is not None:
+                    cur_port["turn_seq"] = int(turn_seq)
+                if turn_role:
+                    cur_port["turn_role"] = str(turn_role)
+            proposed[match_idx] = cur_port
+        else:
+            if not create_if_missing:
+                raise ValueError(f"输出端口「{target_name}」不存在且 create_if_missing=False。")
+            if target_kind == "string":
+                proposed.append({
+                    "id": f"out_{uuid.uuid4().hex[:6]}",
+                    "name": target_name,
+                    "kind": "string",
+                    "items": list(items or []),
+                })
+            else:
+                src = str(image_source or ("attachment" if image_filename else "unbound")).lower()
+                if src not in ("attachment", "wired", "unbound"):
+                    src = "unbound"
+                fn = Path(str(image_filename or "")).name if src == "attachment" else ""
+                new_port: Dict[str, Any] = {
+                    "id": f"out_img_{uuid.uuid4().hex[:6]}",
+                    "name": target_name,
+                    "kind": "image",
+                    "source": src,
+                    "filename": fn,
+                    "image_name": fn[:64] if fn else "",
+                }
+                if turn_seq is not None:
+                    new_port["turn_seq"] = int(turn_seq)
+                if turn_role:
+                    new_port["turn_role"] = str(turn_role)
+                proposed.append(new_port)
+
+        ok, err = self.validate_outputs_mutation(existing_outputs, proposed)
+        if not ok:
+            raise ValueError(err)
+        return self.update_session(session_id, {"outputs": proposed})
+
+    def update_session(self, session_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        self.ensure_session(session_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            title = str(patch.get("title", row["title"])).strip() or row["title"]
+            join_mode = str(patch.get("join_mode", row["join_mode"]))
+            if join_mode not in ("newline", "comma"):
+                join_mode = "newline"
+            append_latest = 1 if patch.get("append_latest", bool(row["append_latest"])) else 0
+            existing_sess = self._row_to_session(row)
+            existing_asm = existing_sess["assembly_items"]
+            existing_outputs = existing_sess["outputs"]
+            now = _now_ts()
+
+            alias_val = str(row["alias"] or "")
+            if "alias" in patch:
+                alias_val = re.sub(r"[\r\n\t]+", " ", str(patch.get("alias") or "")).strip()[:64]
+                if alias_val:
+                    clash = conn.execute(
+                        "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != '' AND id != ?",
+                        (alias_val, session_id),
+                    ).fetchone()
+                    if clash:
+                        raise ValueError(f"会话别名 '{alias_val}' 已被其他会话占用。")
+
+            rcfg = dict(existing_sess.get("replay_config") or {})
+            if isinstance(patch.get("replay_config"), dict):
+                rcfg.update(patch["replay_config"])
+            sm_raw = patch.get("snapshot_mode") or patch.get("privacy_mode")
+            if sm_raw is not None:
+                sm = str(sm_raw).strip().lower()
+                if sm in ("session", "final_only"):
+                    rcfg["privacy_mode"] = sm
+
+            valid_ids = {
+                int(r["id"])
+                for r in conn.execute("SELECT id FROM chat_messages WHERE session_id = ?", (session_id,)).fetchall()
+            }
+
+            if "outputs" in patch:
+                outputs = self._normalize_outputs(
+                    patch.get("outputs"),
+                    fallback_assembly=existing_asm,
+                    valid_turn_ids=valid_ids,
+                )
+                primary_idx = self._first_string_output_index(outputs)
+                items = list(outputs[primary_idx]["items"]) if primary_idx >= 0 else []
+                conn.execute("UPDATE chat_messages SET pinned_order = NULL WHERE session_id = ?", (session_id,))
+                pin_idx = 1
+                for item in items:
+                    if item["type"] in ("turn", "message"):
+                        ref_id = int(item.get("turn_id") if item["type"] == "turn" else item.get("message_id"))
+                        conn.execute(
+                            "UPDATE chat_messages SET pinned_order = ?, updated_at = ? WHERE session_id = ? AND id = ?",
+                            (pin_idx, now, session_id, ref_id),
+                        )
+                        pin_idx += 1
+                append_latest = 1 if any(i["type"] == "latest" for i in items) else 0
+                assembly_json = json.dumps(items, ensure_ascii=False)
+                outputs_json = json.dumps(outputs, ensure_ascii=False)
+            elif "assembly_items" in patch:
+                items = self._normalize_assembly_items(patch.get("assembly_items"), valid_turn_ids=valid_ids)
+                conn.execute("UPDATE chat_messages SET pinned_order = NULL WHERE session_id = ?", (session_id,))
+                pin_idx = 1
+                for item in items:
+                    if item["type"] in ("turn", "message"):
+                        ref_id = int(item.get("turn_id") if item["type"] == "turn" else item.get("message_id"))
+                        conn.execute(
+                            "UPDATE chat_messages SET pinned_order = ?, updated_at = ? WHERE session_id = ? AND id = ?",
+                            (pin_idx, now, session_id, ref_id),
+                        )
+                        pin_idx += 1
+                append_latest = 1 if any(i["type"] == "latest" for i in items) else 0
+                assembly_json = json.dumps(items, ensure_ascii=False)
+                outputs = [dict(o) for o in existing_outputs]
+                primary_idx = self._first_string_output_index(outputs)
+                if primary_idx >= 0:
+                    outputs[primary_idx] = {**outputs[primary_idx], "items": items}
+                else:
+                    outputs.insert(0, {"id": "out_prompt", "name": "prompt", "kind": "string", "items": items})
+                outputs_json = json.dumps(outputs, ensure_ascii=False)
+            else:
+                items = list(existing_asm)
+                outputs = [dict(o) for o in existing_outputs]
+                if "append_latest" in patch and items:
+                    has_latest = any(i["type"] == "latest" for i in items)
+                    if append_latest and not has_latest:
+                        items.append({"id": "latest", "type": "latest"})
+                    elif not append_latest and has_latest:
+                        items = [i for i in items if i["type"] != "latest"]
+                    primary_idx = self._first_string_output_index(outputs)
+                    if primary_idx >= 0:
+                        outputs[primary_idx] = {**outputs[primary_idx], "items": items}
+                assembly_json = json.dumps(items, ensure_ascii=False)
+                outputs_json = (
+                    json.dumps(outputs, ensure_ascii=False)
+                    if existing_sess.get("has_explicit_outputs") or ("append_latest" in patch and items)
+                    else (row["outputs_json"] or "[]")
+                )
+
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET title = ?, alias = ?, join_mode = ?, append_latest = ?, assembly_json = ?,
+                    outputs_json = ?, replay_config_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    title,
+                    alias_val,
+                    join_mode,
+                    append_latest,
+                    assembly_json,
+                    outputs_json,
+                    json.dumps(rcfg, ensure_ascii=False),
+                    now,
+                    session_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            mcnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (session_id,)).fetchone()[0]
+            turns_cnt = len(self.project_turns_from_messages(
+                [self._row_to_message(r) for r in conn.execute(
+                    "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (session_id,)
+                ).fetchall()]
+            ))
+            return self._row_to_session(updated, turn_count=turns_cnt, message_count=mcnt)
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM chat_turns WHERE session_id = ?", (session_id,))
+            cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    # --- Run Snapshots ---
+
+    def add_run_snapshot(
+        self,
+        *,
+        session_id: str,
+        seed: int = 0,
+        trigger_source: str = "comfy_queue",
+        replayed_seqs: Optional[List[int]] = None,
+        outputs: Optional[List[Dict[str, Any]]] = None,
+        snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self.ensure_session(session_id)
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO run_snapshots(
+                    session_id, seed, trigger_source, replayed_seqs_json, outputs_json, snapshot_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    _to_sqlite_i64(seed),
+                    str(trigger_source or "comfy_queue"),
+                    json.dumps(list(replayed_seqs or []), ensure_ascii=False),
+                    json.dumps(list(outputs or []), ensure_ascii=False),
+                    json.dumps(dict(snapshot or {}), ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_run_snapshot(row)
+
+    def list_run_snapshots(
+        self, session_id: str, limit: int = 20, *, exclude_final_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if not exclude_final_only:
+            self.ensure_session(session_id)
+        privacy_filter = f"AND {_PUBLIC_SNAPSHOT_SESSION}" if exclude_final_only else ""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT rs.* FROM run_snapshots rs
+                LEFT JOIN chat_sessions s ON s.id = rs.session_id
+                WHERE rs.session_id = ? {privacy_filter}
+                ORDER BY rs.created_at DESC, rs.id DESC LIMIT ?
+                """,
+                (session_id, int(limit)),
+            ).fetchall()
+            return [self._row_to_run_snapshot(r) for r in rows]
+
+    def list_all_run_snapshots(
+        self, session_id: str = "", limit: int = 50, *, exclude_final_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """List recent run snapshots across all sessions (or a single session/alias), enriched with session_title."""
+        sid_raw = str(session_id or "").strip()
+        target_sid = ""
+        if sid_raw:
+            resolved = self.resolve_session_id(sid_raw)
+            target_sid = resolved if resolved else sid_raw
+        conditions = []
+        params = []
+        if target_sid:
+            conditions.append("rs.session_id = ?")
+            params.append(target_sid)
+        if exclude_final_only:
+            conditions.append(_PUBLIC_SNAPSHOT_SESSION)
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT rs.*, COALESCE(s.title, '') AS session_title
+                FROM run_snapshots rs
+                LEFT JOIN chat_sessions s ON s.id = rs.session_id
+                {where}
+                ORDER BY rs.created_at DESC, rs.id DESC
+                LIMIT ?
+                """,
+                (*params, int(limit)),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                item = self._row_to_run_snapshot(r)
+                item["session_title"] = str(r["session_title"] or "")
+                out.append(item)
+            return out
+
+    def find_sessions_for_attachment(self, filename: str) -> List[Dict[str, Any]]:
+        """Find sessions that reference an attachment in messages, image bindings, or outputs."""
+        fname = Path(str(filename or "")).name
+        if not fname:
+            return []
+        matched_ids = set()
+        with self._lock, self._connect() as conn:
+            msg_rows = conn.execute(
+                """
+                SELECT session_id, attachments_json, input_binding_json FROM chat_messages
+                WHERE attachments_json LIKE ? OR input_binding_json LIKE ?
+                """,
+                (f"%{fname}%", f"%{fname}%"),
+            ).fetchall()
+            for r in msg_rows:
+                try:
+                    atts = json.loads(r["attachments_json"] or "[]")
+                    if any(isinstance(a, dict) and Path(str(a.get("filename") or "")).name == fname for a in atts):
+                        matched_ids.add(r["session_id"])
+                        continue
+                except Exception:
+                    pass
+                try:
+                    binding = json.loads(r["input_binding_json"] or "{}")
+                    if any(
+                        isinstance(src, dict)
+                        and str(src.get("type") or "").lower() in ("attachment", "message")
+                        and Path(str(src.get("filename") or "")).name == fname
+                        for src in binding.get("images_from") or []
+                    ):
+                        matched_ids.add(r["session_id"])
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            sess_rows = conn.execute(
+                "SELECT * FROM chat_sessions WHERE outputs_json LIKE ?",
+                (f"%{fname}%",),
+            ).fetchall()
+            for r in sess_rows:
+                try:
+                    outs = json.loads(r["outputs_json"] or "[]")
+                    if any(
+                        isinstance(o, dict)
+                        and o.get("kind") == "image"
+                        and Path(str(o.get("filename") or "")).name == fname
+                        for o in outs
+                    ):
+                        matched_ids.add(r["id"])
+                except Exception:
+                    pass
+            if not matched_ids:
+                return []
+            placeholders = ",".join("?" for _ in matched_ids)
+            rows = conn.execute(
+                f"SELECT * FROM chat_sessions WHERE id IN ({placeholders})",
+                tuple(matched_ids),
+            ).fetchall()
+            return [self._row_to_session(r) for r in rows]
+
+    # --- Atomic Messages CRUD (QAAAAAA) ---
+
+    def list_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        self.ensure_session(session_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
+                (session_id,),
+            ).fetchall()
+            return [self._row_to_message(r) for r in rows]
+
+    def get_message(self, message_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(message_id),)).fetchone()
+            return self._row_to_message(row) if row else None
+
+    def add_message(
+        self,
+        *,
+        session_id: str,
+        kind: str,
+        actor: Dict[str, Any],
+        raw_text: str = "",
+        rendered_text: str = "",
+        text: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None,
+        locked: bool = True,
+        reply_to: Optional[int] = None,
+        input_binding: Optional[Dict[str, Any]] = None,
+        muted_from_ctx: bool = False,
+        starred: bool = False,
+        pinned_order: Optional[int] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        pin_immediately: bool = False,
+    ) -> Dict[str, Any]:
+        self.ensure_session(session_id)
+        norm_kind = "agent" if str(kind).strip().lower() == "agent" else "user"
+        now = _now_ts()
+        clean_atts = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
+        clean_meta = dict(meta or {})
+        is_replayable = clean_meta.get("replayable", True) is not False and (
+            (actor or {}).get("origin") != "mcp" and (actor or {}).get("protocol") != "MCP"
+        )
+        eff_locked = True if not is_replayable else bool(locked)
+
+        with self._lock, self._connect() as conn:
+            max_seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()[0]
+            eff_pin = pinned_order
+            if pin_immediately and eff_pin is None:
+                max_pin = conn.execute(
+                    "SELECT COALESCE(MAX(pinned_order), 0) FROM chat_messages WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()[0]
+                eff_pin = int(max_pin) + 1
+
+            cur = conn.execute(
+                """
+                INSERT INTO chat_messages(
+                    session_id, seq, kind, actor_json, locked, reply_to, input_binding_json,
+                    raw_text, rendered_text, text, attachments_json, muted_from_ctx, starred,
+                    pinned_order, meta_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    int(max_seq) + 1,
+                    norm_kind,
+                    json.dumps(actor or self._default_user_actor(), ensure_ascii=False),
+                    1 if eff_locked else 0,
+                    int(reply_to) if reply_to is not None else None,
+                    json.dumps(input_binding, ensure_ascii=False) if isinstance(input_binding, dict) else None,
+                    str(raw_text or ""),
+                    str(rendered_text or ""),
+                    str(text or ""),
+                    json.dumps(clean_atts, ensure_ascii=False),
+                    1 if muted_from_ctx else 0,
+                    1 if starred else 0,
+                    eff_pin,
+                    json.dumps(clean_meta, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            new_msg_id = int(cur.lastrowid)
+            if pin_immediately:
+                srow = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+                if srow:
+                    sess_obj = self._row_to_session(srow)
+                    cur_asm = list(sess_obj["assembly_items"])
+                    if not any(
+                        (i.get("type") == "turn" and int(i.get("turn_id")) == new_msg_id)
+                        or (i.get("type") == "message" and int(i.get("message_id")) == new_msg_id)
+                        for i in cur_asm
+                    ):
+                        cur_asm.append({"id": f"turn_{new_msg_id}", "type": "turn", "turn_id": new_msg_id})
+                    cur_outputs = [dict(o) for o in sess_obj["outputs"]]
+                    pidx = self._first_string_output_index(cur_outputs)
+                    if pidx >= 0:
+                        cur_outputs[pidx] = {**cur_outputs[pidx], "items": cur_asm}
+                    conn.execute(
+                        "UPDATE chat_sessions SET assembly_json = ?, outputs_json = ?, updated_at = ? WHERE id = ?",
+                        (
+                            json.dumps(cur_asm, ensure_ascii=False),
+                            json.dumps(cur_outputs, ensure_ascii=False)
+                            if sess_obj.get("has_explicit_outputs")
+                            else (srow["outputs_json"] or "[]"),
+                            now,
+                            session_id,
+                        ),
+                    )
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+            row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (new_msg_id,)).fetchone()
+            return self._row_to_message(row)
+
+    def _compact_pin_orders_locked(self, conn: sqlite3.Connection, session_id: str) -> None:
+        pinned = conn.execute(
+            "SELECT id FROM chat_messages WHERE session_id = ? AND pinned_order IS NOT NULL ORDER BY pinned_order ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        for idx, r in enumerate(pinned, start=1):
+            conn.execute("UPDATE chat_messages SET pinned_order = ? WHERE id = ?", (idx, r["id"]))
+
+    def _cleanup_output_references_locked(
+        self, conn: sqlite3.Connection, session_id: str, removed_ids: set, now: float
+    ) -> None:
+        if not removed_ids:
+            return
+        srow = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+        if not srow:
+            return
+        sess_obj = self._row_to_session(srow)
+
+        def _keep_item(item: Dict[str, Any]) -> bool:
+            t = item.get("type")
+            if t == "turn" and int(item.get("turn_id", -1)) in removed_ids:
+                return False
+            if t == "message" and int(item.get("message_id", -1)) in removed_ids:
+                return False
+            return True
+
+        cur_asm = list(sess_obj["assembly_items"])
+        next_asm = [i for i in cur_asm if _keep_item(i)]
+        next_outputs_json = srow["outputs_json"] or "[]"
+        changed = len(next_asm) != len(cur_asm)
+        if sess_obj.get("has_explicit_outputs"):
+            cur_outputs = []
+            for o in sess_obj["outputs"]:
+                if o.get("kind") == "string":
+                    filtered = [i for i in (o.get("items") or []) if _keep_item(i)]
+                    if len(filtered) != len(o.get("items") or []):
+                        changed = True
+                    cur_outputs.append({**o, "items": filtered})
+                else:
+                    cur_outputs.append(o)
+            next_outputs_json = json.dumps(cur_outputs, ensure_ascii=False)
+        if changed:
+            conn.execute(
+                "UPDATE chat_sessions SET assembly_json = ?, outputs_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(next_asm, ensure_ascii=False), next_outputs_json, now, session_id),
+            )
+
+    def update_message(
+        self,
+        message_id: int,
+        patch: Dict[str, Any],
+        *,
+        mark_edited: bool = True,
+        expected_updated_at: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(message_id),)).fetchone()
+            if not row:
+                return None
+            now = max(_now_ts(), float(row["updated_at"]) + 0.001)
+            sid = row["session_id"]
+            actor = json.loads(row["actor_json"] or "{}")
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+
+            if expected_updated_at is not None:
+                if abs(float(row["updated_at"]) - float(expected_updated_at)) > 1e-6 or bool(meta.get("edited", False)):
+                    raise MessageUpdateConflict("Message was edited or updated during execution")
+
+            raw_text = str(patch.get("raw_text", row["raw_text"]))
+            rendered_text = str(patch.get("rendered_text", row["rendered_text"]))
+            text = str(patch.get("text", row["text"]))
+
+            text_edited = bool(mark_edited) and (
+                ("text" in patch and str(patch["text"]) != row["text"])
+                or ("raw_text" in patch and str(patch["raw_text"]) != row["raw_text"])
+            )
+            if text_edited:
+                meta["edited"] = True
+                if "raw_text" in patch and "rendered_text" not in patch and row["kind"] == "user":
+                    rendered_text = raw_text
+                if "text" not in patch and row["kind"] == "user":
+                    text = rendered_text
+
+            if isinstance(patch.get("meta"), dict):
+                meta.update(patch["meta"])
+            clear_keys = patch.get("clear_meta_keys")
+            if isinstance(clear_keys, (list, tuple, set)):
+                for ck in clear_keys:
+                    meta.pop(str(ck), None)
+
+            if "fallback_policy" in patch:
+                fp = str(patch["fallback_policy"] or "").strip()
+                if fp not in ("fail_fast", "fallback_to_cache"):
+                    raise ValueError(f"不支持的 fallback_policy: {fp}")
+                meta["fallback_policy"] = fp
+
+            if "max_retries" in patch:
+                try:
+                    mr = int(patch["max_retries"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("max_retries 必须为 0~2 的整数。") from exc
+                meta["max_retries"] = max(0, min(2, mr))
+
+            is_replayable = meta.get("replayable", True) is not False and (
+                actor.get("origin") != "mcp" and actor.get("protocol") != "MCP"
+            )
+            is_edited = bool(meta.get("edited", False))
+
+            locked = bool(row["locked"])
+            if text_edited:
+                if patch.get("locked") is False:
+                    raise ValueError("人工编辑过的气泡恒定锁定，无法解锁。")
+                locked = True
+            elif "locked" in patch:
+                want_locked = bool(patch["locked"])
+                if not want_locked:
+                    if not is_replayable:
+                        raise ValueError("该消息为不可重放消息（外部 MCP / 固定资产），无法解锁参与重放。")
+                    if is_edited:
+                        raise ValueError("该消息已被人工编辑过，恒定锁定以防覆盖人工修改。")
+                locked = want_locked
+            if not is_replayable or is_edited:
+                locked = True
+
+            input_binding_json = row["input_binding_json"]
+            if "input_binding" in patch:
+                ib = patch.get("input_binding")
+                input_binding_json = json.dumps(ib, ensure_ascii=False) if isinstance(ib, dict) else None
+
+            attachments_json = row["attachments_json"]
+            if "attachments" in patch and isinstance(patch["attachments"], list):
+                attachments_json = json.dumps(
+                    [dict(a) for a in patch["attachments"] if isinstance(a, dict)],
+                    ensure_ascii=False,
+                )
+
+            muted = 1 if patch.get("muted_from_ctx", bool(row["muted_from_ctx"])) else 0
+            starred = 1 if patch.get("starred", bool(row["starred"])) else 0
+
+            pin_order = row["pinned_order"]
+            if "pinned" in patch:
+                want_pin = bool(patch["pinned"])
+                if want_pin and pin_order is None:
+                    max_pin = conn.execute(
+                        "SELECT COALESCE(MAX(pinned_order), 0) FROM chat_messages WHERE session_id = ?",
+                        (sid,),
+                    ).fetchone()[0]
+                    pin_order = int(max_pin) + 1
+                elif not want_pin:
+                    pin_order = None
+            elif "pinned_order" in patch:
+                pin_order = patch["pinned_order"]
+
+            conn.execute(
+                """
+                UPDATE chat_messages
+                SET locked = ?, input_binding_json = ?, raw_text = ?, rendered_text = ?, text = ?,
+                    attachments_json = ?, muted_from_ctx = ?, starred = ?, pinned_order = ?,
+                    meta_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    1 if locked else 0,
+                    input_binding_json,
+                    raw_text,
+                    rendered_text,
+                    text,
+                    attachments_json,
+                    muted,
+                    starred,
+                    pin_order,
+                    json.dumps(meta, ensure_ascii=False),
+                    now,
+                    int(message_id),
+                ),
+            )
+            self._compact_pin_orders_locked(conn, sid)
+
+            if "pinned" in patch or "pinned_order" in patch:
+                srow = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+                if srow:
+                    sess_obj = self._row_to_session(srow)
+                    cur_asm = list(sess_obj["assembly_items"])
+                    if cur_asm or sess_obj.get("has_explicit_outputs"):
+                        mid_int = int(message_id)
+                        if pin_order is not None:
+                            if not any(
+                                (i["type"] == "turn" and i["turn_id"] == mid_int)
+                                or (i["type"] == "message" and i["message_id"] == mid_int)
+                                for i in cur_asm
+                            ):
+                                cur_asm.append({"id": f"turn_{mid_int}", "type": "turn", "turn_id": mid_int})
+                        else:
+                            cur_asm = [
+                                i
+                                for i in cur_asm
+                                if not (
+                                    (i["type"] == "turn" and i["turn_id"] == mid_int)
+                                    or (i["type"] == "message" and i["message_id"] == mid_int)
+                                )
+                            ]
+                        cur_outputs = [dict(o) for o in sess_obj["outputs"]]
+                        pidx = self._first_string_output_index(cur_outputs)
+                        if pidx >= 0:
+                            cur_outputs[pidx] = {**cur_outputs[pidx], "items": cur_asm}
+                        conn.execute(
+                            "UPDATE chat_sessions SET assembly_json = ?, outputs_json = ?, updated_at = ? WHERE id = ?",
+                            (
+                                json.dumps(cur_asm, ensure_ascii=False),
+                                json.dumps(cur_outputs, ensure_ascii=False)
+                                if sess_obj.get("has_explicit_outputs")
+                                else (srow["outputs_json"] or "[]"),
+                                now,
+                                sid,
+                            ),
+                        )
+
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
+            updated = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(message_id),)).fetchone()
+            return self._row_to_message(updated)
+
+    def commit_replay_updates(
+        self,
+        pending_updates: List[Tuple[int, int, Dict[str, Any], Any, bool]],
+    ) -> Tuple[List[int], List[int]]:
+        """Atomically verify no concurrent edits occurred and commit all staged replay updates."""
+        if not pending_updates:
+            return [], []
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prepared: List[Tuple[int, int, str, str, str, str, str, bool, Any]] = []
+            for p_mid, p_mseq, p_patch, p_exp_ts, p_is_fb in pending_updates:
+                row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(p_mid),)).fetchone()
+                if not row:
+                    raise ValueError(f"CONCURRENT_EDIT_CONFLICT: 消息 #{p_mseq} 在重放期间已被删除。")
+                meta = json.loads(row["meta_json"] or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+                if bool(meta.get("edited", False)) or (
+                    p_exp_ts is not None and abs(float(row["updated_at"]) - float(p_exp_ts)) > 1e-6
+                ):
+                    raise ValueError(
+                        f"CONCURRENT_EDIT_CONFLICT: 检测到重放期间气泡 #{p_mseq} 已被人工编辑或更新，已中止提交以防写入过期下游结果。"
+                    )
+                if isinstance(p_patch.get("meta"), dict):
+                    meta.update(p_patch["meta"])
+                clear_keys = p_patch.get("clear_meta_keys")
+                if isinstance(clear_keys, (list, tuple, set)):
+                    for ck in clear_keys:
+                        meta.pop(str(ck), None)
+                rendered_text = str(p_patch.get("rendered_text", row["rendered_text"]))
+                text = str(p_patch.get("text", row["text"]))
+                attachments_json = row["attachments_json"]
+                if "attachments" in p_patch and isinstance(p_patch["attachments"], list):
+                    attachments_json = json.dumps(
+                        [dict(a) for a in p_patch["attachments"] if isinstance(a, dict)],
+                        ensure_ascii=False,
+                    )
+                prepared.append((
+                    int(p_mid),
+                    int(p_mseq),
+                    rendered_text,
+                    text,
+                    attachments_json,
+                    json.dumps(meta, ensure_ascii=False),
+                    row["session_id"],
+                    bool(p_is_fb),
+                    p_exp_ts,
+                ))
+
+            replayed_seqs: List[int] = []
+            fallback_seqs: List[int] = []
+            touched_sids = set()
+            for p_mid, p_mseq, rendered_text, text, attachments_json, meta_json, sid, p_is_fb, p_exp_ts in prepared:
+                if p_exp_ts is not None:
+                    cur = conn.execute(
+                        """
+                        UPDATE chat_messages
+                        SET rendered_text = ?, text = ?, attachments_json = ?, meta_json = ?, updated_at = ?
+                        WHERE id = ? AND ABS(updated_at - ?) <= 1e-6
+                        """,
+                        (rendered_text, text, attachments_json, meta_json, now, p_mid, float(p_exp_ts)),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE chat_messages
+                        SET rendered_text = ?, text = ?, attachments_json = ?, meta_json = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (rendered_text, text, attachments_json, meta_json, now, p_mid),
+                    )
+                if cur.rowcount != 1:
+                    raise ValueError(
+                        f"CONCURRENT_EDIT_CONFLICT: 检测到重放期间气泡 #{p_mseq} 已被并发修改，已回滚本次重放。"
+                    )
+                touched_sids.add(sid)
+                if p_is_fb:
+                    fallback_seqs.append(p_mseq)
+                else:
+                    replayed_seqs.append(p_mseq)
+            for sid in touched_sids:
+                conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
+            return replayed_seqs, fallback_seqs
+
+    def delete_message(self, message_id: int) -> bool:
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT session_id, meta_json FROM chat_messages WHERE id = ?", (int(message_id),)
+            ).fetchone()
+            if not row:
+                return False
+            sid = row["session_id"]
+            legacy_ids = {int(message_id)}
+            try:
+                mmeta = json.loads(row["meta_json"] or "{}")
+                if isinstance(mmeta, dict) and mmeta.get("legacy_turn_id") is not None:
+                    legacy_ids.add(int(mmeta["legacy_turn_id"]))
+            except Exception:
+                pass
+            cur = conn.execute("DELETE FROM chat_messages WHERE id = ?", (int(message_id),))
+            for lid in legacy_ids:
+                conn.execute("DELETE FROM chat_turns WHERE session_id = ? AND id = ?", (sid, lid))
+            # Clear dangling reply_to pointers without renumbering remaining messages' seq
+            conn.execute(
+                "UPDATE chat_messages SET reply_to = NULL WHERE session_id = ? AND reply_to = ?",
+                (sid, int(message_id)),
+            )
+            self._compact_pin_orders_locked(conn, sid)
+            self._cleanup_output_references_locked(conn, sid, {int(message_id)}, now)
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
+            return cur.rowcount > 0
+
+    def lock_all_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        self.ensure_session(session_id)
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE chat_messages SET locked = 1, updated_at = ? WHERE session_id = ?",
+                (now, session_id),
+            )
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
+                (session_id,),
+            ).fetchall()
+            return [self._row_to_message(r) for r in rows]
+
+    def star_message_to_library(
+        self,
+        message_id: int,
+        *,
+        title: str = "",
+        kind: str = "full",
+        folder: str = "From Chat",
+    ) -> Optional[Dict[str, Any]]:
+        msg = self.get_message(message_id)
+        if not msg:
+            return None
+        content = (msg.get("text") or msg.get("rendered_text") or "").strip()
+        if not content:
+            return None
+        actor_name = (msg.get("actor") or {}).get("name") or (msg.get("meta") or {}).get("engine") or msg["kind"]
+        eng = str((msg.get("meta") or {}).get("engine") or msg["kind"])
+        auto_title = (title or "").strip() or content.splitlines()[0][:40].strip().rstrip(",")
+        created = self.create_prompt(
+            title=auto_title,
+            content=content,
+            kind=kind,
+            folder=folder,
+            tags=[eng.split(":")[0]],
+            notes=f"Starred from chat message #{msg['seq']} ({actor_name})",
+            favorite=True,
+        )
+        updated_msg = self.update_message(
+            message_id,
+            {"starred": True, "meta": {"library_prompt_id": created["id"]}},
+        )
+        return {"message": updated_msg, "prompt": created}
+
+    # --- Backwards-Compatible ChatTurns Projection Views ---
+
+    @staticmethod
+    def project_turns_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Project atomic QAAAAAA messages into folded ChatTurn views with 1-based logical turn_seq."""
+        if not messages:
+            return []
+        # Map each non-MCP agent's reply_to -> first matching agent to pair (user, agent)
+        paired_user_to_agent: Dict[int, int] = {}
+        paired_agent_to_user: Dict[int, Dict[str, Any]] = {}
+        msgs_by_id = {int(m["id"]): m for m in messages}
+
+        for m in messages:
+            if m["kind"] == "agent" and m.get("reply_to") is not None:
+                uid = int(m["reply_to"])
+                u = msgs_by_id.get(uid)
+                actor = m.get("actor") or {}
+                is_mcp = actor.get("origin") == "mcp" or actor.get("protocol") == "MCP"
+                if u is not None and u["kind"] == "user" and not is_mcp and uid not in paired_user_to_agent:
+                    paired_user_to_agent[uid] = int(m["id"])
+                    paired_agent_to_user[int(m["id"])] = u
+
+        turns: List[Dict[str, Any]] = []
+        turn_seq = 0
+        for m in messages:
+            mid = int(m["id"])
+            if m["kind"] == "user" and mid in paired_user_to_agent:
+                # Will be emitted when we reach its paired primary agent message
+                continue
+
+            turn_seq += 1
+            if m["kind"] == "user":
+                meta = dict(m.get("meta") or {})
+                resp_text = str(m.get("rendered_text") or m.get("text") or "")
+                req = {
+                    "modality": meta.get("modality") or "text",
+                    "text": resp_text,
+                    "raw_text": m.get("raw_text") or "",
+                    "raw_template": m.get("raw_text") or "",
+                    "rendered_text": m.get("rendered_text") or resp_text,
+                    "rendered_from_template": bool(meta.get("rendered_from_template", False)),
+                    "attachments": list(m.get("attachments") or []),
+                    "params_summary": str(meta.get("params_summary") or ""),
+                    "skills": meta.get("skills") if isinstance(meta.get("skills"), list) else [],
+                    "skill_instruction": str(meta.get("skill_instruction") or ""),
+                    "task": str(meta.get("task") or "auto"),
+                    "seed": int(meta.get("seed") or 0),
+                    "use_context": bool(meta.get("use_context", False)),
+                    "context_seqs": meta.get("context_seqs") if isinstance(meta.get("context_seqs"), list) else [],
+                }
+                resp_meta = {
+                    k: v
+                    for k, v in meta.items()
+                    if k
+                    in (
+                        "used_vision",
+                        "elapsed_ms",
+                        "vram_released",
+                        "edited",
+                        "notice",
+                        "library_prompt_id",
+                        "status",
+                        "error_code",
+                        "error_message",
+                        "fallback_used",
+                    )
+                }
+                turns.append({
+                    "id": mid,
+                    "session_id": m["session_id"],
+                    "seq": turn_seq,
+                    "engine": str(meta.get("engine") or "direct"),
+                    "model_used": str(meta.get("model_used") or "direct"),
+                    "request": req,
+                    "response_text": resp_text,
+                    "response_meta": resp_meta,
+                    "pinned_order": m.get("pinned_order"),
+                    "starred": bool(m.get("starred", False)),
+                    "muted_from_ctx": bool(m.get("muted_from_ctx", False)),
+                    "created_at": m["created_at"],
+                    "updated_at": m["updated_at"],
+                })
+            else:
+                # agent message (either paired with user or standalone MCP/relay/extra Fan-out)
+                u = paired_agent_to_user.get(mid)
+                a_meta = dict(m.get("meta") or {})
+                u_meta = dict((u or {}).get("meta") or {})
+                actor = m.get("actor") or {}
+                req_src = u if u is not None else m
+                req_text = str(u.get("text") or "" if u is not None else (m.get("raw_text") or ""))
+                req = {
+                    "modality": u_meta.get("modality") or a_meta.get("modality") or "text",
+                    "text": req_text,
+                    "raw_text": req_src.get("raw_text") or "",
+                    "raw_template": req_src.get("raw_text") or "",
+                    "rendered_text": str(req_src.get("rendered_text") or req_text),
+                    "rendered_from_template": bool(
+                        u_meta.get("rendered_from_template", a_meta.get("rendered_from_template", False))
+                    ),
+                    "attachments": list(u.get("attachments") or []) if u is not None else [],
+                    "params_summary": str(u_meta.get("params_summary") or a_meta.get("params_summary") or ""),
+                    "skills": (
+                        u_meta.get("skills")
+                        if isinstance(u_meta.get("skills"), list)
+                        else (a_meta.get("skills") if isinstance(a_meta.get("skills"), list) else [])
+                    ),
+                    "skill_instruction": str(u_meta.get("skill_instruction") or a_meta.get("skill_instruction") or ""),
+                    "task": str(u_meta.get("task") or a_meta.get("task") or "auto"),
+                    "seed": int(u_meta.get("seed") or a_meta.get("seed") or 0),
+                    "use_context": bool(u_meta.get("use_context", a_meta.get("use_context", False))),
+                    "context_seqs": (
+                        u_meta.get("context_seqs")
+                        if isinstance(u_meta.get("context_seqs"), list)
+                        else (a_meta.get("context_seqs") if isinstance(a_meta.get("context_seqs"), list) else [])
+                    ),
+                }
+                resp_meta = {
+                    k: v
+                    for k, v in a_meta.items()
+                    if k
+                    in (
+                        "used_vision",
+                        "elapsed_ms",
+                        "vram_released",
+                        "edited",
+                        "notice",
+                        "library_prompt_id",
+                        "status",
+                        "error_code",
+                        "error_message",
+                        "fallback_used",
+                    )
+                }
+                if m.get("attachments"):
+                    resp_meta["attachments"] = list(m["attachments"])
+                turns.append({
+                    "id": mid,
+                    "session_id": m["session_id"],
+                    "seq": turn_seq,
+                    "engine": str(a_meta.get("engine") or actor.get("id") or "llm"),
+                    "model_used": str(a_meta.get("model_used") or actor.get("name") or ""),
+                    "request": req,
+                    "response_text": str(m.get("text") or ""),
+                    "response_meta": resp_meta,
+                    "pinned_order": m.get("pinned_order"),
+                    "starred": bool(m.get("starred", False)),
+                    "muted_from_ctx": bool(m.get("muted_from_ctx", False)),
+                    "created_at": m["created_at"],
+                    "updated_at": m["updated_at"],
+                })
+        return turns
+
+    def list_turns(self, session_id: str) -> List[Dict[str, Any]]:
+        msgs = self.list_messages(session_id)
+        return self.project_turns_from_messages(msgs)
+
+    def get_turn(self, turn_id: int) -> Optional[Dict[str, Any]]:
+        msg = self.get_message(turn_id)
+        if not msg:
+            return None
+        turns = self.list_turns(msg["session_id"])
+        for t in turns:
+            if int(t["id"]) == int(turn_id):
+                return t
+        return None
+
+    def add_turn(
+        self,
+        *,
+        session_id: str,
+        engine: str,
+        model_used: str,
+        request_data: Dict[str, Any],
+        response_text: str,
+        response_meta: Optional[Dict[str, Any]] = None,
+        pin_immediately: bool = False,
+    ) -> Dict[str, Any]:
+        self.ensure_session(session_id)
+        eng = (engine or "direct").strip()
+        req = dict(request_data or {})
+        rmeta = dict(response_meta or {})
+        raw_text = str(req.get("raw_template") or req.get("raw_text") or req.get("text") or "")
+        req_text = str(req.get("text") or "")
+        rendered_text = str(req.get("rendered_text") or req_text)
+        req_atts = req.get("attachments") if isinstance(req.get("attachments"), list) else []
+        resp_atts = rmeta.pop("attachments", []) if isinstance(rmeta.get("attachments"), list) else []
+
+        is_speak_eng = eng in ("direct", "template", "external") or eng.startswith("random")
+        same_text = (str(response_text or "") == rendered_text) or (str(response_text or "") == req_text)
+        common_meta = {
+            "engine": eng,
+            "model_used": model_used or "",
+            "modality": req.get("modality") or "text",
+            "rendered_from_template": bool(req.get("rendered_from_template", False)),
+            "params_summary": str(req.get("params_summary") or ""),
+            "skills": req.get("skills") if isinstance(req.get("skills"), list) else [],
+            "skill_instruction": str(req.get("skill_instruction") or ""),
+            "task": str(req.get("task") or "auto"),
+            "seed": int(req.get("seed") or 0),
+            "use_context": bool(req.get("use_context", False)),
+            "context_seqs": req.get("context_seqs") if isinstance(req.get("context_seqs"), list) else [],
+        }
+
+        if is_speak_eng and same_text and not resp_atts:
+            u_msg = self.add_message(
+                session_id=session_id,
+                kind="user",
+                actor=self._default_user_actor(),
+                raw_text=raw_text,
+                rendered_text=rendered_text or str(response_text or ""),
+                text=str(response_text or "") or rendered_text,
+                attachments=req_atts,
+                locked=True,
+                meta={
+                    **common_meta,
+                    **rmeta,
+                    "speak_only": True,
+                    "replayable": True,
+                    "last_good_cache": {"text": str(response_text or "") or rendered_text, "attachments": req_atts},
+                },
+                pin_immediately=pin_immediately,
+            )
+            return self.get_turn(u_msg["id"]) or {}
+
+        u_msg = self.add_message(
+            session_id=session_id,
+            kind="user",
+            actor=self._default_user_actor(),
+            raw_text=raw_text,
+            rendered_text=rendered_text,
+            text=req_text,
+            attachments=req_atts,
+            locked=True,
+            meta={**common_meta, "replayable": True},
+            pin_immediately=False,
+        )
+        actor = self._infer_actor_from_engine(eng, model_used)
+        a_msg = self.add_message(
+            session_id=session_id,
+            kind="agent",
+            actor=actor,
+            raw_text=raw_text,
+            rendered_text=rendered_text,
+            text=str(response_text or ""),
+            attachments=resp_atts,
+            locked=True,
+            reply_to=u_msg["id"],
+            meta={
+                **common_meta,
+                **rmeta,
+                "replayable": actor.get("protocol") != "MCP",
+                "status": rmeta.get("status") or "ok",
+                "last_good_cache": {"text": str(response_text or ""), "attachments": resp_atts},
+            },
+            pin_immediately=pin_immediately,
+        )
+        return self.get_turn(a_msg["id"]) or {}
+
+    def update_turn(self, turn_id: int, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        msg = self.get_message(turn_id)
+        if not msg:
+            return None
+        msg_patch: Dict[str, Any] = {}
+        if "response_text" in patch:
+            if msg["kind"] == "user":
+                msg_patch["rendered_text"] = str(patch["response_text"])
+                msg_patch["text"] = str(patch["response_text"])
+            else:
+                msg_patch["text"] = str(patch["response_text"])
+        if isinstance(patch.get("response_meta"), dict):
+            rm = dict(patch["response_meta"])
+            if isinstance(rm.get("attachments"), list):
+                msg_patch["attachments"] = rm.pop("attachments")
+            msg_patch["meta"] = rm
+        for key in ("muted_from_ctx", "starred", "pinned", "pinned_order"):
+            if key in patch:
+                msg_patch[key] = patch[key]
+
+        updated = self.update_message(turn_id, msg_patch)
+        if not updated:
+            return None
+        # If paired user+agent and muted_from_ctx changed, mirror to paired user if no unmuted sibling replies
+        if "muted_from_ctx" in patch and updated["kind"] == "agent" and updated.get("reply_to") is not None:
+            uid = int(updated["reply_to"])
+            siblings = [
+                m
+                for m in self.list_messages(updated["session_id"])
+                if m["kind"] == "agent" and m.get("reply_to") == uid and int(m["id"]) != int(updated["id"])
+            ]
+            if not any(not s.get("muted_from_ctx") for s in siblings):
+                self.update_message(uid, {"muted_from_ctx": bool(patch["muted_from_ctx"])})
+        return self.get_turn(turn_id)
+
+    def clear_pins(self, session_id: str) -> None:
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE chat_messages SET pinned_order = NULL WHERE session_id = ?", (session_id,))
+            srow = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            outputs_json = "[]"
+            if srow:
+                sess_obj = self._row_to_session(srow)
+                if sess_obj.get("has_explicit_outputs"):
+                    cur_outputs = [dict(o) for o in sess_obj["outputs"]]
+                    pidx = self._first_string_output_index(cur_outputs)
+                    if pidx >= 0:
+                        cur_outputs[pidx] = {**cur_outputs[pidx], "items": []}
+                    outputs_json = json.dumps(cur_outputs, ensure_ascii=False)
+            conn.execute(
+                "UPDATE chat_sessions SET assembly_json = '[]', outputs_json = ?, append_latest = 0, updated_at = ? WHERE id = ?",
+                (outputs_json, now, session_id),
+            )
+
+    def reorder_pins(self, session_id: str, turn_ids: List[int]) -> List[Dict[str, Any]]:
+        """Persist an explicit drag-reordered sequence for pinned turns/messages in a session."""
+        now = _now_ts()
+        ordered_ids: List[int] = []
+        seen = set()
+        for raw_id in turn_ids or []:
+            try:
+                tid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if tid not in seen:
+                seen.add(tid)
+                ordered_ids.append(tid)
+
+        with self._lock, self._connect() as conn:
+            existing_pinned = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM chat_messages WHERE session_id = ? AND pinned_order IS NOT NULL ORDER BY pinned_order ASC, id ASC",
+                    (session_id,),
+                ).fetchall()
+            ]
+            existing_set = set(existing_pinned)
+            filtered_ids = [tid for tid in ordered_ids if tid in existing_set]
+            filtered_set = set(filtered_ids)
+            final_order = filtered_ids + [tid for tid in existing_pinned if tid not in filtered_set]
+            for idx, tid in enumerate(final_order, start=1):
+                conn.execute(
+                    "UPDATE chat_messages SET pinned_order = ?, updated_at = ? WHERE session_id = ? AND id = ?",
+                    (idx, now, session_id, tid),
+                )
+            srow = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+            sess_obj = self._row_to_session(srow) if srow else None
+            cur_asm = list(sess_obj["assembly_items"]) if sess_obj else []
+            if cur_asm:
+                reordered_turn_items = [{"id": f"turn_{tid}", "type": "turn", "turn_id": tid} for tid in final_order]
+                turn_iter = iter(reordered_turn_items)
+                next_asm: List[Dict[str, Any]] = []
+                for item in cur_asm:
+                    if item["type"] in ("turn", "message"):
+                        nxt = next(turn_iter, None)
+                        if nxt is not None:
+                            next_asm.append(nxt)
+                    else:
+                        next_asm.append(item)
+                next_asm.extend(list(turn_iter))
+                next_outputs_json = srow["outputs_json"] or "[]"
+                if sess_obj and sess_obj.get("has_explicit_outputs"):
+                    cur_outputs = [dict(o) for o in sess_obj["outputs"]]
+                    pidx = self._first_string_output_index(cur_outputs)
+                    if pidx >= 0:
+                        cur_outputs[pidx] = {**cur_outputs[pidx], "items": next_asm}
+                    next_outputs_json = json.dumps(cur_outputs, ensure_ascii=False)
+                conn.execute(
+                    "UPDATE chat_sessions SET assembly_json = ?, outputs_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(next_asm, ensure_ascii=False), next_outputs_json, now, session_id),
+                )
+            else:
+                conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+        return self.list_turns(session_id)
+
+    def delete_turn(self, turn_id: int) -> bool:
+        now = _now_ts()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(turn_id),)).fetchone()
+            if not row:
+                return False
+            sid = row["session_id"]
+            removed_ids = {int(turn_id)}
+            legacy_ids = {int(turn_id)}
+            try:
+                row_meta = json.loads(row["meta_json"] or "{}")
+                if isinstance(row_meta, dict) and row_meta.get("legacy_turn_id") is not None:
+                    legacy_ids.add(int(row_meta["legacy_turn_id"]))
+            except Exception:
+                row_meta = {}
+            try:
+                row_actor = json.loads(row["actor_json"] or "{}")
+                if not isinstance(row_actor, dict):
+                    row_actor = {}
+            except Exception:
+                row_actor = {}
+
+            parent_id = row["reply_to"]
+            cur = conn.execute("DELETE FROM chat_messages WHERE id = ?", (int(turn_id),))
+            # If this was a paired local/api (user, agent) turn in same session and user has no remaining agent replies, delete paired user too
+            is_external_agent = (
+                row_actor.get("origin") in ("external", "mcp")
+                or row_actor.get("protocol") == "MCP"
+            )
+            if row["kind"] == "agent" and not is_external_agent and parent_id is not None:
+                other = conn.execute(
+                    "SELECT COUNT(*) FROM chat_messages WHERE session_id = ? AND reply_to = ? AND kind = 'agent'",
+                    (sid, int(parent_id)),
+                ).fetchone()[0]
+                if int(other) == 0:
+                    parent_row = conn.execute(
+                        "SELECT id, meta_json FROM chat_messages WHERE id = ? AND session_id = ? AND kind = 'user'",
+                        (int(parent_id), sid),
+                    ).fetchone()
+                    if parent_row:
+                        try:
+                            pmeta = json.loads(parent_row["meta_json"] or "{}")
+                        except Exception:
+                            pmeta = {}
+                        if not pmeta.get("speak_only"):
+                            conn.execute(
+                                "DELETE FROM chat_messages WHERE id = ? AND session_id = ?",
+                                (int(parent_id), sid),
+                            )
+                            removed_ids.add(int(parent_id))
+                            legacy_ids.add(int(parent_id))
+                            if isinstance(pmeta, dict) and pmeta.get("legacy_turn_id") is not None:
+                                legacy_ids.add(int(pmeta["legacy_turn_id"]))
+
+            for lid in legacy_ids:
+                conn.execute("DELETE FROM chat_turns WHERE session_id = ? AND id = ?", (sid, lid))
+            conn.execute(
+                "UPDATE chat_messages SET reply_to = NULL WHERE session_id = ? AND reply_to = ?",
+                (sid, int(turn_id)),
+            )
+            self._compact_pin_orders_locked(conn, sid)
+            self._cleanup_output_references_locked(conn, sid, removed_ids, now)
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
+            return cur.rowcount > 0
+
+    def star_turn_to_library(
+        self,
+        turn_id: int,
+        *,
+        title: str = "",
+        kind: str = "full",
+        folder: str = "From Chat",
+    ) -> Optional[Dict[str, Any]]:
+        turn = self.get_turn(turn_id)
+        if not turn or not turn["response_text"].strip():
+            return None
+        res = self.star_message_to_library(turn_id, title=title, kind=kind, folder=folder)
+        if not res:
+            return None
+        return {"turn": self.get_turn(turn_id), "prompt": res["prompt"]}
+
+    def list_session_images(self, session_id: str) -> List[Dict[str, Any]]:
+        """Collect all unique images in session S from atomic messages (request/response) and bound output ports."""
+        session = self.ensure_session(session_id)
+        messages = self.list_messages(session_id)
+        turns = self.project_turns_from_messages(messages)
+        # Map atomic message id -> projected turn (for backwards-compatible turn_seq/turn_id)
+        msg_to_turn_info: Dict[int, Tuple[int, int]] = {}
+        msgs_by_id = {int(m["id"]): m for m in messages}
+        paired_user_to_turn: Dict[int, Tuple[int, int]] = {}
+        for t in turns:
+            tid = int(t["id"])
+            tseq = int(t["seq"])
+            msg_to_turn_info[tid] = (tid, tseq)
+            m = msgs_by_id.get(tid)
+            if m and m["kind"] == "agent" and m.get("reply_to") is not None:
+                paired_user_to_turn[int(m["reply_to"])] = (tid, tseq)
+
+        seen = set()
+        images: List[Dict[str, Any]] = []
+
+        def _append_img(
+            att: Dict[str, Any],
+            *,
+            source_role: str,
+            message_id: Optional[int] = None,
+            message_seq: Optional[int] = None,
+            turn_seq: Optional[int] = None,
+            turn_id: Optional[int] = None,
+        ) -> None:
+            fname = str(att.get("filename") or "")
+            if not fname or fname in seen or att.get("missing"):
+                return
+            seen.add(fname)
+            entry: Dict[str, Any] = {
+                "filename": fname,
+                "name": att.get("name") or fname,
+                "url": att.get("url") or f"/xcn_every_prompt/attachments/{fname}",
+                "source_role": source_role,
+            }
+            if message_id is not None:
+                entry["message_id"] = message_id
+            if message_seq is not None:
+                entry["message_seq"] = message_seq
+            if turn_seq is not None:
+                entry["turn_seq"] = turn_seq
+            if turn_id is not None:
+                entry["turn_id"] = turn_id
+            if att.get("width") is not None:
+                entry["width"] = att.get("width")
+            if att.get("height") is not None:
+                entry["height"] = att.get("height")
+            images.append(entry)
+
+        for m in reversed(messages):
+            mid = int(m["id"])
+            mseq = int(m["seq"])
+            role = "response" if m["kind"] == "agent" else "request"
+            t_info = msg_to_turn_info.get(mid) or paired_user_to_turn.get(mid)
+            t_id, t_seq = t_info if t_info else (mid, mseq)
+            for att in m.get("attachments") or []:
+                if isinstance(att, dict):
+                    _append_img(
+                        att,
+                        source_role=role,
+                        message_id=mid,
+                        message_seq=mseq,
+                        turn_seq=t_seq,
+                        turn_id=t_id,
+                    )
+
+        for out in session.get("outputs") or []:
+            if isinstance(out, dict) and out.get("kind") == "image" and out.get("source") == "attachment":
+                fname = str(out.get("filename") or "")
+                if fname and fname not in seen:
+                    _append_img(
+                        {
+                            "filename": fname,
+                            "name": out.get("image_name") or fname,
+                            "url": f"/xcn_every_prompt/attachments/{fname}",
+                        },
+                        source_role=str(out.get("turn_role") or "upload"),
+                        turn_seq=out.get("turn_seq"),
+                    )
+        return images
+
+    def get_effective_outputs(
+        self,
+        session_id: str,
+        turns: Optional[List[Dict[str, Any]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return canonical ordered multi-output mappings {O(String, j), O(Image, k)} for session S."""
+        session = self.ensure_session(session_id)
+        msgs_list = messages if messages is not None else self.list_messages(session_id)
+        turns_list = turns if turns is not None else self.project_turns_from_messages(msgs_list)
+        valid_ids = {int(m["id"]) for m in msgs_list} | {int(t["id"]) for t in turns_list}
+        outputs = self._normalize_outputs(
+            session.get("outputs") or [],
+            fallback_assembly=session.get("assembly_items") or [],
+            valid_turn_ids=valid_ids,
+        )
+        pidx = self._first_string_output_index(outputs)
+        if pidx >= 0 and not outputs[pidx].get("items") and not session.get("has_explicit_outputs"):
+            pinned = sorted(
+                [t for t in turns_list if t["pinned_order"] is not None and str(t["response_text"] or "").strip()],
+                key=lambda t: (int(t["pinned_order"]), int(t["id"])),
+            )
+            if pinned:
+                migrated: List[Dict[str, Any]] = [
+                    {"id": f"turn_{t['id']}", "type": "turn", "turn_id": int(t["id"])} for t in pinned
+                ]
+                if session.get("append_latest"):
+                    migrated.append({"id": "latest", "type": "latest"})
+                outputs[pidx] = {**outputs[pidx], "items": migrated}
+        return outputs
+
+    def get_effective_assembly_items(
+        self,
+        session_id: str,
+        turns: Optional[List[Dict[str, Any]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return canonical ordered assembly capsules (migrating legacy pinned_order seamlessly)."""
+        session = self.ensure_session(session_id)
+        msgs_list = messages if messages is not None else self.list_messages(session_id)
+        turns_list = turns if turns is not None else self.project_turns_from_messages(msgs_list)
+        valid_ids = {int(m["id"]) for m in msgs_list} | {int(t["id"]) for t in turns_list}
+        explicit = self._normalize_assembly_items(session.get("assembly_items") or [], valid_turn_ids=valid_ids)
+        if explicit:
+            return explicit
+
+        pinned = sorted(
+            [t for t in turns_list if t["pinned_order"] is not None and str(t["response_text"] or "").strip()],
+            key=lambda t: (int(t["pinned_order"]), int(t["id"])),
+        )
+        if not pinned:
+            return []
+        items: List[Dict[str, Any]] = [{"id": f"turn_{t['id']}", "type": "turn", "turn_id": int(t["id"])} for t in pinned]
+        if session.get("append_latest"):
+            items.append({"id": "latest", "type": "latest"})
+        return items
+
+    @staticmethod
+    def concatenate_assembly_items(
+        assembly_items: List[Dict[str, Any]],
+        *,
+        join_mode: str = "newline",
+        resolve_content_fn: Any,
+    ) -> str:
+        """Deterministically concatenate ordered content & separator capsules per SPEC §6.2."""
+        tokens: List[Tuple[str, str]] = []
+        skipped_empty = False
+
+        for item in assembly_items:
+            itype = item.get("type")
+            if itype == "separator":
+                sep_str = "\n" if item.get("sep_kind") == "newline" else ", "
+                if skipped_empty and tokens and tokens[-1][0] == "sep":
+                    skipped_empty = False
+                    continue
+                tokens.append(("sep", sep_str))
+                skipped_empty = False
+            else:
+                val = str(resolve_content_fn(item) or "").strip()
+                if val:
+                    tokens.append(("content", val))
+                    skipped_empty = False
+                else:
+                    skipped_empty = True
+
+        while tokens and tokens[0][0] == "sep":
+            tokens.pop(0)
+        while tokens and tokens[-1][0] == "sep":
+            tokens.pop()
+
+        has_explicit_sep = any(kind == "sep" for kind, _ in tokens)
+        fallback_joiner = ", " if (not has_explicit_sep and join_mode == "comma") else "\n"
+
+        out = ""
+        pending_seps: List[str] = []
+        for kind, val in tokens:
+            if kind == "sep":
+                pending_seps.append(val)
+            else:
+                if not out:
+                    out = val
+                else:
+                    seps = pending_seps if pending_seps else [fallback_joiner]
+                    if seps[0] == ", ":
+                        out = re.sub(r"[ ,]*,[ ,]*$", "", out)
+                    if not out:
+                        out = val
+                    else:
+                        out += "".join(seps) + val
+                pending_seps = []
+
+        return out.strip()
+
+    def assemble_session_core(
+        self,
+        session_id: str,
+        *,
+        draft_prompt: str = "",
+    ) -> Dict[str, Any]:
+        """Resolve core prompt segments from unified assembly_items, or auto-latest, or draft fallback."""
+        session = self.ensure_session(session_id)
+        messages = self.list_messages(session_id)
+        messages_by_id = {int(m["id"]): m for m in messages}
+        turns = self.project_turns_from_messages(messages)
+        turns_by_id = {int(t["id"]): t for t in turns}
+        non_empty = [t for t in turns if t["response_text"].strip()]
+        latest = non_empty[-1] if non_empty else None
+        assembly_items = self.get_effective_assembly_items(session_id, turns=turns, messages=messages)
+        has_content_items = any(i["type"] != "separator" for i in assembly_items)
+
+        if assembly_items and has_content_items:
+            selected_turn_ids: List[int] = []
+            selected_seqs: List[int] = []
+            pin_labels: List[str] = []
+            explicit_ref_ids = {
+                int(i.get("turn_id") if i["type"] == "turn" else i.get("message_id"))
+                for i in assembly_items
+                if i["type"] in ("turn", "message")
+            }
+
+            def _resolve_item(item: Dict[str, Any]) -> str:
+                itype = item["type"]
+                if itype == "turn":
+                    t = turns_by_id.get(int(item["turn_id"]))
+                    if t and t["response_text"].strip():
+                        selected_turn_ids.append(int(t["id"]))
+                        selected_seqs.append(int(t["seq"]))
+                        pin_labels.append(f"#{t['seq']}")
+                        return t["response_text"].strip()
+                    m = messages_by_id.get(int(item["turn_id"]))
+                    if m and str(m.get("text") or "").strip():
+                        selected_turn_ids.append(int(m["id"]))
+                        selected_seqs.append(int(m["seq"]))
+                        pin_labels.append(f"#{m['seq']}")
+                        return str(m["text"]).strip()
+                    return ""
+                if itype == "message":
+                    m = messages_by_id.get(int(item["message_id"]))
+                    if m and str(m.get("text") or m.get("rendered_text") or "").strip():
+                        txt = str(m.get("text") or m.get("rendered_text") or "").strip()
+                        selected_turn_ids.append(int(m["id"]))
+                        selected_seqs.append(int(m["seq"]))
+                        pin_labels.append(f"#{m['seq']}")
+                        return txt
+                    return ""
+                if itype == "latest":
+                    if latest is not None and int(latest["id"]) not in explicit_ref_ids:
+                        selected_turn_ids.append(int(latest["id"]))
+                        selected_seqs.append(int(latest["seq"]))
+                        pin_labels.append("⚡最新")
+                        return latest["response_text"].strip()
+                    return ""
+                if itype == "text":
+                    txt = str(item.get("content") or "").strip()
+                    pin_labels.append(f"✏️{item.get('label') or '文本'}")
+                    return txt
+                if itype == "external":
+                    pin_labels.append("🔌外部")
+                    return ""
+                return ""
+
+            core_text = self.concatenate_assembly_items(
+                assembly_items,
+                join_mode=session["join_mode"],
+                resolve_content_fn=_resolve_item,
+            )
+            has_latest_added = any(i["type"] == "latest" for i in assembly_items) and latest is not None and int(latest["id"]) not in explicit_ref_ids
+            mode = "pinned_plus_latest" if has_latest_added else "pinned"
+            label = "📌 " + "+".join(pin_labels) if pin_labels else "📌 自定义拼接"
+            return {
+                "session": {**session, "assembly_items": assembly_items},
+                "mode": mode,
+                "label": label,
+                "selected_turn_ids": selected_turn_ids,
+                "selected_seqs": selected_seqs,
+                "assembly_items": assembly_items,
+                "core_text": core_text,
+            }
+
+        if latest is not None:
+            return {
+                "session": {**session, "assembly_items": assembly_items},
+                "mode": "auto_latest",
+                "label": f"Auto · 最新 (#{latest['seq']})",
+                "selected_turn_ids": [int(latest["id"])],
+                "selected_seqs": [int(latest["seq"])],
+                "assembly_items": assembly_items,
+                "core_text": latest["response_text"].strip(),
+            }
+
+        if (draft_prompt or "").strip():
+            return {
+                "session": {**session, "assembly_items": assembly_items},
+                "mode": "draft",
+                "label": "草稿直出",
+                "selected_turn_ids": [],
+                "selected_seqs": [],
+                "assembly_items": assembly_items,
+                "core_text": draft_prompt.strip(),
+            }
+
+        return {
+            "session": {**session, "assembly_items": assembly_items},
+            "mode": "empty",
+            "label": "空会话",
+            "selected_turn_ids": [],
+            "selected_seqs": [],
+            "assembly_items": assembly_items,
+            "core_text": "",
+        }
+
+
+_default_db: Optional[PromptDatabase] = None
+
+
+def get_database() -> PromptDatabase:
+    global _default_db
+    if _default_db is None:
+        _default_db = PromptDatabase()
+    return _default_db

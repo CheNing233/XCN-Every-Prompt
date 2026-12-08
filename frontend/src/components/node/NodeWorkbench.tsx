@@ -1,0 +1,1708 @@
+import * as React from "react";
+import { Copy, Download, Lock, Plus, SlidersHorizontal, Upload } from "lucide-react";
+import {
+  showToast,
+  xcnApi,
+  type AssembledOutput,
+  type AttachmentMeta,
+  type ChatMessage,
+  type ChatSession,
+  type ChatTurn,
+  type FinalOutputSnapshotEntry,
+  type InputBinding,
+  type LlmModelInfo,
+  type OutputSpec,
+  type ProcessorSpecInfo,
+  type SessionSnapshotPayload,
+  type SkillItem,
+  type SnapshotMode,
+  type TaggerModelInfo,
+  type XcnConfig,
+} from "@/lib/api";
+import {
+  applyHighlightSnippetToOutputs,
+  collectExcerptReferencedMessageIds,
+  createImageOutput,
+  createOutputFromMessage,
+  createSnippetAssemblyItem,
+  createStringOutput,
+  exportImageToOutputs,
+  resolveSessionOutputs,
+  resolveTargetStringOutput,
+  toggleMessageInStringOutput,
+} from "@/lib/assembly";
+import { buildMsgToken } from "@/lib/jinja-tokens";
+import { resolveProcessorMeta, type ProcessorItem } from "@/lib/processor-catalog";
+import { cn, getSharedPortalRoot } from "@/lib/utils";
+import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useXcnAssistantRuntime";
+import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
+import { PromptComposer, type StudioTabId } from "@/components/composer/PromptComposer";
+import { OutputPatchbay } from "@/components/assembly/OutputPatchbay";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  openStudio,
+  type CanvasPortInfo,
+  type ComposerStateData,
+  type NodeBinding,
+  type NodeStateSnapshot,
+  type SyncOutputPortsOptions,
+} from "@/components/studio/StudioDialog";
+import { XCN_CONFIG_SAVED_EVENT, type ConfigSavedEvent } from "@/components/studio/SkillsSubTab";
+
+export interface NodeExecutedPayload {
+  assembled?: AssembledOutput[];
+  turn_added?: ChatTurn[];
+  replayed_seqs?: number[][];
+  fallback_seqs?: number[][];
+  model_used?: string[];
+  [key: string]: unknown;
+}
+
+export interface NodeWorkbenchActions {
+  syncFromWidgets: () => void;
+  refreshAssembly: () => Promise<void>;
+  reloadSession: (sessionId?: string | null) => Promise<void>;
+  restoreEmbeddedSnapshot: (snapshot: SessionSnapshotPayload) => Promise<void>;
+  handleExecuted: (output: NodeExecutedPayload) => void;
+}
+
+export interface NodeBridge {
+  nodeId?: number | string;
+  nodeTitle?: string;
+  getSnapshot: () => NodeStateSnapshot;
+  setSnapshot: (patch: Partial<NodeStateSnapshot>) => void;
+  getCanvasPorts?: () => CanvasPortInfo[];
+  syncOutputPorts?: (outputs: OutputSpec[], opts?: SyncOutputPortsOptions) => CanvasPortInfo[];
+  setCachedSessionSnapshot?: (snap: SessionSnapshotPayload | null) => void;
+  trackRestorePromise?: (promise: Promise<void>) => void;
+  getWiredImageFilename: () => string | null;
+  getBinding: () => NodeBinding;
+  subscribeState: (listener: () => void) => () => void;
+  registerActions: (actions: NodeWorkbenchActions) => () => void;
+}
+
+export interface NodeWorkbenchProps {
+  bridge: NodeBridge;
+}
+
+function readAssembledPrompt(a?: AssembledOutput | null): string {
+  if (!a) return "";
+  if (typeof a.prompt === "string") return a.prompt;
+  if (typeof a.final_prompt === "string") return a.final_prompt;
+  return "";
+}
+
+function readAssembledNegative(a?: AssembledOutput | null): string {
+  if (!a) return "";
+  if (typeof a.negative === "string") return a.negative;
+  if (typeof a.negative_prompt === "string") return a.negative_prompt;
+  return "";
+}
+
+function readAssembledRaw(a?: AssembledOutput | null): string {
+  if (!a) return "";
+  if (typeof a.raw_prompt === "string") return a.raw_prompt;
+  if (typeof a.core_text === "string") return a.core_text;
+  return "";
+}
+
+function buildCachedOutputEntries(a?: AssembledOutput | null): FinalOutputSnapshotEntry[] | undefined {
+  if (!a || !Array.isArray(a.outputs) || a.outputs.length === 0) return undefined;
+  return a.outputs.map((o) =>
+    o.kind === "image"
+      ? { id: o.id, name: o.name, kind: "image" as const, unbound_final_only: true }
+      : { id: o.id, name: o.name, kind: "string" as const, value: String(o.value || "") }
+  );
+}
+
+const DEFAULT_SESSION: ChatSession = {
+  id: "default",
+  title: "默认会话",
+  join_mode: "newline",
+  append_latest: false,
+  assembly_items: [],
+  outputs: [{ id: "out_prompt", name: "prompt", kind: "string", items: [] }],
+  created_at: 0,
+  updated_at: 0,
+};
+
+export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
+  const [snap, setSnap] = React.useState<NodeStateSnapshot>(() => bridge.getSnapshot());
+  const [wiredImageName, setWiredImageName] = React.useState<string | null>(() =>
+    bridge.getWiredImageFilename()
+  );
+  const [canvasPorts, setCanvasPorts] = React.useState<CanvasPortInfo[]>(() =>
+    bridge.getCanvasPorts?.() || []
+  );
+  const [portalContainer, setPortalContainer] = React.useState<HTMLElement | undefined>(() =>
+    getSharedPortalRoot()
+  );
+
+  const [cachedConfig, setCachedConfig] = React.useState<XcnConfig | null>(null);
+  const [skills, setSkills] = React.useState<SkillItem[]>([]);
+  const [llmModels, setLlmModels] = React.useState<LlmModelInfo[]>([]);
+  const [taggerModels, setTaggerModels] = React.useState<TaggerModelInfo[]>([]);
+  const [processors, setProcessors] = React.useState<ProcessorSpecInfo[]>([]);
+  const profiles = cachedConfig?.llm?.profiles;
+  const taggerRoles = cachedConfig?.tagger?.roles;
+  const allowUnmanagedLocalModels = cachedConfig?.roles?.allow_unmanaged_local_models;
+  const disabledFnIds = cachedConfig?.roles?.disabled_fn_ids;
+  const catalogSources = React.useMemo(
+    () => ({ profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds }),
+    [profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds]
+  );
+
+  const [sessionsList, setSessionsList] = React.useState<ChatSession[]>([]);
+  const [activeSession, setActiveSession] = React.useState<ChatSession>(DEFAULT_SESSION);
+  const [activeMessages, setActiveMessages] = React.useState<ChatMessage[]>([]);
+  const [activeTurns, setActiveTurns] = React.useState<ChatTurn[]>([]);
+  const [sessionImages, setSessionImages] = React.useState<AttachmentMeta[]>([]);
+  const [assembled, setAssembled] = React.useState<AssembledOutput | null>(null);
+  const [activeOutputId, setActiveOutputId] = React.useState<string>("out_prompt");
+  const [highlightedMessageId, setHighlightedMessageId] = React.useState<number | null>(null);
+  const [secondaryEngines, setSecondaryEngines] = React.useState<string[]>([]);
+  const [primaryDismissed, setPrimaryDismissed] = React.useState<boolean>(false);
+
+  const [isRunning, setIsRunning] = React.useState(false);
+  const [statusMsg, setStatusMsg] = React.useState("已锁定 · 直接输出当前结果");
+  const [statusTone, setStatusTone] = React.useState<"" | "ok" | "error">("");
+  const handoffImportInputRef = React.useRef<HTMLInputElement | null>(null);
+  const restoredHashRef = React.useRef<string>("");
+  const snapshotReqSeqRef = React.useRef<number>(0);
+  const sessionReqSeqRef = React.useRef<number>(0);
+  const sessionGenRef = React.useRef<number>(0);
+  const sendingLockRef = React.useRef<boolean>(false);
+  const deletingPortCountRef = React.useRef<number>(0);
+  const deferredReloadRef = React.useRef<string | null>(null);
+
+  const activeSessionIdRef = React.useRef<string>(
+    String(snap.composer_state?.session_id || "default")
+  );
+  activeSessionIdRef.current = String(
+    snap.composer_state?.session_id || activeSession.id || "default"
+  );
+
+  const snapRef = React.useRef(snap);
+  snapRef.current = snap;
+
+  const refreshCachedSessionSnapshot = React.useCallback(
+    async (sid: string) => {
+      if (!sid) return;
+      const reqSeq = ++snapshotReqSeqRef.current;
+      try {
+        const res = await xcnApi.getSessionSnapshot(sid);
+        if (
+          reqSeq === snapshotReqSeqRef.current &&
+          res.snapshot &&
+          activeSessionIdRef.current === sid
+        ) {
+          bridge.setCachedSessionSnapshot?.(res.snapshot);
+        }
+      } catch {
+        // ignore offline errors
+      }
+    },
+    [bridge]
+  );
+
+  React.useEffect(() => {
+    setPortalContainer(getSharedPortalRoot());
+  }, []);
+
+  const setStatus = React.useCallback((text: string, tone: "" | "ok" | "error" = "") => {
+    setStatusMsg(text);
+    setStatusTone(tone);
+  }, []);
+
+  const persistSnapshot = React.useCallback(
+    (nextAssembled: AssembledOutput | null | undefined, sessionId?: string) => {
+      if (!nextAssembled) return;
+      const cur = bridge.getSnapshot().composer_state || {};
+      // Never inject session_id into a pure final_only snapshot node
+      if (
+        cur.snapshot_mode === "final_only" &&
+        !String(cur.session_id || "").trim() &&
+        cur.final_snapshot
+      ) {
+        return;
+      }
+      const liveSid = String(cur.session_id || activeSessionIdRef.current || "default");
+      if (sessionId && sessionId !== liveSid) return;
+      const sid = sessionId || liveSid;
+      const outEntries = buildCachedOutputEntries(nextAssembled);
+      const hasNonEmptyOutput =
+        nextAssembled.mode !== "empty" ||
+        Boolean(outEntries && outEntries.length > 1) ||
+        Boolean(outEntries?.some((o) => o.kind === "string" && o.value));
+      const nextSnap = !hasNonEmptyOutput
+        ? null
+        : {
+            session_id: sid,
+            prompt: readAssembledPrompt(nextAssembled),
+            negative: readAssembledNegative(nextAssembled),
+            raw_prompt: readAssembledRaw(nextAssembled),
+            ...(outEntries ? { outputs: outEntries } : {}),
+          };
+      const prevSnap = cur.cached_output_snapshot || null;
+      if (JSON.stringify(prevSnap) !== JSON.stringify(nextSnap)) {
+        bridge.setSnapshot({
+          composer_state: {
+            ...cur,
+            session_id: sid,
+            cached_output_snapshot: nextSnap,
+          },
+        });
+      }
+    },
+    [bridge]
+  );
+
+  const syncCanvasOutputPorts = React.useCallback(
+    (outputs: OutputSpec[], opts: SyncOutputPortsOptions = { preserveWiredExtras: true }) => {
+      if (!outputs.length) return;
+      const nextPorts = bridge.syncOutputPorts?.(outputs, opts);
+      if (nextPorts) setCanvasPorts(nextPorts);
+    },
+    [bridge]
+  );
+
+  const updateOutputPreview = React.useCallback(
+    (nextAssembled: AssembledOutput | null | undefined, sessionId?: string) => {
+      if (!nextAssembled) return;
+      setAssembled(nextAssembled);
+      if (nextAssembled.session) {
+        setActiveSession(nextAssembled.session);
+        const effOutputs = resolveSessionOutputs(nextAssembled.session, activeTurns, activeMessages);
+        syncCanvasOutputPorts(effOutputs, { preserveWiredExtras: true });
+      }
+      persistSnapshot(nextAssembled, sessionId);
+    },
+    [activeTurns, activeMessages, persistSnapshot, syncCanvasOutputPorts]
+  );
+
+  const reportFocus = React.useCallback(
+    (sid: string, snapMode?: SnapshotMode) => {
+      if (!sid) return;
+      const binding = bridge.getBinding();
+      void xcnApi
+        .reportSessionFocus(sid, {
+          node_id: binding.nodeId != null ? String(binding.nodeId) : "",
+          node_title: binding.nodeTitle || "",
+          ...(snapMode ? { snapshot_mode: snapMode } : {}),
+        })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const refreshAssemblyOnly = React.useCallback(
+    async (sidOverride?: string) => {
+      const cur = bridge.getSnapshot();
+      const sid =
+        sidOverride || String(cur.composer_state?.session_id || activeSessionIdRef.current || "default");
+      const reqSeq = ++sessionReqSeqRef.current;
+      try {
+        const res = await xcnApi.assembleSession(sid, {
+          composer_state: cur.composer_state,
+          draft_prompt: cur.prompt || "",
+          seed: Number(cur.seed || 0),
+        });
+        if (reqSeq !== sessionReqSeqRef.current || activeSessionIdRef.current !== sid) return;
+        if (res.assembled) {
+          updateOutputPreview(res.assembled, sid);
+        }
+      } catch {
+        // ignore offline errors
+      }
+    },
+    [bridge, updateOutputPreview]
+  );
+
+  const loadSessionData = React.useCallback(
+    async (sessionId: string) => {
+      const targetSid = sessionId || "default";
+      const reqSeq = ++sessionReqSeqRef.current;
+      try {
+        const [listRes, sessRes] = await Promise.all([
+          xcnApi.listSessions(),
+          xcnApi.getSession(targetSid),
+        ]);
+        if (reqSeq !== sessionReqSeqRef.current || activeSessionIdRef.current !== targetSid) return;
+        setSessionsList(listRes.items || []);
+        if (sessRes.session) {
+          setActiveSession(sessRes.session);
+          const srvPrivacy =
+            sessRes.session.replay_config?.privacy_mode || sessRes.session.privacy_mode;
+          if (srvPrivacy === "final_only") {
+            const curSnapState = bridge.getSnapshot().composer_state || {};
+            if (curSnapState.snapshot_mode !== "final_only") {
+              bridge.setSnapshot({
+                composer_state: { ...curSnapState, snapshot_mode: "final_only" },
+              });
+            }
+          }
+        }
+        setActiveMessages(sessRes.messages || []);
+        setActiveTurns(sessRes.turns || []);
+        setSessionImages(sessRes.images || []);
+        setWiredImageName(bridge.getWiredImageFilename());
+        await refreshAssemblyOnly(targetSid);
+        void refreshCachedSessionSnapshot(targetSid);
+      } catch (err) {
+        setStatus(`会话加载失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    },
+    [bridge, refreshAssemblyOnly, refreshCachedSessionSnapshot, setStatus]
+  );
+
+  const restoreEmbeddedSnapshot = React.useCallback(
+    async (embeddedSnap: SessionSnapshotPayload) => {
+      const hash = String(embeddedSnap?.snapshot_hash || "");
+      if (hash && restoredHashRef.current === hash) return;
+      if (hash) restoredHashRef.current = hash;
+
+      const task = (async () => {
+        try {
+          const res = await xcnApi.restoreSessionSnapshot(embeddedSnap, false);
+          const targetSid = res.session_id;
+          // Install canonical snapshot BEFORE clearing embedded session_snapshot from widget
+          bridge.setCachedSessionSnapshot?.(res.snapshot || embeddedSnap);
+          const cur = bridge.getSnapshot().composer_state || {};
+          const cleanedState: ComposerStateData = {
+            ...cur,
+            session_id: targetSid,
+            snapshot_mode: cur.snapshot_mode === "final_only" ? "final_only" : "session",
+            ...(res.action !== "matched" ? { context_turn_ids: [] } : {}),
+          };
+          delete cleanedState.session_snapshot;
+          delete cleanedState.final_snapshot;
+          bridge.setSnapshot({ composer_state: cleanedState });
+
+          const listRes = await xcnApi.listSessions();
+          setSessionsList(listRes.items || []);
+          if (res.session) setActiveSession(res.session);
+          setActiveMessages((res as { messages?: ChatMessage[] }).messages || []);
+          setActiveTurns(res.turns || []);
+          setSessionImages(res.images || []);
+          updateOutputPreview(res.assembled, targetSid);
+          if (!res.snapshot) {
+            void refreshCachedSessionSnapshot(targetSid);
+          }
+
+          if (res.action === "forked_copy") {
+            showToast("已从工作流快照还原为独立副本，未覆盖本机原会话");
+            setStatus("已从快照新建独立副本会话", "ok");
+          } else if (res.action === "restored") {
+            showToast(`已从工作流快照还原会话「${res.session?.title || targetSid}」`);
+            setStatus("已从工作流快照完整还原会话", "ok");
+          }
+        } catch (err) {
+          setStatus(`快照还原失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      })();
+      bridge.trackRestorePromise?.(task);
+      await task;
+    },
+    [bridge, refreshCachedSessionSnapshot, setStatus, updateOutputPreview]
+  );
+
+  // Subscribe to external LiteGraph widget updates & register imperative Node actions
+  React.useEffect(() => {
+    const unsubState = bridge.subscribeState(() => {
+      setSnap(bridge.getSnapshot());
+      setWiredImageName(bridge.getWiredImageFilename());
+      if (bridge.getCanvasPorts) {
+        setCanvasPorts(bridge.getCanvasPorts());
+      }
+    });
+
+    const unsubActions = bridge.registerActions({
+      syncFromWidgets: () => {
+        setSnap(bridge.getSnapshot());
+        setWiredImageName(bridge.getWiredImageFilename());
+        if (bridge.getCanvasPorts) {
+          setCanvasPorts(bridge.getCanvasPorts());
+        }
+      },
+      refreshAssembly: async () => {
+        await refreshAssemblyOnly();
+      },
+      reloadSession: async (sessionId?: string | null) => {
+        const target =
+          sessionId || String(bridge.getSnapshot().composer_state?.session_id || "default");
+        if (deletingPortCountRef.current > 0) {
+          deferredReloadRef.current = target;
+          return;
+        }
+        await loadSessionData(target);
+      },
+      restoreEmbeddedSnapshot,
+      handleExecuted: (output: NodeExecutedPayload) => {
+        const outAsm = output?.assembled?.[0];
+        if (outAsm) {
+          updateOutputPreview(outAsm);
+        }
+        const replayed = output?.replayed_seqs?.[0];
+        const fallbacks = output?.fallback_seqs?.[0];
+        const added = output?.turn_added?.[0];
+        if (added || (replayed && replayed.length > 0) || (fallbacks && fallbacks.length > 0)) {
+          void loadSessionData(activeSessionIdRef.current);
+          if (replayed && replayed.length > 0) {
+            const fbNote = fallbacks && fallbacks.length > 0 ? ` · ${fallbacks.length} 步回退缓存` : "";
+            setStatus(`重算 ${replayed.length} 步 (#${replayed.join(", #")})${fbNote}`, "ok");
+          } else if (added) {
+            setStatus(`出图已生成 #${added.seq} · 已释放显存`, "ok");
+          }
+        } else if (output?.model_used?.[0]) {
+          setStatus("已锁定 · 复用结果", "ok");
+        }
+      },
+    });
+
+    return () => {
+      unsubState();
+      unsubActions();
+    };
+  }, [bridge, loadSessionData, refreshAssemblyOnly, restoreEmbeddedSnapshot, setStatus, updateOutputPreview]);
+
+  // Bootstrap config, skills, models, and initial session on mount
+  React.useEffect(() => {
+    let cancelled = false;
+    let configVersion = 0;
+    const refreshConfig = async (getConfig = xcnApi.getConfig) => {
+      const version = ++configVersion;
+      const res = await getConfig();
+      if (cancelled || version !== configVersion) return;
+      setCachedConfig(res.config);
+      setLlmModels(res.llm_models || []);
+      setTaggerModels(res.tagger_models || []);
+      setProcessors(res.processors || []);
+      const nextSkills = Array.isArray(res.skills)
+        ? res.skills
+        : await xcnApi.listSkills().then((result) => result.items).catch(() => []);
+      if (!cancelled && version === configVersion) setSkills(nextSkills);
+    };
+    const handleConfigSaved = (event: Event) => {
+      void refreshConfig((event as ConfigSavedEvent).detail).catch(() => undefined);
+    };
+    window.addEventListener(XCN_CONFIG_SAVED_EVENT, handleConfigSaved);
+    void refreshConfig()
+      .then(async () => {
+        if (!cancelled) {
+          const cstate = bridge.getSnapshot().composer_state || {};
+          if (
+            cstate.snapshot_mode === "final_only" &&
+            !String(cstate.session_id || "").trim() &&
+            cstate.final_snapshot
+          ) {
+            const listRes = await xcnApi.listSessions().catch(() => ({ ok: true, items: [] as ChatSession[] }));
+            if (!cancelled) setSessionsList(listRes.items || []);
+            return;
+          }
+          if (cstate.session_snapshot && typeof cstate.session_snapshot === "object") {
+            await restoreEmbeddedSnapshot(cstate.session_snapshot);
+            return;
+          }
+          const sid = String(cstate.session_id || "default");
+          await loadSessionData(sid);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSnap(bridge.getSnapshot());
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener(XCN_CONFIG_SAVED_EVENT, handleConfigSaved);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const composerState: ComposerStateData = React.useMemo(
+    () => ({
+      snapshot_mode: "session",
+      use_context: true,
+      ...(snap.composer_state || {}),
+    }),
+    [snap.composer_state]
+  );
+
+  const isPureFinalMode = Boolean(
+    composerState.snapshot_mode === "final_only" &&
+      !String(composerState.session_id || "").trim() &&
+      composerState.final_snapshot
+  );
+  const activeSid = String(composerState.session_id || activeSession.id || "default");
+
+  const handlePromptChange = React.useCallback(
+    (nextPrompt: string) => {
+      bridge.setSnapshot({ prompt: nextPrompt });
+      if (activeMessages.length === 0 && activeTurns.length === 0) {
+        const trimmed = nextPrompt.trim();
+        setAssembled((prev) => ({
+          ...(prev || {
+            selected_turn_ids: [],
+            selected_seqs: [],
+            assembly_items: [],
+            core_text: trimmed,
+            final_prompt: trimmed,
+            negative_prompt: "",
+          }),
+          mode: trimmed ? "draft" : "empty",
+          label: trimmed ? "草稿直出" : "空会话",
+          prompt: trimmed,
+          raw_prompt: trimmed,
+          final_prompt: trimmed,
+          negative: "",
+        }));
+      }
+    },
+    [bridge, activeMessages.length, activeTurns.length]
+  );
+
+  const handleEngineChange = React.useCallback(
+    (nextEngine: string, _item: ProcessorItem) => {
+      bridge.setSnapshot({ engine: nextEngine });
+      setSecondaryEngines((prev) => prev.filter((v) => v !== nextEngine));
+    },
+    [bridge]
+  );
+
+  const handleAttachmentsChange = React.useCallback(
+    (nextAtts: AttachmentMeta[]) => {
+      const cur = bridge.getSnapshot().composer_state || {};
+      bridge.setSnapshot({
+        composer_state: {
+          ...cur,
+          attachments: nextAtts,
+        },
+      });
+    },
+    [bridge]
+  );
+
+  const handleUploadFiles = React.useCallback(
+    async (files: FileList | File[]) => {
+      const imgs = Array.from(files || []).filter((f) => f && f.type.startsWith("image/"));
+      if (!imgs.length) return;
+      setStatus("正在添加图片附件...");
+      try {
+        const cur = bridge.getSnapshot().composer_state || {};
+        const nextAtts = Array.isArray(cur.attachments) ? [...cur.attachments] : [];
+        for (const f of imgs) {
+          const res = await xcnApi.uploadAttachmentFile(f);
+          if (res.attachment) nextAtts.push(res.attachment);
+        }
+        bridge.setSnapshot({
+          composer_state: { ...cur, attachments: nextAtts },
+        });
+        setStatus(`已附带 ${nextAtts.length} 张图`, "ok");
+      } catch (err) {
+        setStatus(`上传失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    },
+    [bridge, setStatus]
+  );
+
+  const handlePullWiredImage = React.useCallback(async () => {
+    const fname = bridge.getWiredImageFilename();
+    setWiredImageName(fname);
+    if (!fname) {
+      showToast("未检测到上游图片连线", true);
+      return;
+    }
+    setStatus(`正在读取连线图 ${fname}...`);
+    try {
+      const res = await xcnApi.importComfyInputImage(fname);
+      if (res.attachment) {
+        const cur = bridge.getSnapshot().composer_state || {};
+        const list = Array.isArray(cur.attachments) ? [...cur.attachments] : [];
+        if (!list.some((a) => a.filename === res.attachment.filename)) {
+          list.push(res.attachment);
+          bridge.setSnapshot({ composer_state: { ...cur, attachments: list } });
+          showToast(`已带入图片「${res.attachment.name || fname}」`);
+        }
+        setStatus(`已带入连线图: ${fname}`, "ok");
+      }
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err), "error");
+    }
+  }, [bridge, setStatus]);
+
+  const handleSendTurn = React.useCallback(
+    async (overrideText?: string) => {
+      if (sendingLockRef.current) return;
+      sendingLockRef.current = true;
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      const curSnap = bridge.getSnapshot();
+      const cstate = curSnap.composer_state || {};
+      const primaryEng = String(curSnap.engine || "direct").trim();
+      const primaryCap = resolveProcessorMeta(primaryEng, catalogSources);
+
+      let dispatchedEngines: string[];
+      if (primaryDismissed && secondaryEngines.length > 0) {
+        dispatchedEngines = [...secondaryEngines];
+      } else if (primaryCap.isSpeakOnly && secondaryEngines.length > 0) {
+        dispatchedEngines = [...secondaryEngines];
+      } else {
+        dispatchedEngines = [primaryEng, ...secondaryEngines];
+      }
+      dispatchedEngines = Array.from(new Set(dispatchedEngines.filter(Boolean)));
+      const dispatchedCaps = dispatchedEngines.map((e) => resolveProcessorMeta(e, catalogSources));
+      const anySupportsText = dispatchedCaps.some((c) => c.supportsText);
+      const anyNeedsTaggerImg = dispatchedCaps.some((c) => c.kind === "tagger");
+
+      const rawText = overrideText !== undefined ? overrideText : curSnap.prompt || "";
+      let atts = Array.isArray(cstate.attachments) ? [...cstate.attachments] : [];
+
+      const roleSummary = dispatchedCaps.map((c) => c.label).join(" + ");
+      setIsRunning(true);
+      setStatus(`执行中（${roleSummary}）...`);
+
+      try {
+        if (anyNeedsTaggerImg && atts.length === 0) {
+          const wiredName = bridge.getWiredImageFilename();
+          if (wiredName) {
+            try {
+              const imp = await xcnApi.importComfyInputImage(wiredName);
+              if (imp.attachment) atts = [imp.attachment];
+            } catch {
+              // let backend report clear error
+            }
+          }
+        }
+
+        const explicitCtxIds =
+          Array.isArray(cstate.context_message_ids) && cstate.context_message_ids.length > 0
+            ? cstate.context_message_ids
+            : Array.isArray(cstate.context_turn_ids) && cstate.context_turn_ids.length > 0
+            ? cstate.context_turn_ids
+            : [];
+
+        const res = await xcnApi.sendMessages(reqSid, {
+          engines: dispatchedEngines,
+          engine: dispatchedEngines[0] || primaryEng,
+          text: anySupportsText ? rawText : "",
+          attachments: atts,
+          llm_task: curSnap.llm_task || "auto",
+          use_context: cstate.use_context !== false,
+          ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
+          seed: Number(curSnap.seed || 0),
+          composer_state: cstate,
+        });
+
+        const listRes = await xcnApi.listSessions().catch(() => null);
+        if (listRes?.items) setSessionsList(listRes.items);
+
+        if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return;
+        }
+
+        setActiveMessages(res.messages || activeMessages);
+        setActiveTurns(res.turns || activeTurns);
+        setSessionImages(res.images || sessionImages);
+        updateOutputPreview(res.assembled, reqSid);
+        void refreshCachedSessionSnapshot(reqSid);
+
+        // Clear temporary secondary `@` role chips & restore primary after sending
+        setSecondaryEngines([]);
+        setPrimaryDismissed(false);
+
+        const isTemplateInput = rawText.includes("{{") || rawText.includes("{%");
+        const onlySpeakOnly = dispatchedCaps.every((c) => c.isSpeakOnly);
+        const shouldClearDraft = anySupportsText && !(onlySpeakOnly && isTemplateInput);
+        const latestSnap = bridge.getSnapshot();
+        const latestCstate = latestSnap.composer_state || {};
+        const nextPrompt =
+          shouldClearDraft && latestSnap.prompt === rawText ? "" : latestSnap.prompt;
+
+        const outEntries = buildCachedOutputEntries(res.assembled);
+        bridge.setSnapshot({
+          prompt: nextPrompt,
+          composer_state: {
+            ...latestCstate,
+            session_id: reqSid,
+            attachments: [],
+            context_turn_ids: [],
+            context_message_ids: [],
+            cached_output_snapshot: res.assembled
+              ? {
+                  session_id: reqSid,
+                  prompt: readAssembledPrompt(res.assembled),
+                  negative: readAssembledNegative(res.assembled),
+                  raw_prompt: readAssembledRaw(res.assembled),
+                  ...(outEntries ? { outputs: outEntries } : {}),
+                }
+              : null,
+          },
+        });
+
+        const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
+        const notice = typeof res.notice === "string" ? res.notice : "";
+        if (errCount > 0) {
+          const msg = `部分角色失败（${errCount} 个），其余结果已保留`;
+          showToast(msg, true);
+          setStatus(msg, "error");
+        } else if (notice) {
+          showToast(notice);
+          setStatus(`已完成（${roleSummary}）· ${notice}`, "ok");
+        } else {
+          const vBadge = res.used_vision ? " · 已识图" : "";
+          setStatus(`已完成（${roleSummary}）${vBadge} · 已释放显存`, "ok");
+        }
+      } catch (err) {
+        if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatus(msg, "error");
+        showToast(msg, true);
+      } finally {
+        sendingLockRef.current = false;
+        setIsRunning(false);
+      }
+    },
+    [
+      bridge,
+      catalogSources,
+      primaryDismissed,
+      secondaryEngines,
+      activeSid,
+      activeMessages,
+      activeTurns,
+      sessionImages,
+      setStatus,
+      updateOutputPreview,
+      refreshCachedSessionSnapshot,
+    ]
+  );
+
+  const handleUpdateMessage = React.useCallback(
+    async (
+      messageId: number,
+      patch: {
+        text?: string;
+        raw_text?: string;
+        locked?: boolean;
+        pinned?: boolean;
+        starred?: boolean;
+        muted_from_ctx?: boolean;
+        input_binding?: InputBinding | null;
+        fallback_policy?: "fail_fast" | "fallback_to_cache";
+        max_retries?: number;
+      }
+    ): Promise<boolean> => {
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      try {
+        const res = await xcnApi.updateMessage(messageId, {
+          ...patch,
+          composer_state: bridge.getSnapshot().composer_state,
+        });
+        if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return true;
+        }
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        updateOutputPreview(res.assembled, reqSid);
+        void refreshCachedSessionSnapshot(reqSid);
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return false;
+      }
+    },
+    [bridge, activeSid, updateOutputPreview, refreshCachedSessionSnapshot]
+  );
+
+  const handleStarMessage = React.useCallback(async (messageId: number) => {
+    try {
+      await xcnApi.starMessage(messageId, { folder: "From Chat" });
+      setActiveMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, starred: true } : m))
+      );
+      showToast("★ 已收藏进提示词库");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, []);
+
+  const handleDeleteMessage = React.useCallback(
+    async (messageId: number) => {
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      const cur = bridge.getSnapshot();
+      const nextCstate: ComposerStateData = {
+        ...(cur.composer_state || {}),
+        cached_output_snapshot: null,
+      };
+      bridge.setSnapshot({ composer_state: nextCstate });
+      try {
+        const res = await xcnApi.deleteMessage(messageId, {
+          composer_state: nextCstate,
+          draft_prompt: cur.prompt || "",
+          seed: Number(cur.seed || 0),
+        });
+        if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        if (res.images) setSessionImages(res.images);
+        updateOutputPreview(res.assembled, reqSid);
+        void refreshCachedSessionSnapshot(reqSid);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [bridge, activeSid, updateOutputPreview, refreshCachedSessionSnapshot]
+  );
+
+  const handleRetryMessage = React.useCallback(
+    async (messageId: number, opts?: RetryMessageOptions) => {
+      const reqSid = activeSid;
+      const reqGen = sessionGenRef.current;
+      const cur = bridge.getSnapshot();
+      const baseSeed = Number(cur.seed || 0);
+      let runSeed = baseSeed;
+      if (opts?.freshSeed) {
+        do {
+          runSeed = Math.floor(Math.random() * 2147483646) + 1;
+        } while (runSeed === opts.prevSeed || runSeed === baseSeed);
+      }
+      setIsRunning(true);
+      setStatus(
+        opts?.kind === "user"
+          ? "正在重新抽词展开..."
+          : opts?.freshSeed
+          ? "正在单步重跑该角色..."
+          : "正在重试失败步骤..."
+      );
+      try {
+        const res = await xcnApi.retryMessage(messageId, {
+          seed: runSeed,
+          composer_state: cur.composer_state,
+        });
+        if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        if (res.images) setSessionImages(res.images);
+        updateOutputPreview(res.assembled, reqSid);
+        void refreshCachedSessionSnapshot(reqSid);
+        setStatus(
+          opts?.kind === "user"
+            ? "已按新种子重新展开该输入"
+            : opts?.freshSeed
+            ? "已完成单步重跑"
+            : "步骤重试成功",
+          "ok"
+        );
+      } catch (err) {
+        if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg, true);
+        setStatus(msg, "error");
+      } finally {
+        setIsRunning(false);
+      }
+    },
+    [bridge, activeSid, updateOutputPreview, refreshCachedSessionSnapshot, setStatus]
+  );
+
+  const handleLockAllMessages = React.useCallback(async () => {
+    const reqSid = activeSid;
+    const reqGen = sessionGenRef.current;
+    try {
+      const res = await xcnApi.lockAllMessages(reqSid);
+      if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
+        return;
+      }
+      if (res.messages) setActiveMessages(res.messages);
+      if (res.turns) setActiveTurns(res.turns);
+      updateOutputPreview(res.assembled, reqSid);
+      void refreshCachedSessionSnapshot(reqSid);
+      showToast("已锁定当前会话全部气泡");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [activeSid, updateOutputPreview, refreshCachedSessionSnapshot]);
+
+  const handleQuoteMessage = React.useCallback(
+    (msg: ChatMessage) => {
+      const curSnap = bridge.getSnapshot();
+      const cur = curSnap.composer_state || {};
+      const proc = resolveProcessorMeta(curSnap.engine, catalogSources);
+      if (proc.contextPolicy === "single_turn" || !proc.supportsContext) {
+        const tok = buildMsgToken(msg.seq);
+        const existing = curSnap.prompt || "";
+        const nextPrompt = existing.trim() ? `${existing.trimEnd()} ${tok}` : tok;
+        bridge.setSnapshot({ prompt: nextPrompt });
+        showToast(`已插入 ${tok}`);
+        return;
+      }
+      const qids = Array.isArray(cur.context_message_ids)
+        ? [...cur.context_message_ids]
+        : Array.isArray(cur.context_turn_ids)
+        ? [...cur.context_turn_ids]
+        : [];
+      if (!qids.includes(msg.id)) qids.push(msg.id);
+      bridge.setSnapshot({
+        composer_state: {
+          ...cur,
+          context_message_ids: qids,
+          context_turn_ids: qids,
+          use_context: true,
+        },
+      });
+    },
+    [bridge, catalogSources]
+  );
+
+  const handleReuseImage = React.useCallback(
+    (att: AttachmentMeta) => {
+      const cur = bridge.getSnapshot().composer_state || {};
+      const list = Array.isArray(cur.attachments) ? [...cur.attachments] : [];
+      if (!list.some((a) => a.filename === att.filename)) {
+        list.push({ filename: att.filename, name: att.name || att.filename, url: att.url });
+        bridge.setSnapshot({ composer_state: { ...cur, attachments: list } });
+        showToast(`已将图片「${att.name || att.filename}」带入本次输入`);
+      }
+    },
+    [bridge]
+  );
+
+  const sessionOutputs = React.useMemo(
+    () => resolveSessionOutputs(assembled?.session || activeSession, activeTurns, activeMessages),
+    [assembled?.session, activeSession, activeTurns, activeMessages]
+  );
+
+  const targetStringOutput = React.useMemo(
+    () => resolveTargetStringOutput(sessionOutputs, activeOutputId),
+    [sessionOutputs, activeOutputId]
+  );
+
+  const pinnedMessageIdsInTarget = React.useMemo(() => {
+    const ids = new Set<number>();
+    for (const item of targetStringOutput?.items || []) {
+      if (item.type === "turn") ids.add(Number(item.turn_id));
+      else if (item.type === "message") ids.add(Number(item.message_id));
+    }
+    return ids;
+  }, [targetStringOutput]);
+
+  const referencedMessageIds = React.useMemo(
+    () => collectExcerptReferencedMessageIds(sessionOutputs),
+    [sessionOutputs]
+  );
+
+  React.useEffect(() => {
+    if (!sessionOutputs.some((o) => o.id === activeOutputId)) {
+      setActiveOutputId(sessionOutputs[0]?.id || "out_prompt");
+    }
+  }, [sessionOutputs, activeOutputId]);
+
+  const handleCommitOutputs = React.useCallback(
+    async (
+      nextOutputs: OutputSpec[],
+      meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string }
+    ): Promise<boolean> => {
+      const targetSid = activeSid;
+      const reqSeq = ++sessionReqSeqRef.current;
+      const isDeletingPort = meta?.removedIndex !== undefined;
+      if (isDeletingPort) {
+        deletingPortCountRef.current += 1;
+      }
+      const cur = bridge.getSnapshot();
+      const nextCstate: ComposerStateData = {
+        ...(cur.composer_state || {}),
+        cached_output_snapshot: null,
+      };
+      try {
+        const res = await xcnApi.updateSession(targetSid, {
+          outputs: nextOutputs,
+          composer_state: nextCstate,
+          draft_prompt: cur.prompt || "",
+          seed: Number(cur.seed || 0),
+        });
+        if (reqSeq !== sessionReqSeqRef.current || activeSessionIdRef.current !== targetSid) {
+          return false;
+        }
+        bridge.setSnapshot({ composer_state: nextCstate });
+        const finalOutputs = resolveSessionOutputs(
+          res.session || { outputs: nextOutputs },
+          res.turns || activeTurns,
+          res.messages || activeMessages
+        );
+        syncCanvasOutputPorts(finalOutputs, {
+          removedIndex: meta?.removedIndex,
+          removedPortId: meta?.removedPortId,
+          preserveWiredExtras: true,
+        });
+        if (meta?.nextActiveId) {
+          setActiveOutputId(meta.nextActiveId);
+        }
+        if (res.session) setActiveSession(res.session);
+        if (res.messages) setActiveMessages(res.messages);
+        if (res.turns) setActiveTurns(res.turns);
+        if (res.images) setSessionImages(res.images);
+        updateOutputPreview(res.assembled, targetSid);
+        void refreshCachedSessionSnapshot(targetSid);
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return false;
+      } finally {
+        if (isDeletingPort) {
+          deletingPortCountRef.current = Math.max(0, deletingPortCountRef.current - 1);
+          if (deletingPortCountRef.current === 0 && deferredReloadRef.current) {
+            const deferredSid = deferredReloadRef.current;
+            deferredReloadRef.current = null;
+            void loadSessionData(deferredSid);
+          }
+        }
+      }
+    },
+    [
+      bridge,
+      activeSid,
+      activeTurns,
+      activeMessages,
+      syncCanvasOutputPorts,
+      updateOutputPreview,
+      refreshCachedSessionSnapshot,
+      loadSessionData,
+    ]
+  );
+
+  const handleTogglePinToTarget = React.useCallback(
+    async (msg: ChatMessage) => {
+      if (!targetStringOutput) {
+        const { nextOutputs, created } = createOutputFromMessage(sessionOutputs, msg);
+        const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: created.id });
+        if (ok) showToast(`已新建文本端口「${created.name}」并加入 #${msg.seq}`);
+        return;
+      }
+      const nextOutputs = toggleMessageInStringOutput(
+        sessionOutputs,
+        targetStringOutput.id,
+        Number(msg.id)
+      );
+      await handleCommitOutputs(nextOutputs);
+    },
+    [targetStringOutput, sessionOutputs, handleCommitOutputs]
+  );
+
+  const handleCreateOutputFromMessage = React.useCallback(
+    async (msg: ChatMessage) => {
+      const { nextOutputs, created } = createOutputFromMessage(sessionOutputs, msg);
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: created.id });
+      if (ok) showToast(`已新开文本端口「${created.name}」`);
+    },
+    [sessionOutputs, handleCommitOutputs]
+  );
+
+  const handleSendDraftToAssembly = React.useCallback(
+    async (text: string): Promise<boolean> => {
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      const capsule = createSnippetAssemblyItem(trimmed);
+      const { nextOutputs, focusOutputId, targetName } = applyHighlightSnippetToOutputs(
+        sessionOutputs,
+        activeOutputId,
+        capsule,
+        false
+      );
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: focusOutputId });
+      if (ok) {
+        showToast(`已创建匿名胶囊并拼入「${targetName}」`);
+      }
+      return ok;
+    },
+    [sessionOutputs, activeOutputId, handleCommitOutputs]
+  );
+
+  const handleAddHighlightSnippet = React.useCallback(
+    async (payload: HighlightSnippetPayload) => {
+      const sourceId = payload.messageId ?? payload.turnId;
+      const sourceSeq = payload.messageSeq ?? payload.turnSeq;
+      const snippet = createSnippetAssemblyItem(payload.text, {
+        sourceTurnId: sourceId,
+        sourceMessageId: sourceId,
+        sourceSeq,
+        sourceRole: payload.role,
+      });
+      const { nextOutputs, focusOutputId, targetName } = applyHighlightSnippetToOutputs(
+        sessionOutputs,
+        activeOutputId,
+        snippet,
+        payload.createNewPort
+      );
+      // Auto-lock the source bubble when creating an excerpt capsule
+      if (sourceId != null) {
+        const srcMsg = activeMessages.find((m) => m.id === sourceId);
+        if (srcMsg && !srcMsg.locked) {
+          const lockedOk = await handleUpdateMessage(sourceId, { locked: true });
+          if (!lockedOk) return;
+        }
+      }
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: focusOutputId });
+      if (ok) {
+        showToast(
+          payload.createNewPort
+            ? `已划词新建文本端口「${targetName}」并锁定源气泡`
+            : `已将划词片段加入端口「${targetName}」并锁定源气泡`
+        );
+      }
+    },
+    [sessionOutputs, activeOutputId, activeMessages, handleUpdateMessage, handleCommitOutputs]
+  );
+
+  const handleExportImageOutput = React.useCallback(
+    async (att: AttachmentMeta, meta: { turnSeq: number; role: "request" | "response" }) => {
+      const { nextOutputs, focusOutputId, targetName, reusedExisting } = exportImageToOutputs(
+        sessionOutputs,
+        activeOutputId,
+        att,
+        meta
+      );
+      const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: focusOutputId });
+      if (ok) {
+        showToast(
+          reusedExisting
+            ? `已将图片绑定至端口「${targetName}」`
+            : `已新建图片端口「${targetName}」`
+        );
+      }
+    },
+    [sessionOutputs, activeOutputId, handleCommitOutputs]
+  );
+
+  const handleUploadImageForOutput = React.useCallback(
+    async (outputId: string, file: File) => {
+      try {
+        setStatus("正在上传并绑定图片...");
+        const res = await xcnApi.uploadAttachmentFile(file);
+        if (!res.attachment) return;
+        const att = res.attachment;
+        const nextOutputs = sessionOutputs.map((o) =>
+          o.id === outputId && o.kind === "image"
+            ? {
+                ...o,
+                source: "attachment" as const,
+                filename: att.filename,
+                image_name: att.name || att.filename,
+                turn_seq: null,
+                turn_role: "upload",
+              }
+            : o
+        );
+        const ok = await handleCommitOutputs(nextOutputs, { nextActiveId: outputId });
+        if (ok) setStatus(`已上传并绑定图片：${att.name || att.filename}`, "ok");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatus(`上传失败: ${msg}`, "error");
+        showToast(msg, true);
+      }
+    },
+    [sessionOutputs, handleCommitOutputs, setStatus]
+  );
+
+  const handleAdoptExtraCanvasSlot = React.useCallback(
+    (slot: CanvasPortInfo) => {
+      const next = [...sessionOutputs];
+      let adoptedId = "";
+      for (let i = next.length; i <= slot.slotIndex; i += 1) {
+        const cp = canvasPorts[i] || (i === slot.slotIndex ? slot : null);
+        const kind = cp && cp.type.toUpperCase() === "IMAGE" ? "image" : "string";
+        const created =
+          kind === "image"
+            ? createImageOutput(cp?.name || `image_${i + 1}`, next)
+            : createStringOutput(cp?.name || `text_${i + 1}`, next, []);
+        next.push(created);
+        if (i === slot.slotIndex) adoptedId = created.id;
+      }
+      void handleCommitOutputs(next, { nextActiveId: adoptedId || next[next.length - 1]?.id });
+    },
+    [sessionOutputs, canvasPorts, handleCommitOutputs]
+  );
+
+  const handleRemoveExtraCanvasSlot = React.useCallback(
+    (slotIndex: number) => {
+      syncCanvasOutputPorts(sessionOutputs, {
+        removedIndex: slotIndex,
+        preserveWiredExtras: true,
+      });
+    },
+    [sessionOutputs, syncCanvasOutputPorts]
+  );
+
+  const handleSwitchSession = React.useCallback(
+    async (sid: string) => {
+      if (!sid || sid === activeSid) return;
+      sessionGenRef.current += 1;
+      activeSessionIdRef.current = sid;
+      bridge.setCachedSessionSnapshot?.(null);
+      const cur = bridge.getSnapshot().composer_state || {};
+      const nextState: ComposerStateData = {
+        ...cur,
+        session_id: sid,
+        snapshot_mode: cur.snapshot_mode === "final_only" && !isPureFinalMode ? "final_only" : "session",
+        context_turn_ids: [],
+        context_message_ids: [],
+        cached_output_snapshot: null,
+      };
+      delete nextState.final_snapshot;
+      delete nextState.session_snapshot;
+      bridge.setSnapshot({ composer_state: nextState });
+      await loadSessionData(sid);
+      if (activeSessionIdRef.current === sid) {
+        reportFocus(sid, nextState.snapshot_mode === "final_only" ? "final_only" : "session");
+      }
+    },
+    [activeSid, bridge, isPureFinalMode, loadSessionData, reportFocus]
+  );
+
+  const handleCreateSession = React.useCallback(async () => {
+    try {
+      const res = await xcnApi.createSession();
+      const sid = res.session.id;
+      sessionGenRef.current += 1;
+      activeSessionIdRef.current = sid;
+      bridge.setCachedSessionSnapshot?.(null);
+      const cur = bridge.getSnapshot().composer_state || {};
+      const nextState: ComposerStateData = {
+        ...cur,
+        session_id: sid,
+        snapshot_mode: "session",
+        attachments: [],
+        context_turn_ids: [],
+        context_message_ids: [],
+        cached_output_snapshot: null,
+      };
+      delete nextState.final_snapshot;
+      delete nextState.session_snapshot;
+      bridge.setSnapshot({ composer_state: nextState });
+      await loadSessionData(sid);
+      showToast(`已新建会话: ${res.session.title}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [bridge, loadSessionData]);
+
+  const handleExportHandoff = React.useCallback(() => {
+    if (isPureFinalMode) {
+      showToast("当前为仅最终结果快照，无完整会话可导出", true);
+      return;
+    }
+    const url = xcnApi.getSessionExportHandoffUrl(activeSid);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast("正在导出会话交接包 (.xcn-session.zip)");
+  }, [activeSid, isPureFinalMode]);
+
+  const handleImportHandoffFile = React.useCallback(
+    async (file: File) => {
+      try {
+        const res = await xcnApi.importSessionHandoffZip(file);
+        const sid = res.session_id;
+        const cur = bridge.getSnapshot().composer_state || {};
+        const nextState: ComposerStateData = {
+          ...cur,
+          session_id: sid,
+          snapshot_mode: "session",
+          attachments: [],
+          context_turn_ids: [],
+          cached_output_snapshot: null,
+        };
+        delete nextState.final_snapshot;
+        delete nextState.session_snapshot;
+        if (res.snapshot) {
+          bridge.setCachedSessionSnapshot?.(res.snapshot);
+        }
+        bridge.setSnapshot({ composer_state: nextState });
+
+        const listRes = await xcnApi.listSessions();
+        setSessionsList(listRes.items || []);
+        if (res.session) setActiveSession(res.session);
+        setActiveMessages((res as { messages?: ChatMessage[] }).messages || []);
+        setActiveTurns(res.turns || []);
+        setSessionImages(res.images || []);
+        updateOutputPreview(res.assembled, sid);
+        if (!res.snapshot) {
+          void refreshCachedSessionSnapshot(sid);
+        }
+        const missNote = res.stats.missing_attachments
+          ? `（${res.stats.missing_attachments} 张附件缺失）`
+          : "";
+        showToast(
+          `已导入会话「${res.session?.title || sid}」（${res.stats.turns_imported} 轮 · ${res.stats.attachments_imported} 张图片）${missNote}`
+        );
+        setStatus(`已导入交接包：${res.session?.title || sid}`, "ok");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg, true);
+        setStatus(msg, "error");
+      }
+    },
+    [bridge, refreshCachedSessionSnapshot, setStatus, updateOutputPreview]
+  );
+
+  const handleOpenStudio = React.useCallback(
+    (tab: StudioTabId = "compose") => {
+      openStudio(bridge.getBinding(), tab);
+    },
+    [bridge]
+  );
+
+  const handleSlashAction = React.useCallback(
+    async (command: string) => {
+      if (command === "/studio") handleOpenStudio("compose");
+      else if (command === "/library") handleOpenStudio("library");
+      else if (command === "/history") handleOpenStudio("history");
+      else if (command === "/tags") handleOpenStudio("tags");
+      else if (command === "/clear") handlePromptChange("");
+      else if (command === "/unload") {
+        await xcnApi.unloadVram(true);
+        setStatus("🧹 已释放全部显存", "ok");
+      }
+    },
+    [handleOpenStudio, handlePromptChange, setStatus]
+  );
+
+  const runtime = useXcnAssistantRuntime({
+    messages: activeMessages,
+    isRunning,
+    prompt: snap.prompt || "",
+    onPromptChange: handlePromptChange,
+    onSend: handleSendTurn,
+    onDeleteMessage: handleDeleteMessage,
+    onEditMessage: async (messageId, nextText) => {
+      await handleUpdateMessage(messageId, { text: nextText });
+    },
+  });
+
+  const sessionOptions = React.useMemo(() => {
+    const hasCurrent = sessionsList.some((s) => s.id === activeSid);
+    return hasCurrent ? sessionsList : [activeSession, ...sessionsList];
+  }, [sessionsList, activeSid, activeSession]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-1.5 text-foreground">
+      <input
+        ref={handoffImportInputRef}
+        type="file"
+        accept=".zip,.xcn-session.zip"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleImportHandoffFile(f);
+          e.target.value = "";
+        }}
+      />
+
+      {/* Top Bar: Session Selector + New Session + Export/Import Handoff + Open Studio */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-border bg-card px-2 py-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          <Select
+            value={isPureFinalMode ? "" : activeSid}
+            onValueChange={(v) => void handleSwitchSession(v)}
+          >
+            <SelectTrigger
+              className="h-6.5 w-[148px] px-2 text-[11px]"
+              aria-label="切换历史会话"
+            >
+              <SelectValue placeholder={isPureFinalMode ? "仅存结果" : "默认会话"} />
+            </SelectTrigger>
+            <SelectContent container={portalContainer}>
+              {sessionOptions.map((s) => (
+                <SelectItem key={s.id} value={s.id}>
+                  {s.alias ? `${s.title} (@${s.alias})` : s.title} ({s.message_count ?? s.turn_count ?? 0})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => void handleCreateSession()}
+            title="新建空白聊天会话（旧会话保留在本地列表中）"
+            className="h-6.5 px-1.5 text-[10.5px]"
+          >
+            <Plus className="h-3 w-3" />
+            新会话
+          </Button>
+
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={handleExportHandoff}
+            disabled={isPureFinalMode}
+            title="导出完整会话包（含全部消息、输出配置与图片）"
+            aria-label="导出会话包"
+            className="h-6.5 w-6.5 p-0 text-muted-foreground hover:text-foreground"
+          >
+            <Download className="h-3 w-3" />
+          </Button>
+
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => handoffImportInputRef.current?.click()}
+            title="导入会话包（还原完整消息、输出配置与图片）"
+            aria-label="导入会话包"
+            className="h-6.5 w-6.5 p-0 text-muted-foreground hover:text-foreground"
+          >
+            <Upload className="h-3 w-3" />
+          </Button>
+
+          {isPureFinalMode && (
+            <Badge
+              variant="secondary"
+              className="h-5.5 gap-1 px-1.5 text-[10px]"
+              title="仅存结果：只保留本次最终输出，不含历史对话与草稿"
+            >
+              <Lock className="h-2.5 w-2.5" />
+              仅存结果
+            </Badge>
+          )}
+
+          {composerState.rules_enabled && (
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => handleOpenStudio("rules")}
+              className="h-6 gap-1.5 px-2 text-[10.5px]"
+              title="已启用整词清洗规则，点击管理"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true" />
+              清洗
+            </Button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => handleOpenStudio("compose")}
+            title="打开提示词工作台（提示词库、历史、标签词典、随机词表与角色设置）"
+            className="h-6.5 px-2 text-[11px]"
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            工作台
+          </Button>
+        </div>
+      </div>
+
+      {isPureFinalMode ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-foreground">
+              仅存结果快照
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  const text = String(composerState.final_snapshot?.prompt || "");
+                  if (!text) return;
+                  navigator.clipboard?.writeText(text);
+                  showToast("已复制最终结果");
+                }}
+              >
+                <Copy className="h-3 w-3" />
+                复制
+              </Button>
+              <Button size="xs" variant="default" onClick={() => void handleCreateSession()}>
+                <Plus className="h-3 w-3" />
+                新建会话
+              </Button>
+            </div>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            此工作流仅保存本次最终输出，不含历史对话、草稿与拼接过程。直接运行即可复现相同结果。
+          </p>
+          <div className="min-h-[120px] flex-1 space-y-2 overflow-y-auto">
+            {Array.isArray(composerState.final_snapshot?.outputs) &&
+            composerState.final_snapshot.outputs.length > 0 ? (
+              composerState.final_snapshot.outputs.map((entry, idx) => (
+                <div
+                  key={`${entry.id}_${idx}`}
+                  className="rounded-lg border border-border bg-background p-2"
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="font-semibold text-foreground">
+                      #{idx + 1} {entry.name}{" "}
+                      <span className="text-muted-foreground">
+                        （{entry.kind === "image" ? "图片" : "文本"}）
+                      </span>
+                    </span>
+                    {entry.kind === "string" && entry.value && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(String(entry.value || ""));
+                          showToast(`已复制「${entry.name}」`);
+                        }}
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        复制
+                      </button>
+                    )}
+                  </div>
+                  <div className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground/95 select-text">
+                    {entry.kind === "image"
+                      ? "（仅存结果模式不含图片原文件，请重新选图或导入会话包）"
+                      : entry.value || "(空)"}
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="min-h-[120px] whitespace-pre-wrap break-words rounded-lg border border-border bg-background p-2.5 font-mono text-[11px] leading-relaxed text-foreground/95 select-text">
+                {composerState.final_snapshot?.prompt || "(空)"}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Output Patchbay (Compact Port Strip + Replay Overview + Collapsible Inspector) */}
+          <OutputPatchbay
+            layout="inline"
+            outputs={sessionOutputs}
+            resolvedOutputs={assembled?.outputs}
+            activeOutputId={activeOutputId}
+            onSelectOutput={setActiveOutputId}
+            onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}
+            turns={activeTurns}
+            messages={activeMessages}
+            replaySummary={assembled?.replay_summary || null}
+            onLockAllMessages={handleLockAllMessages}
+            sessionImages={sessionImages}
+            wiredImageName={wiredImageName}
+            onUploadImageForOutput={handleUploadImageForOutput}
+            canvasPorts={canvasPorts}
+            onAdoptExtraCanvasSlot={handleAdoptExtraCanvasSlot}
+            onRemoveExtraCanvasSlot={handleRemoveExtraCanvasSlot}
+            draftPrompt={snap.prompt || ""}
+            joinMode={activeSession.join_mode}
+            onFocusTurn={(msgId) => {
+              setHighlightedMessageId(msgId);
+              window.setTimeout(() => setHighlightedMessageId(null), 1100);
+            }}
+            portalContainer={portalContainer}
+          />
+
+          {/* Chat Timeline + Highlight-to-Capsule + Unified Prompt Composer */}
+          <AssistantRuntimeProvider runtime={runtime}>
+            <ChatTimeline
+              compact
+              messages={activeMessages}
+              highlightedMessageId={highlightedMessageId}
+              dependencyNotices={assembled?.replay_summary?.dependency_notices || {}}
+              referencedMessageIds={referencedMessageIds}
+              onUpdateMessage={async (messageId, patch) => {
+                await handleUpdateMessage(messageId, patch);
+              }}
+              onStarMessage={handleStarMessage}
+              onDeleteMessage={handleDeleteMessage}
+              onRetryMessage={handleRetryMessage}
+              onQuoteMessage={handleQuoteMessage}
+              onReuseImage={handleReuseImage}
+              onExportImageOutput={handleExportImageOutput}
+              targetStringOutputName={targetStringOutput?.name || "prompt"}
+              pinnedMessageIdsInTarget={pinnedMessageIdsInTarget}
+              onTogglePinToTarget={handleTogglePinToTarget}
+              onCreateOutputFromMessage={handleCreateOutputFromMessage}
+              onAddHighlightSnippet={handleAddHighlightSnippet}
+              portalContainer={portalContainer}
+              className="min-h-[120px] flex-1"
+            />
+
+            <PromptComposer
+              compact
+              prompt={snap.prompt || ""}
+              onPromptChange={handlePromptChange}
+              engine={String(snap.engine || "direct")}
+              onEngineChange={handleEngineChange}
+              secondaryEngines={secondaryEngines}
+              onSecondaryEnginesChange={setSecondaryEngines}
+              primaryDismissed={primaryDismissed}
+              onPrimaryDismissedChange={setPrimaryDismissed}
+              attachments={composerState.attachments || []}
+              onAttachmentsChange={handleAttachmentsChange}
+              onUploadFiles={handleUploadFiles}
+              sessionImages={sessionImages}
+              wiredImageName={wiredImageName}
+              onPullWiredImage={handlePullWiredImage}
+              useContext={composerState.use_context !== false}
+              onUseContextChange={(next) => {
+                const cur = bridge.getSnapshot().composer_state || {};
+                bridge.setSnapshot({ composer_state: { ...cur, use_context: next } });
+              }}
+              contextMessageIds={
+                composerState.context_message_ids || composerState.context_turn_ids || []
+              }
+              onContextMessageIdsChange={(nextIds) => {
+                const cur = bridge.getSnapshot().composer_state || {};
+                bridge.setSnapshot({
+                  composer_state: {
+                    ...cur,
+                    context_message_ids: nextIds,
+                    context_turn_ids: nextIds,
+                  },
+                });
+              }}
+              messages={activeMessages}
+              skills={skills}
+              {...catalogSources}
+              autocompleteSettings={cachedConfig?.autocomplete}
+              isRunning={isRunning}
+              onSend={handleSendTurn}
+              onSendToAssembly={handleSendDraftToAssembly}
+              activeOutputName={targetStringOutput?.name || "prompt"}
+              onSlashAction={handleSlashAction}
+              onOpenStudioTab={handleOpenStudio}
+              portalContainer={portalContainer}
+            />
+          </AssistantRuntimeProvider>
+        </>
+      )}
+
+      {/* Compact Bottom Status Line */}
+      <div
+        className={cn(
+          "truncate px-1 text-[10.5px]",
+          statusTone === "error"
+            ? "text-destructive"
+            : statusTone === "ok"
+            ? "text-success"
+            : "text-muted-foreground"
+        )}
+      >
+        {statusMsg}
+      </div>
+    </div>
+  );
+};

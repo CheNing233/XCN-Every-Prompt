@@ -1,0 +1,8 @@
+[submodule "data/tags/repos/danbooru-tags-data-zh"]
+	path = data/tags/repos/danbooru-tags-data-zh
+	url = https://github.com/amenorira/danbooru-tags-data-zh.git
+	shallow = true
+[submodule "data/tags/repos/datasets_danbooru_tag_wiki"]
+	path = data/tags/repos/datasets_danbooru_tag_wiki
+	url = https://github.com/CheNing233/datasets_danbooru_tag_wiki.git
+	shallow = true

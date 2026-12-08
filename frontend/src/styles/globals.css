@@ -1,0 +1,312 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-info: var(--info);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: var(--desk-font-ui);
+  --font-mono: var(--desk-font-mono);
+}
+
+/* =========================================================
+ * Strict .xcn-scope Isolation (Zero :root or global leakage)
+ * Dark Zinc Neutral Scale + Restrained Cobalt Primary
+ * ========================================================= */
+
+.xcn-scope {
+  /* Surface & Text (Dark Zinc) */
+  --background: oklch(14.1% 0.005 285.823);
+  --foreground: oklch(98.5% 0 0);
+  --card: oklch(21% 0.006 285.885);
+  --card-foreground: oklch(98.5% 0 0);
+  --popover: oklch(21% 0.006 285.885);
+  --popover-foreground: oklch(98.5% 0 0);
+  --secondary: oklch(27.4% 0.006 286.033);
+  --secondary-foreground: oklch(98.5% 0 0);
+  --muted: oklch(27.4% 0.006 286.033);
+  --muted-foreground: oklch(70.5% 0.015 286.067);
+  --accent: oklch(27.4% 0.006 286.033);
+  --accent-foreground: oklch(98.5% 0 0);
+
+  /* Primary Action (Restrained Cobalt Blue, single focal point per view) */
+  --primary: #4f8ff7;
+  --primary-foreground: #09090b;
+  --primary-hover: color-mix(in oklch, var(--primary) 88%, var(--background));
+
+  /* Semantic States (4-color discipline) */
+  --info: oklch(62.3% 0.214 259.815);
+  --success: oklch(76.5% 0.177 163.223);
+  --warning: oklch(82.8% 0.189 84.429);
+  --destructive: oklch(70.4% 0.191 22.216);
+  --destructive-foreground: #09090b;
+
+  /* Borders & Focus */
+  --border: oklch(27.4% 0.006 286.033);
+  --input: oklch(37% 0.013 285.805);
+  --ring: color-mix(in oklch, var(--primary) 50%, transparent);
+  --radius: 0.5rem;
+
+  /* Domain tokens mapped to semantic primitives */
+  --desk-canvas: var(--background);
+  --desk-surface: var(--card);
+  --desk-elevated: oklch(24.5% 0.006 286);
+  --desk-inset: var(--background);
+  --desk-hover: var(--accent);
+
+  --desk-border: var(--border);
+  --desk-border-soft: oklch(23.5% 0.005 286);
+  --desk-border-strong: var(--input);
+  --desk-focus-ring: var(--ring);
+
+  --desk-ink: var(--foreground);
+  --desk-ink-secondary: oklch(84% 0.006 286);
+  --desk-ink-tertiary: var(--muted-foreground);
+  --desk-ink-muted: oklch(54% 0.012 286);
+
+  --desk-accent: var(--primary);
+  --desk-accent-hover: var(--primary-hover);
+  --desk-accent-soft: color-mix(in oklch, var(--primary) 14%, transparent);
+
+  --desk-vram-free: var(--success);
+  --desk-vram-busy: var(--warning);
+  --desk-danger: var(--destructive);
+
+  --desk-font-ui: "Geist", "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --desk-font-mono: "Geist Mono", "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+  --desk-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  color-scheme: dark;
+  font-family: var(--desk-font-ui);
+  color: var(--foreground);
+  -webkit-font-smoothing: antialiased;
+}
+
+@layer base {
+  .xcn-scope *,
+  .xcn-scope ::before,
+  .xcn-scope ::after {
+    box-sizing: border-box;
+    border-style: solid;
+    border-width: 0;
+    border-color: var(--border);
+  }
+
+  .xcn-scope button,
+  .xcn-scope input,
+  .xcn-scope select,
+  .xcn-scope textarea {
+    font: inherit;
+    color: inherit;
+    margin: 0;
+  }
+
+  .xcn-scope button {
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+  }
+
+  .xcn-scope button:not(:disabled),
+  .xcn-scope [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  .xcn-scope svg {
+    display: inline-block;
+    vertical-align: middle;
+  }
+
+  .xcn-scope img {
+    display: block;
+    max-width: 100%;
+  }
+
+  .xcn-scope * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  }
+
+  .xcn-scope .xcn-no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .xcn-scope .xcn-no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Shared isolated portal container for Node inline popovers */
+.xcn-scope.xcn-portal-root {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  pointer-events: none;
+}
+
+.xcn-scope.xcn-portal-root > * {
+  pointer-events: auto;
+}
+
+/* =========================================================
+ * Node Inline Workbench Container (LiteGraph DOMWidget)
+ * ========================================================= */
+
+.xcn-composer-root.xcn-scope {
+  width: 100%;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0 0;
+}
+
+/* =========================================================
+ * Native Top-Layer <dialog> Studio Workbench
+ * ========================================================= */
+
+dialog.xcn-studio-dialog.xcn-scope {
+  color-scheme: dark;
+  accent-color: var(--desk-accent);
+  font-family: var(--desk-font-ui);
+  color: var(--desk-ink);
+  background: var(--desk-canvas);
+  border: 1px solid var(--desk-border);
+  border-radius: 14px;
+  padding: 0;
+  margin: auto;
+  width: min(1160px, 94vw);
+  height: min(820px, 90vh);
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+  box-shadow: 0 18px 56px rgba(0, 0, 0, 0.56);
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 210ms;
+  transition-timing-function: var(--desk-ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.xcn-studio-dialog.xcn-scope {
+    transform: scale(0.96);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.xcn-studio-dialog.xcn-scope {
+    transition-duration: 90ms;
+  }
+}
+
+dialog.xcn-studio-dialog.xcn-scope[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing])) {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing])) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing])) {
+    transform: scale(1);
+  }
+  @starting-style {
+    dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing])) {
+      transform: scale(0.96);
+    }
+  }
+}
+
+dialog.xcn-studio-dialog.xcn-scope:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.xcn-studio-dialog.xcn-scope::backdrop {
+  background-color: rgba(4, 5, 8, 0);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, display, overlay;
+  transition-duration: 210ms;
+  transition-timing-function: var(--desk-ease-out);
+  transition-behavior: allow-discrete;
+}
+
+dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing]))::backdrop {
+  background-color: rgba(4, 5, 8, 0.66);
+}
+
+@starting-style {
+  dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing]))::backdrop {
+    background-color: rgba(4, 5, 8, 0);
+  }
+}
+
+/* Deferred below-fold list rendering optimization */
+.xcn-scope .xcn-list-deferred {
+  flex-shrink: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 92px;
+}
+
+/* Toast Notification (hosted inside .xcn-scope.xcn-toast-host) */
+.xcn-scope.xcn-toast-host {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 2147483500;
+  pointer-events: none;
+}
+
+.xcn-scope .xcn-toast {
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--desk-elevated);
+  border: 1px solid var(--desk-border-strong);
+  color: var(--desk-ink);
+  font-family: var(--desk-font-ui);
+  font-size: 12.5px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+  pointer-events: none;
+}
+
+.xcn-scope .xcn-toast.is-error {
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #fecaca;
+}

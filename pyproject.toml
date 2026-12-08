@@ -1,0 +1,31 @@
+[project]
+name = "xcn-every-prompt"
+version = "0.1.0"
+description = "All-in-One Prompt Workbench for ComfyUI: SQLite library & auto-history, EN/ZH Danbooru tag completion, O(1) large wildcard randomizer, unified serial WD14 tagger & local/API LLM with strict VRAM unloading."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24.0",
+    "pillow>=9.0.0",
+    "jinja2>=3.1.0",
+]
+
+[project.optional-dependencies]
+tagger = [
+    "onnxruntime>=1.18.0",
+    "timm>=1.0.0",
+    "safetensors>=0.4.0",
+]
+llm = [
+    "llama-cpp-python>=0.3.0",
+]
+
+[tool.comfy]
+PublisherId = "xcn"
+DisplayName = "XCN Every Prompt"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib"

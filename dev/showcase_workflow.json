@@ -1,0 +1,94 @@
+{
+  "id": "xcn-every-prompt-dev-showcase",
+  "revision": 0,
+  "last_node_id": 4,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [40, 120],
+      "size": [250, 290],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        { "name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0 },
+        { "name": "MASK", "type": "MASK", "links": null, "slot_index": 1 }
+      ],
+      "title": "参考图 (Lazy · 锁定模式不运行)",
+      "properties": { "Node name for S&R": "LoadImage" },
+      "widgets_values": ["demo_ref.png", "image"]
+    },
+    {
+      "id": 2,
+      "type": "XCN_EveryPrompt",
+      "pos": [340, 40],
+      "size": [540, 580],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        { "name": "image", "type": "IMAGE", "link": 1, "shape": 7 },
+        { "name": "external_text", "type": "STRING", "link": null, "shape": 7 }
+      ],
+      "outputs": [
+        { "name": "prompt", "type": "STRING", "links": [2], "slot_index": 0 }
+      ],
+      "title": "XCN Every Prompt (All-in-One)",
+      "properties": { "Node name for S&R": "XCN_EveryPrompt" },
+      "widgets_values": [
+        "",
+        "direct",
+        "auto",
+        "frozen",
+        42,
+        "fixed",
+        true,
+        "{\"session_id\":\"default\",\"use_context\":true}"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "XCN_DevPreview",
+      "pos": [940, 40],
+      "size": [340, 190],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [{ "name": "text", "type": "STRING", "link": 2 }],
+      "outputs": [],
+      "title": "prompt (STRING 输出)",
+      "properties": { "Node name for S&R": "XCN_DevPreview" },
+      "widgets_values": ["点击顶部 运行 查看最终输出"]
+    },
+    {
+      "id": 4,
+      "type": "XCN_DevImagePreview",
+      "pos": [940, 270],
+      "size": [340, 210],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [{ "name": "images", "type": "IMAGE", "link": null }],
+      "outputs": [],
+      "title": "图片输出预览（可连接动态 IMAGE 端口）",
+      "properties": { "Node name for S&R": "XCN_DevImagePreview" },
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "IMAGE"],
+    [2, 2, 0, 3, 0, "STRING"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [30, 35]
+    }
+  },
+  "version": 0.4
+}
