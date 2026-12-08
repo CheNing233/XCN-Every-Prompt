@@ -13,6 +13,23 @@ Q (原始请求) → Render (确定文本 R) → Process (统一处理) → A (�
 
 详细设计理念请见 [docs/ARCHITECTURE_PHILOSOPHY.md](docs/ARCHITECTURE_PHILOSOPHY.md)，工程实现与接口规格请见 [docs/DESIGN.md](docs/DESIGN.md)。
 
+## 界面预览
+
+### 画布节点内联工作台
+> 节点内置多路输出标签栏、会话气泡时间线、单步重放控制与统一输入区（支持直接「发送到拼接」匿名胶囊与 `LoadImage` 懒加载连线）。
+
+![ComfyUI 画布节点内联工作台](docs/assets/preview-node-canvas.jpg)
+
+### 独立提示词工作台 · 会话编排与多路输出
+> 左栏多轮会话编排与角色接力，右栏多路输出端口管理、胶囊自由组合、清洗规则开关与实时预览，支持完整快照 / 仅存结果切换。
+
+![独立提示词工作台 - 会话编排与多路输出](docs/assets/preview-studio-compose.jpg)
+
+### 独立提示词工作台 · 多源中英标签词典
+> 聚合约 35.1 万条 Danbooru / e621 词条与 9.3 万条中文译名，支持中文释义、Wiki 速查、Danbooru 直达与一键可回退的上游 Git 词库更新。
+
+![独立提示词工作台 - 多源中英标签词典](docs/assets/preview-studio-tags.jpg)
+
 ## 1. 核心特性
 
 ### 1.1 会话气泡时间线、多角色派发与「已渲染 / RAW」切换
@@ -81,7 +98,7 @@ Q (原始请求) → Render (确定文本 R) → Process (统一处理) → A (�
 将插件目录符号链接或复制到 ComfyUI 的 `custom_nodes` 目录，并在 ComfyUI 的 Python 环境中安装依赖即可（推荐带上 `--recursive` 拉取默认词表 Submodule）：
 
 ```powershell
-git clone --recursive <repo-url> "<ComfyUI>\custom_nodes\xcn-every-prompt"
+git clone --recursive https://github.com/CheNing233/XCN-Every-Prompt.git "<ComfyUI>\custom_nodes\xcn-every-prompt"
 pip install -r requirements.txt
 
 # 可选：一键通过原生 git 同步全部上游词表（含 sparse 拉取 ~35 万条最新 Danbooru/e621 总表）
