@@ -83,6 +83,7 @@ export interface ComposeTabProps {
   llmModels: LlmModelInfo[];
   taggerModels: TaggerModelInfo[];
   processors?: ProcessorSpecInfo[];
+  tagCount?: number;
   pendingInsert: PendingComposerInsert | null;
   onConsumePendingInsert: (seq: number) => void;
   onSwitchTab: (tab: StudioTabId) => void;
@@ -141,6 +142,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   llmModels,
   taggerModels,
   processors,
+  tagCount,
   pendingInsert,
   onConsumePendingInsert,
   onSwitchTab,
@@ -1568,6 +1570,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             activeOutputName={targetStringOutput?.name || "prompt"}
             onSlashAction={handleSlashAction}
             onOpenStudioTab={onSwitchTab}
+            tagCount={tagCount}
             portalContainer={portalContainer}
           />
         </AssistantRuntimeProvider>

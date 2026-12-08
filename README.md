@@ -33,7 +33,7 @@ Q (原始请求) → Render (确定文本 R) → Process (统一处理) → A (�
 | :--- | :--- | :--- |
 | `/` 或「插入」按钮 | 指令、变量与引用 | 快捷指令模板、随机词库抽词、历史消息引用、我的提示词库、上游连线文本（兼容 Jinja2 语法与 `{{ ... }}` 补全） |
 | `@` 或角色选择器 | 角色点名与多角色派发 | 语言模型、图片反推、0 显存文本工具（规则集 / 自定义 Python 处理器） |
-| 普通打字输入 | 被动词条补全 | 多源中英 Danbooru / e621 标签补全与 Wiki 速查（默认以 Submodule 接入最新全 5 类中文词典与 Wiki 库，支持通过 `scripts/sync_tags.py` 以 sparse `git pull` 同步 22w+ 最新英文总表） |
+| 普通打字输入 | 被动词条补全 | 多源中英 Danbooru / e621 标签补全与 Wiki 速查（默认以 Submodule 接入全 5 类中文词典与 Wiki 库，支持通过工作台「拉取上游更新」或 `scripts/sync_tags.py` 以 sparse `git pull` 同步 ~35 万条最新英文总表，完整索引约 35.1 万词条 / 9.3 万中文译名） |
 
 ### 1.3 统一处理器体系、上下文控制与显存安全
 
@@ -84,7 +84,7 @@ Q (原始请求) → Render (确定文本 R) → Process (统一处理) → A (�
 git clone --recursive <repo-url> "<ComfyUI>\custom_nodes\xcn-every-prompt"
 pip install -r requirements.txt
 
-# 可选：一键通过原生 git 同步全部上游词表（含 sparse 拉取最新 22w+ Danbooru/e621 总表）
+# 可选：一键通过原生 git 同步全部上游词表（含 sparse 拉取 ~35 万条最新 Danbooru/e621 总表）
 python scripts/sync_tags.py
 ```
 
@@ -146,4 +146,4 @@ python -m pytest tests -v
 
 - **全 5 类中文译名、俗称别名与中文说明**：原样接入 [amenorira/danbooru-tags-data-zh](https://github.com/amenorira/danbooru-tags-data-zh)（MIT，Git Submodule）。
 - **Danbooru Wiki 释义与多语别称**：原样接入 [CheNing233/datasets_danbooru_tag_wiki](https://github.com/CheNing233/datasets_danbooru_tag_wiki)（Git Submodule）。
-- **22w+ 最新英文标签总表**：通过 `scripts/sync_tags.py` 以 sparse `git pull` 原样同步 [DraconicDragon/dbr-e621-lists-archive](https://github.com/DraconicDragon/dbr-e621-lists-archive)（The Unlicense）。
+- **~35 万条最新英文标签总表**：通过工作台一键「拉取上游更新」或 `scripts/sync_tags.py` 以 sparse `git pull` 原样同步 [DraconicDragon/dbr-e621-lists-archive](https://github.com/DraconicDragon/dbr-e621-lists-archive)（The Unlicense，当前合并表约 34.97 万条，与中文及 Wiki 仓聚合索引约 35.14 万条 / 9.34 万中文译名）。

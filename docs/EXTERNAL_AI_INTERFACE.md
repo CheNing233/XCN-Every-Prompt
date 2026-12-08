@@ -54,7 +54,7 @@ XCN Every Prompt 共享会话室 S（多角色群聊）
 | Read（读上下文） | `xcn_list_sessions` | `limit` | 列出所有会话，当前画布聚焦的活跃节点会话置顶，含节点名、别名、端口概要与最近消息预览 |
 | Read（读上下文） | `xcn_get_session` | `session_id`（缺省取活跃会话）, `include_muted` | 返回带发言者标识的消息流 `S`、图片本地路径与 URL、多路输出映射 `F` 及当前预览 `O` |
 | Read（按需读图） | `xcn_read_image` | `filename` | 返回单张会话图片的 MCP `ImageContent`；默认会话查询仅返回本地路径与尺寸，避免 base64 撑爆上下文 |
-| Read（查本地资产） | `xcn_query_assets` | `kind`（`library` / `tags` / `wildcards` / `skills` / `render_preview`）, `query`, `template`, `seed` | 供外部 AI 复用用户本机词库、22w 词典、随机词表与 Render 试渲染能力 |
+| Read（查本地资产） | `xcn_query_assets` | `kind`（`library` / `tags` / `wildcards` / `skills` / `render_preview`）, `query`, `template`, `seed` | 供外部 AI 复用用户本机词库、标签词典、随机词表与 Render 试渲染能力 |
 | Post（外部发言） | `xcn_post_message` | `session_id`, `actor_name`, `text`, `images`（本地路径或 base64）, `reply_to`, `muted_from_ctx` | 以明确角色身份向 `S` 写入锁定态原子消息 `A`，图片拷贝落盘入池，并立刻 WS 广播刷新画布 |
 | Map（绑输出口） | `xcn_bind_output` | `session_id`, `port_name`, `kind`（`string` / `image`）, `items` / `image_filename`, `create_if_missing` | 更新输出映射或追加新命名端口；后端强拦截对已存在端口的删除与重排，守住画布防断线红线 |
 | Run（闭环执行） | `xcn_run_workflow` | `session_id`, `wait_for_result`, `timeout_sec` | 校验权限开关后触发当前画布执行；可选等待完成并返回 ComfyUI 产出成品图路径与运行摘要 |

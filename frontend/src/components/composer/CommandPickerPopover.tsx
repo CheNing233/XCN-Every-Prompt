@@ -54,7 +54,7 @@ import { cn } from "@/lib/utils";
  * - `at` / `at_panel` (`@` & role-bar `+` button): Process layer ONLY
  *     Lists strictly `invocation === "active"` roles; selecting promotes to a secondary role chip
  *     and strips `@query` from textarea without touching RAW text.
- * - `syntax`: Passive inline typing completion (`{{ ...`, `__...`, 22w+ Danbooru EN/ZH tags).
+ * - `syntax`: Passive inline typing completion (`{{ ...`, `__...`, Danbooru / e621 EN/ZH tags).
  */
 export type CommandPickerMode = "slash" | "slash_panel" | "at" | "at_panel" | "syntax";
 

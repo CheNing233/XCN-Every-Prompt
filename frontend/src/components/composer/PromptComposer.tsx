@@ -86,6 +86,7 @@ export interface PromptComposerProps extends CatalogSources {
   activeOutputName?: string;
   onSlashAction?: (command: string) => Promise<void> | void;
   onOpenStudioTab?: (tab: StudioTabId) => void;
+  tagCount?: number;
   portalContainer?: HTMLElement | null;
   compact?: boolean;
   className?: string;
@@ -269,6 +270,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   activeOutputName,
   onSlashAction,
   onOpenStudioTab,
+  tagCount,
   portalContainer,
   compact = false,
   className,
@@ -1026,7 +1028,13 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                             <Tag className="h-3.5 w-3.5 text-muted-foreground" />
                             标签词典
                           </span>
-                          <span className="text-[10.5px] text-muted-foreground tabular-nums">22w+</span>
+                          <span className="text-[10.5px] text-muted-foreground tabular-nums">
+                            {tagCount && tagCount > 0
+                              ? tagCount >= 1000
+                                ? `${Math.round(tagCount / 1000)}k`
+                                : tagCount.toLocaleString()
+                              : "词典"}
+                          </span>
                         </button>
                       </>
                     )}

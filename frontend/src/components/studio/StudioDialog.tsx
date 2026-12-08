@@ -541,6 +541,7 @@ export const StudioDialog: React.FC<StudioDialogProps> = ({ openState, onCloseCo
             llmModels={llmModels}
             taggerModels={taggerModels}
             processors={processors}
+            tagCount={totalTags}
             pendingInsert={pendingInsert}
             onConsumePendingInsert={handleConsumePendingInsert}
             onSwitchTab={switchTab}

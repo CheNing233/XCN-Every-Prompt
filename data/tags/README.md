@@ -7,7 +7,7 @@ All upstream tag dictionaries live unmodified under `data/tags/repos/` and updat
 | :--- | :--- | :--- | :--- | :--- |
 | `repos/danbooru-tags-data-zh` | Git Submodule (shallow) | [amenorira/danbooru-tags-data-zh](https://github.com/amenorira/danbooru-tags-data-zh) | MIT | 5-category Simplified Chinese translations, nicknames (`aliases`), and concise Chinese notes (`notes`) |
 | `repos/datasets_danbooru_tag_wiki` | Git Submodule (shallow) | [CheNing233/datasets_danbooru_tag_wiki](https://github.com/CheNing233/datasets_danbooru_tag_wiki) | See upstream README | Danbooru Wiki descriptions (`danbooru_text`), Wiki URLs, and fallback CJK other-names |
-| `repos/dbr-e621-lists-archive` | Sparse Shallow Git Clone (`scripts/sync_tags.py`) | [DraconicDragon/dbr-e621-lists-archive](https://github.com/DraconicDragon/dbr-e621-lists-archive) | The Unlicense | Latest 22w+ merged Danbooru + e621 English tag base (~8.5 MB sparse checkout vs 395 MB full history) |
+| `repos/dbr-e621-lists-archive` | Sparse Shallow Git Clone (`scripts/sync_tags.py` / Studio UI) | [DraconicDragon/dbr-e621-lists-archive](https://github.com/DraconicDragon/dbr-e621-lists-archive) | The Unlicense | Latest merged Danbooru + e621 English tag base (~350k tags, ~8.9 MB sparse checkout vs 395 MB full history) |
 
 ## Syncing / Updating Upstream Dictionaries
 

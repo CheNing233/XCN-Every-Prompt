@@ -14,7 +14,7 @@
 | 2 | 反推、润色与手写反复拆线 | 反推节点、大模型节点与文本框来回改线或切换 Bypass | 内置反推、大模型与懒加载 `image` 端口，在同一会话中随时切换处理器并按需映射输出 |
 | 3 | 单一文本口无法满足多模态工作流 | 图生图、ControlNet、双编码器常需多段文本与多张控制图 | 收敛为 `STRING` 与单图 `IMAGE` 双原语动态原生端口，主节点直接按需导出多路输出 |
 | 4 | 缺少本地大模型辅助且易爆显存 | 9B 量化模型无法与生图模型同时常驻 16 GB 显存 | 统一串行模型生命周期管理，GGUF 默认走短生命周期子进程，推理结束即 0 MB 显存残留 |
-| 5 | 忘词查表、随机抽词与清洗繁琐 | 22w 词典未联动，大词表连线繁琐，普通替换易误伤子串 | SQLite 词典索引被动补全、O(1) 字节行偏移词表引擎、Render 统一按种子展开与整词清洗 |
+| 5 | 忘词查表、随机抽词与清洗繁琐 | 标签词典未联动，大词表连线繁琐，普通替换易误伤子串 | SQLite 词典索引被动补全、O(1) 字节行偏移词表引擎、Render 统一按种子展开与整词清洗 |
 
 ## 2. 核心管线与 ComfyUI 节点接口
 
@@ -130,7 +130,7 @@ ComfyUI 队列执行或会话发送
 | 路径 | 用途 |
 | :--- | :--- |
 | `data/every_prompt.db` | SQLite (WAL) 主库，包含 `prompts`、`prompts_fts`（FTS5 全文索引）、`history`、`rule_sets`、`chat_sessions`、`chat_turns` |
-| `data/tag_index.db` | 22w+ 词典与中文翻译索引，按源文件签名自动增量重建 |
+| `data/tag_index.db` | 多源中英标签词典、中文释义与 Wiki 索引（含 FTS5 Trigram），按源文件签名自动增量重建 |
 | `data/config.json` | 路径设置、模型配置档、反推阈值、自动补全与快捷指令模板 |
 | `data/attachments/` | 粘贴、上传、连线导入与轮次产出的图片附件目录 |
 | `data/cache/wildcard_idx/` | 超大词表 64 位字节行偏移索引缓存（`.lineidx`），实现 O(1) 抽样 |
@@ -169,4 +169,4 @@ ComfyUI 队列执行或会话发送
 | 兼容接口 | `POST /composer/preview`、`POST /composer/run`、`POST /llm/test`、`POST /tagger/tag` | 兼容预览、单次运行、大模型连通性测试与面板独立反推 |
 | 提示词库 | `GET /library`、`POST /library`、`PUT /library/{id}`、`DELETE /library/{id}`、`POST /library/roll`、`GET /library/export`、`POST /library/import`、`POST /library/import_workflow` | 词库增删改查、条件随机抽词、JSON 导入导出与工作流便签提取 |
 | 历史存档 | `GET /history`、`POST /history/{id}/favorite`、`POST /history/{id}/promote`、`DELETE /history/{id}`、`POST /history/clear` | 历史检索、收藏、升格入库与清理 |
-| 词典与规则 | `GET /tags/search`、`POST /tags/rebuild`、`GET /wildcards`、`POST /wildcards/roll`、`GET /rules`、`POST /rules`、`DELETE /rules/{id}` | 22w+ 中英词典检索与重建、随机词表浏览试抽、整词清洗规则管理 |
+| 词典与规则 | `GET /tags/search`、`GET /tags/repos`、`POST /tags/sync`、`POST /tags/rebuild`、`GET /wildcards`、`POST /wildcards/roll`、`GET /rules`、`POST /rules`、`DELETE /rules/{id}` | 多源中英词典检索/上游原子同步与重建、随机词表浏览试抽、整词清洗规则管理 |
