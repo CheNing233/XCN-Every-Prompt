@@ -1,12 +1,13 @@
-"""Lightweight ComfyUI 1.43.0 Frontend Dev Server with live CSS HMR & Python auto-restart.
+"""ComfyUI Frontend Dev HMR Server with live CSS HMR, Python auto-restart, and REAL node/model execution.
 
-Starts in < 0.5s with ZERO PyTorch/CUDA startup overhead by serving the real installed
-`comfyui_frontend_package` static assets alongside our real `/xcn_every_prompt/*` routes.
+Defaults to REAL local/API execution (real XCN_EveryPrompt node execution, real local GGUF/Transformers/WD14
+models, and auto-detected ComfyUI root). Pass `--mock` only if you want fast offline mock responses.
 
 Usage:
-    python dev/dev_server.py --port 8199
-    python dev/dev_server.py --port 8199 --real        # use real local WD14/GGUF models by default
-    python dev/dev_server.py --port 8199 --no-watch    # run single process without py auto-restart
+    python dev/dev_server.py --port 8300
+    python dev/dev_server.py --port 8300 --clean-data  # reset dev/.dev_data before starting
+    python dev/dev_server.py --port 8300 --mock        # use fast mock LLM/WD14 instead of real models
+    python dev/dev_server.py --port 8300 --no-watch    # run single process without py auto-restart
 """
 
 from __future__ import annotations
@@ -63,7 +64,48 @@ def _snapshot_py_mtimes() -> Dict[str, int]:
     return out
 
 
+def _detect_dev_comfy_root(cli_root: str = "") -> Optional[Path]:
+    """Resolve ComfyUI root from CLI arg, env var, parent custom_nodes, or current Python venv ancestor."""
+    candidates: List[Path] = []
+    if cli_root and cli_root.strip():
+        candidates.append(Path(cli_root.strip()))
+    env_root = os.environ.get("XCN_COMFY_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root))
+    if PLUGIN_ROOT.parent.name.lower() == "custom_nodes":
+        candidates.append(PLUGIN_ROOT.parent.parent)
+    try:
+        py_path = Path(sys.executable).resolve()
+        for parent in list(py_path.parents)[:5]:
+            if (parent / "comfy").is_dir() and ((parent / "main.py").is_file() or (parent / "models").is_dir()):
+                candidates.append(parent)
+            nested = parent / "ComfyUI"
+            if (nested / "comfy").is_dir() and ((nested / "main.py").is_file() or (nested / "models").is_dir()):
+                candidates.append(nested)
+    except Exception:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _clean_dev_data_dir() -> None:
+    import shutil
+
+    target = DEV_DIR / ".dev_data"
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def run_supervisor(args: argparse.Namespace) -> None:
+    if getattr(args, "clean_data", False):
+        _clean_dev_data_dir()
+        print(f"[XCN Dev HMR] Cleaned dev data directory: {DEV_DIR / '.dev_data'}")
+
     worker_cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -73,7 +115,9 @@ def run_supervisor(args: argparse.Namespace) -> None:
         "--port",
         str(args.port),
     ]
-    if args.real:
+    if getattr(args, "mock", False) and not getattr(args, "real", False):
+        worker_cmd.append("--mock")
+    elif getattr(args, "real", False):
         worker_cmd.append("--real")
     if args.use_prod_data:
         worker_cmd.append("--use-prod-data")
@@ -122,13 +166,14 @@ def run_supervisor(args: argparse.Namespace) -> None:
 # Worker Mode (aiohttp ComfyUI 1.43.0 Mock + Real Plugin API + Live HMR)
 # ---------------------------------------------------------------------------
 
-def _locate_comfy_frontend_static() -> Path:
+def _locate_comfy_frontend_static() -> tuple[Path, str]:
     try:
         import comfyui_frontend_package  # type: ignore
 
         static_dir = Path(comfyui_frontend_package.__file__).parent / "static"
         if static_dir.is_dir():
-            return static_dir
+            ver = str(getattr(comfyui_frontend_package, "__version__", "1.43.0") or "1.43.0")
+            return static_dir, ver
     except Exception:
         pass
     raise RuntimeError(
@@ -222,6 +267,43 @@ class DevMockLLM:
     def test_profile(self, profile):
         return self.real_engine.test_profile(profile)
 
+    def preload_profile(
+        self,
+        *,
+        profile_id: Optional[str] = None,
+        profile_override: Optional[Dict[str, Any]] = None,
+        target: str = "ram",
+    ) -> Dict[str, Any]:
+        if not self.mock_enabled:
+            return self.real_engine.preload_profile(
+                profile_id=profile_id,
+                profile_override=profile_override,
+                target=target,
+            )
+        label = str((profile_override or {}).get("name") or profile_id or "default")
+        fake_path = str((profile_override or {}).get("model_path") or f"mock://{label}")
+        if target == "ram":
+            self.lifecycle.mark_ram_warm(fake_path, label, 4096.0)
+            return {
+                "ok": True,
+                "tier": "ram_warm",
+                "elapsed_ms": 120,
+                "size_mb": 4096.0,
+                "message": f"[Mock] 已将 {label} 预热至运存页缓存（0 MB 显存占用）",
+                "lifecycle": self.lifecycle.status(),
+            }
+        self.lifecycle.acquire("llm", f"mock:{label}", free_comfy_vram=False)
+        self.lifecycle.mark_ram_warm(fake_path, label, 4096.0)
+        self.lifecycle.release("llm", unload_slot=False, keep_alive_sec=300.0)
+        return {
+            "ok": True,
+            "tier": "vram_hot",
+            "elapsed_ms": 260,
+            "cached_in_vram": False,
+            "message": f"[Mock] 已将 {label} 载入显存热驻留",
+            "lifecycle": self.lifecycle.status(),
+        }
+
     @staticmethod
     def _infer_effective_task(task: str, custom_system_prompt: str) -> str:
         sys_low = (custom_system_prompt or "").strip().lower()
@@ -236,21 +318,23 @@ class DevMockLLM:
                 return "refine_tags"
             if any(k in sys_low for k in ("creative anime illustration prompt designer", "brainstorm")):
                 return "brainstorm"
-            if any(k in sys_low for k in ("ai image prompt assistant", "rewrite and enhance")):
-                return "custom"
+            return "custom"
         return task or "auto"
 
     def generate(
         self,
         *,
         user_text: str,
-        task: str = "brainstorm",
+        task: str = "auto",
         profile_id: Optional[str] = None,
         profile_override: Optional[Dict[str, Any]] = None,
         image_paths: Optional[List[str]] = None,
         history_messages: Optional[List[Dict[str, str]]] = None,
         custom_system_prompt: str = "",
         seed: Optional[int] = None,
+        on_stream: Any = None,
+        cancel_event: Any = None,
+        evict_after: bool = False,
     ) -> Dict[str, Any]:
         if not self.mock_enabled:
             return self.real_engine.generate(
@@ -262,13 +346,24 @@ class DevMockLLM:
                 history_messages=history_messages,
                 custom_system_prompt=custom_system_prompt,
                 seed=seed,
+                on_stream=on_stream,
+                cancel_event=cancel_event,
+                evict_after=evict_after,
             )
 
         override_path = str((profile_override or {}).get("model_path") or "").strip()
         model_label = Path(override_path).stem if override_path else (profile_id or "default")
+        was_hot = self.lifecycle.status().get("tier") == "vram_hot"
         self.lifecycle.acquire("llm", f"mock:{model_label}", free_comfy_vram=False)
         try:
-            time.sleep(0.32)
+            t0 = time.perf_counter()
+            if callable(on_stream):
+                if not was_hot:
+                    on_stream({"type": "stage", "stage": "loading_vram", "cached_in_vram": False})
+                    time.sleep(0.12)
+                on_stream({"type": "stage", "stage": "prefill", "cached_in_vram": was_hot})
+                time.sleep(0.06)
+            load_ms = 0 if was_hot else 120
             has_img = bool(image_paths)
             base = (user_text or "").strip()
             hist = history_messages or []
@@ -296,7 +391,7 @@ class DevMockLLM:
                     "intricate clothing details, soft rim light, depth of field"
                     + ctx_hint
                 )
-            elif effective_task == "zh_to_prompt" or (effective_task == "auto" and any(ord(c) > 127 for c in base)):
+            elif effective_task == "zh_to_prompt":
                 out = (
                     "1girl, cyberpunk street, neon lights, rain, wet reflections, holding transparent umbrella, "
                     "cinematic angle, glowing cyan and magenta highlights\n\n"
@@ -311,30 +406,55 @@ class DevMockLLM:
                 )
             elif effective_task == "custom" and custom_system_prompt.strip():
                 out = (
-                    f"[Custom Skill{ctx_hint}] {base or '1girl, solo'}, luminous atmosphere, "
-                    "balanced composition, crisp anime illustration details."
+                    f"[Custom Skill{ctx_hint}] {base or 'Ready.'} — responded following your custom instructions."
                 )
-            elif ctx_count > 0 and base:
-                out = (
-                    f"Following your refinement ({base}){ctx_hint}: "
-                    "Golden streetlamps and glowing neon reflections illuminate misty evening air, "
-                    "framing her silhouette with crisp cinematic rim light and painterly depth."
-                )
-            else:
+            elif effective_task == "brainstorm":
                 out = (
                     "1girl, solo, silver hair, windswept bangs, starlight hair ornament, cozy rooftop at dusk, "
                     "glowing city skyline, looking back over shoulder, gentle smile, cinematic lighting"
                 )
+            else:
+                # Neutral direct response without injecting hardcoded anime prompts
+                out = f"{base or 'Hello!'}{ctx_hint} — (Mock direct reply without forced system prompt.)"
+
+            reasoning = f"Analyzing user input ({len(base)} chars) with task={effective_task}, custom_sys={'yes' if custom_system_prompt.strip() else 'no'}."
+            emitted_parts: List[str] = []
+            cancelled = False
+            if callable(on_stream):
+                on_stream({"type": "stage", "stage": "thinking"})
+                on_stream({"type": "delta", "content": "", "reasoning": reasoning})
+                time.sleep(0.05)
+                on_stream({"type": "stage", "stage": "generating"})
+                step = 10
+                for idx in range(0, len(out), step):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    chunk = out[idx : idx + step]
+                    emitted_parts.append(chunk)
+                    on_stream({"type": "delta", "content": chunk, "reasoning": ""})
+                    time.sleep(0.02)
+                final_text = "".join(emitted_parts)
+            else:
+                time.sleep(0.18)
+                final_text = out
+
+            gen_ms = round((time.perf_counter() - t0) * 1000)
             return {
                 "ok": True,
-                "text": out,
+                "text": final_text,
+                "reasoning": reasoning,
                 "used_vision": has_img,
                 "provider": "mock",
                 "model": f"mock-{'vlm' if has_img else 'llm'} ({model_label})",
                 "task": effective_task,
+                "load_ms": load_ms,
+                "gen_ms": gen_ms,
+                "cached_in_vram": was_hot,
+                "cancelled": cancelled,
             }
         finally:
-            self.lifecycle.release("llm", unload_slot=True)
+            self.lifecycle.release("llm", unload_slot=bool(evict_after), keep_alive_sec=0.0 if evict_after else 300.0)
 
 
 def run_worker(args: argparse.Namespace) -> None:
@@ -343,33 +463,125 @@ def run_worker(args: argparse.Namespace) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     logger = logging.getLogger("xcn_dev")
 
-    frontend_static = _locate_comfy_frontend_static()
+    if getattr(args, "clean_data", False):
+        _clean_dev_data_dir()
+        logger.info("[XCN Dev] Cleaned dev data directory: %s", DEV_DIR / ".dev_data")
 
-    # Optional ComfyUI root for discovering real tags/wildcards/models (pass --comfy-root or XCN_COMFY_ROOT)
-    comfy_root_str = args.comfy_root or os.environ.get("XCN_COMFY_ROOT") or ""
-    if comfy_root_str:
-        os.environ["XCN_COMFY_ROOT"] = comfy_root_str
+    frontend_static, frontend_version = _locate_comfy_frontend_static()
 
-    # Always write dev state to isolated dev/.dev_data/ so mock/demo data can never pollute production data/.
-    # If --use-prod-data is passed, snapshot production data/ into an isolated copy under dev/.dev_data/prod_copy/.
+    # Auto-detect ComfyUI root for discovering real tags/wildcards/models/input images
+    comfy_root_path = _detect_dev_comfy_root(getattr(args, "comfy_root", "") or "")
+    if comfy_root_path is not None:
+        os.environ["XCN_COMFY_ROOT"] = str(comfy_root_path)
+
+    # Always write dev state to isolated dev/.dev_data/ so dev experiments never pollute production resources/ or runtime/.
+    # If --use-prod-data is passed, snapshot production runtime/ into an isolated copy under dev/.dev_data/prod_copy/.
     if args.use_prod_data:
         import shutil
+        from xcn_every_prompt.paths import copy_sqlite_db_safe
 
         dev_data_dir = DEV_DIR / ".dev_data" / "prod_copy"
-        prod_src = PLUGIN_ROOT / "data"
-        dev_data_dir.mkdir(parents=True, exist_ok=True)
-        for fname in ("config.json", "every_prompt.db", "tag_index.db"):
-            src_f = prod_src / fname
-            dst_f = dev_data_dir / fname
-            if src_f.is_file() and not dst_f.exists():
-                shutil.copy2(src_f, dst_f)
-        logger.info("[XCN Dev] Using isolated snapshot copy of production data at %s (production data/ is never written)", dev_data_dir)
+        prod_runtime = PLUGIN_ROOT / "runtime"
+        prod_resources = PLUGIN_ROOT / "resources"
+        prod_legacy = PLUGIN_ROOT / "data"
+        (dev_data_dir / "runtime" / "db").mkdir(parents=True, exist_ok=True)
+        (dev_data_dir / "runtime" / "cache").mkdir(parents=True, exist_ok=True)
+        (dev_data_dir / "runtime" / "attachments").mkdir(parents=True, exist_ok=True)
+        (dev_data_dir / "resources" / "skills").mkdir(parents=True, exist_ok=True)
+
+        cfg_dst = dev_data_dir / "runtime" / "config.json"
+        if not cfg_dst.exists():
+            for src_f in (prod_runtime / "config.json", prod_legacy / "config.json"):
+                if src_f.is_file():
+                    shutil.copy2(src_f, cfg_dst)
+                    break
+
+        for src_cands, dst_f in (
+            ((prod_runtime / "db" / "every_prompt.db", prod_legacy / "every_prompt.db"), dev_data_dir / "runtime" / "db" / "every_prompt.db"),
+            ((prod_runtime / "cache" / "tag_index.db", prod_legacy / "tag_index.db"), dev_data_dir / "runtime" / "cache" / "tag_index.db"),
+        ):
+            if dst_f.exists():
+                continue
+            for src_f in src_cands:
+                if src_f.is_file():
+                    copy_sqlite_db_safe(src_f, dst_f)
+                    break
+
+        for src_dir, dst_dir in (
+            (prod_resources / "skills", dev_data_dir / "resources" / "skills"),
+            (prod_runtime / "attachments", dev_data_dir / "runtime" / "attachments"),
+        ):
+            if src_dir.is_dir():
+                for item in src_dir.iterdir():
+                    if item.is_file() and not (dst_dir / item.name).exists():
+                        try:
+                            shutil.copy2(item, dst_dir / item.name)
+                        except OSError:
+                            pass
+        logger.info("[XCN Dev] Using isolated snapshot copy of production runtime at %s (production runtime/ is never written)", dev_data_dir)
     else:
         dev_data_dir = DEV_DIR / ".dev_data"
         dev_data_dir.mkdir(parents=True, exist_ok=True)
-    dev_uploads_dir = DEV_DIR / ".dev_data" / "comfy_input"
+    dev_uploads_dir = DEV_DIR / ".dev_data" / "runtime" / "comfy_input"
     dev_uploads_dir.mkdir(parents=True, exist_ok=True)
-    _ensure_demo_ref_image(dev_uploads_dir)
+
+    comfy_input_dirs: List[Path] = [dev_uploads_dir]
+    if comfy_root_path is not None and (comfy_root_path / "input").is_dir():
+        comfy_input_dirs.append(comfy_root_path / "input")
+    _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+    def _list_input_images() -> List[str]:
+        seen: Set[str] = set()
+        names: List[str] = []
+        for idir in comfy_input_dirs:
+            if not idir.is_dir():
+                continue
+            try:
+                for p in sorted(idir.iterdir(), key=lambda x: x.name.lower()):
+                    if p.is_file() and p.suffix.lower() in _IMG_EXTS and p.name not in seen:
+                        seen.add(p.name)
+                        names.append(p.name)
+                        if len(names) >= 200:
+                            return names
+            except OSError:
+                continue
+        if not names:
+            _ensure_demo_ref_image(dev_uploads_dir)
+            names.append("demo_ref.png")
+        return names
+
+    def _resolve_input_image(filename: str) -> Optional[Path]:
+        clean = Path(str(filename or "")).name
+        if not clean or Path(clean).suffix.lower() not in _IMG_EXTS:
+            return None
+        for idir in comfy_input_dirs:
+            try:
+                root_res = idir.resolve()
+                cand = (idir / clean).resolve()
+                if cand.is_file() and cand.is_relative_to(root_res):
+                    return cand
+            except OSError:
+                continue
+        if clean == "demo_ref.png":
+            return _ensure_demo_ref_image(dev_uploads_dir)
+        return None
+
+    def _deny_non_local_dev(request: web.Request) -> Optional[web.Response]:
+        """Protect Dev control, upload, and real-node execution routes to loopback local browser requests only."""
+        if request.headers.get("X-Forwarded-For") or request.headers.get("Forwarded"):
+            return web.json_response({"ok": False, "error": "Dev control endpoints forbid proxied requests"}, status=403)
+        remote = str(request.remote or "").strip()
+        if remote not in ("127.0.0.1", "::1", "localhost"):
+            return web.json_response({"ok": False, "error": "Dev control endpoints require loopback access"}, status=403)
+        origin = str(request.headers.get("Origin") or "").strip().lower()
+        if origin and not (
+            origin.startswith("http://127.0.0.1:")
+            or origin.startswith("http://localhost:")
+            or origin.startswith("http://[::1]:")
+            or origin in ("http://127.0.0.1", "http://localhost", "http://[::1]")
+        ):
+            return web.json_response({"ok": False, "error": "Cross-origin Dev control request denied"}, status=403)
+        return None
 
     # Create lightweight PromptServer shim BEFORE importing plugin routes so register_routes() binds directly!
     routes = web.RouteTableDef()
@@ -420,24 +632,41 @@ def run_worker(args: argparse.Namespace) -> None:
     fake_server_mod.PromptServer = _ShimPromptServer
     sys.modules["server"] = fake_server_mod
 
-    # Initialize isolated singletons pointing to dev_data_dir
+    # Initialize isolated singletons pointing to dev_layout (`dev/.dev_data/{resources,runtime}`)
     import xcn_every_prompt.config as cfg_mod
     import xcn_every_prompt.database as db_mod
     import xcn_every_prompt.engines.llm_engine as llm_mod
     import xcn_every_prompt.engines.wd14_engine as wd14_mod
     import xcn_every_prompt.lifecycle as lc_mod
+    import xcn_every_prompt.paths as paths_mod
     import xcn_every_prompt.pipeline as pipe_mod
     import xcn_every_prompt.tag_dict as tag_mod
     import xcn_every_prompt.wildcards as wc_mod
     from xcn_every_prompt.nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS, XCN_EveryPrompt
     from xcn_every_prompt.routes import register_routes
 
-    comfy_root_path = Path(comfy_root_str) if comfy_root_str and Path(comfy_root_str).is_dir() else None
-    cfg_mgr = cfg_mod.ConfigManager(data_dir=dev_data_dir, comfy_root=comfy_root_path)
-    db = db_mod.PromptDatabase(db_path=dev_data_dir / "every_prompt.db")
+    dev_layout = paths_mod.PluginLayout(
+        resources_dir=dev_data_dir / "resources",
+        runtime_dir=dev_data_dir / "runtime",
+        is_default_plugin_layout=False,
+        flat_db_path=False,
+    )
+    dev_layout.ensure_directories()
+
+    cfg_mgr = cfg_mod.ConfigManager(layout=dev_layout, comfy_root=comfy_root_path)
+    db = db_mod.PromptDatabase(
+        db_path=dev_layout.db_path,
+        rules_dir=dev_layout.rules_dir,
+        prompts_dir=dev_layout.prompts_dir,
+        config_manager=cfg_mgr,
+    )
     lc = lc_mod.ModelLifecycleManager()
-    wc = wc_mod.WildcardEngine(config_manager=cfg_mgr, index_dir=dev_data_dir / "cache" / "wildcard_idx")
-    td = tag_mod.TagDictionary(config_manager=cfg_mgr, index_db_path=dev_data_dir / "tag_index.db")
+    wc = wc_mod.WildcardEngine(config_manager=cfg_mgr, index_dir=dev_layout.wildcard_index_dir)
+    td = tag_mod.TagDictionary(
+        config_manager=cfg_mgr,
+        index_db_path=dev_layout.tag_index_db_path,
+        custom_tags_path=dev_layout.custom_tags_file,
+    )
 
     # Warm up tag dictionary index asynchronously so the first keystroke never blocks on cold rebuild
     import threading
@@ -445,12 +674,13 @@ def run_worker(args: argparse.Namespace) -> None:
 
     real_wd14 = wd14_mod.WD14TaggerEngine(config_manager=cfg_mgr, lifecycle=lc)
     real_llm = llm_mod.LLMEngine(config_manager=cfg_mgr, lifecycle=lc)
+    use_mock = bool(getattr(args, "mock", False)) and not bool(getattr(args, "real", False))
     mock_wd14 = DevMockWD14(real_wd14, lc)
     mock_llm = DevMockLLM(real_llm, lc)
-    mock_wd14.mock_enabled = not args.real
-    mock_llm.mock_enabled = not args.real
+    mock_wd14.mock_enabled = use_mock
+    mock_llm.mock_enabled = use_mock
 
-    attachments = pipe_mod.AttachmentStore(dev_data_dir / "attachments")
+    attachments = pipe_mod.AttachmentStore(dev_layout.attachments_dir)
     pipeline = pipe_mod.PromptPipeline(
         config_manager=cfg_mgr,
         db=db,
@@ -470,8 +700,8 @@ def run_worker(args: argparse.Namespace) -> None:
     llm_mod._default_llm = mock_llm
     pipe_mod._default_pipeline = pipeline
 
-    # Register ALL real `/xcn_every_prompt/*` endpoints with dev-only input dir explicitly injected!
-    register_routes(extra_comfy_input_dirs=[dev_uploads_dir])
+    # Register ALL real `/xcn_every_prompt/*` endpoints with dev + real ComfyUI input dirs injected!
+    register_routes(extra_comfy_input_dirs=comfy_input_dirs)
 
     # In-memory ComfyUI settings tailored to the user's dark Classic LiteGraph workflow
     dev_settings: Dict[str, Any] = {
@@ -505,24 +735,78 @@ def run_worker(args: argparse.Namespace) -> None:
 
     @routes.get("/xcn_dev/mode")
     async def dev_get_mode(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         return web.json_response({
             "ok": True,
             "mock": mock_wd14.mock_enabled,
-            "frontend_version": "1.43.0",
+            "real": not mock_wd14.mock_enabled,
+            "frontend_version": frontend_version,
+            "python": sys.executable,
             "data_dir": str(dev_data_dir),
             "comfy_root": str(comfy_root_path) if comfy_root_path else "",
         })
 
     @routes.post("/xcn_dev/mode")
     async def dev_set_mode(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         body = await request.json()
-        mock_flag = bool(body.get("mock", True))
+        mock_flag = bool(body.get("mock", False))
         mock_wd14.mock_enabled = mock_flag
         mock_llm.mock_enabled = mock_flag
-        return web.json_response({"ok": True, "mock": mock_flag})
+        return web.json_response({"ok": True, "mock": mock_flag, "real": not mock_flag})
+
+    @routes.post("/xcn_dev/reset_data")
+    async def dev_reset_data(request):
+        """Clear dev SQLite test data, dev file-backed prompts/rules, & dev attachments."""
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
+        import shutil
+
+        for rdir in (dev_layout.prompts_dir, dev_layout.rules_dir):
+            if rdir.is_dir():
+                for entry in list(rdir.iterdir()):
+                    if entry.name.casefold() == "readme.md":
+                        continue
+                    try:
+                        if entry.is_dir():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        with db._connect() as conn:
+            for tbl in ("chat_messages", "chat_turns", "run_snapshots", "chat_sessions", "prompts", "history", "rule_sets"):
+                try:
+                    conn.execute(f"DELETE FROM {tbl}")
+                except Exception:
+                    pass
+            conn.commit()
+        db._rules_dir_sig = None
+        db._prompts_dir_sig = None
+        db._ensure_defaults()
+        db.ensure_session("default", title="默认会话")
+        removed_atts = 0
+        if attachments.base_dir.is_dir():
+            for p in attachments.base_dir.iterdir():
+                if p.is_file():
+                    try:
+                        p.unlink(missing_ok=True)
+                        removed_atts += 1
+                    except OSError:
+                        pass
+        prompt_history.clear()
+        return web.json_response({"ok": True, "removed_attachments": removed_atts})
 
     @routes.post("/xcn_dev/seed_demo")
     async def dev_seed_demo(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         demo_prompts = [
             {
                 "title": "三月七 · 草莓可丽饼",
@@ -620,7 +904,7 @@ def run_worker(args: argparse.Namespace) -> None:
             "output_node": False,
         }
 
-        sample_imgs = sorted([p.name for p in dev_uploads_dir.iterdir() if p.is_file()]) or ["demo_ref.png"]
+        sample_imgs = _list_input_images()
         load_image_info = {
             "input": {
                 "required": {
@@ -634,7 +918,7 @@ def run_worker(args: argparse.Namespace) -> None:
             "output_name": ["IMAGE", "MASK"],
             "name": "LoadImage",
             "display_name": "Load Image",
-            "description": "Dev Mock LoadImage node for testing lazy image input wiring",
+            "description": "Loads an image from ComfyUI/dev input directory for lazy image input wiring",
             "python_module": "nodes",
             "category": "image",
             "output_node": False,
@@ -732,30 +1016,48 @@ def run_worker(args: argparse.Namespace) -> None:
 
     @routes.get("/system_stats")
     async def comfy_system_stats(request):
-        return web.json_response({
-            "system": {
-                "os": "nt",
-                "ram_total": 34359738368,
-                "ram_free": 17179869184,
-                "comfyui_version": "0.42.0-dev-hmr",
-                "required_frontend_version": "1.43.0",
-                "python_version": sys.version,
-                "pytorch_version": "dev-mock",
-                "embedded_python": False,
-                "argv": ["dev_server.py"],
-            },
-            "devices": [
-                {
-                    "name": "Dev HMR Sandbox GPU",
+        def _collect_stats() -> Dict[str, Any]:
+            ram = lc_mod.get_ram_info()
+            vram = lc_mod.get_vram_info()
+            torch_mod = lc_mod._get_torch()
+            torch_ver = str(getattr(torch_mod, "__version__", "unavailable")) if torch_mod is not None else "unavailable"
+            devices = []
+            if vram.get("cuda_available"):
+                devices.append({
+                    "name": vram.get("device_name") or "CUDA GPU",
                     "type": "cuda",
                     "index": 0,
-                    "vram_total": 17094934528,
-                    "vram_free": 15900000000,
+                    "vram_total": int(vram.get("total_mb", 0)) * 1024 * 1024,
+                    "vram_free": int(vram.get("free_mb", 0)) * 1024 * 1024,
+                    "torch_vram_total": int(vram.get("torch_reserved_mb", 0)) * 1024 * 1024,
+                    "torch_vram_free": max(0, int(vram.get("torch_reserved_mb", 0)) - int(vram.get("torch_allocated_mb", 0))) * 1024 * 1024,
+                })
+            else:
+                devices.append({
+                    "name": "CPU",
+                    "type": "cpu",
+                    "index": 0,
+                    "vram_total": 0,
+                    "vram_free": 0,
                     "torch_vram_total": 0,
                     "torch_vram_free": 0,
-                }
-            ],
-        })
+                })
+            return {
+                "system": {
+                    "os": os.name,
+                    "ram_total": int(ram.get("total_mb", 0)) * 1024 * 1024,
+                    "ram_free": int(ram.get("available_mb", 0)) * 1024 * 1024,
+                    "comfyui_version": f"dev-real-{'mock' if mock_wd14.mock_enabled else 'node'}",
+                    "required_frontend_version": frontend_version,
+                    "python_version": sys.version,
+                    "pytorch_version": torch_ver,
+                    "embedded_python": False,
+                    "argv": ["dev_server.py"],
+                },
+                "devices": devices,
+            }
+
+        return web.json_response(await asyncio.to_thread(_collect_stats))
 
     @routes.get("/features")
     async def comfy_features(request):
@@ -903,28 +1205,42 @@ def run_worker(args: argparse.Namespace) -> None:
 
     @routes.post("/free")
     async def comfy_free(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         lc.unload_all(include_comfy=False)
         return web.Response(status=200)
 
     @routes.post("/interrupt")
     async def comfy_interrupt(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         return web.Response(status=200)
 
     @routes.get("/view")
     async def comfy_view(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         fname = Path(request.query.get("filename", "demo_ref.png")).name
-        p = dev_uploads_dir / fname
-        if not p.is_file():
-            p = _ensure_demo_ref_image(dev_uploads_dir)
+        p = _resolve_input_image(fname)
+        if p is None:
+            return web.json_response({"ok": False, "error": "Invalid or missing image filename"}, status=404)
         return web.FileResponse(str(p))
 
     @routes.post("/upload/image")
     async def comfy_upload_image(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         reader = await request.multipart()
         field = await reader.next()
         if field is None:
             return web.json_response({"error": "No file"}, status=400)
         fname = Path(field.filename or f"upload_{uuid.uuid4().hex[:6]}.png").name
+        if Path(fname).suffix.lower() not in _IMG_EXTS:
+            return web.json_response({"error": "Unsupported image extension"}, status=400)
         data = await field.read(decode=False)
         (dev_uploads_dir / fname).write_bytes(data)
         return web.json_response({"name": fname, "subfolder": "", "type": "input"})
@@ -932,6 +1248,9 @@ def run_worker(args: argparse.Namespace) -> None:
     @routes.post("/prompt")
     async def comfy_execute_prompt(request):
         """Actually executes XCN_EveryPrompt nodes in the submitted ComfyUI graph and updates preview nodes!"""
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
         body = await request.json()
         graph = body.get("prompt") or {}
         prompt_id = uuid.uuid4().hex
@@ -941,10 +1260,33 @@ def run_worker(args: argparse.Namespace) -> None:
             node_outputs: Dict[str, Any] = {}
             ui_outputs: Dict[str, Any] = {}
 
-            # 1) Execute XCN_EveryPrompt nodes first
-            for nid, spec in graph.items():
-                if not isinstance(spec, dict) or spec.get("class_type") != "XCN_EveryPrompt":
-                    continue
+            # 1) Execute XCN_EveryPrompt nodes in topological dependency order
+            xcn_nids = [
+                nid for nid, spec in graph.items()
+                if isinstance(spec, dict) and spec.get("class_type") == "XCN_EveryPrompt"
+            ]
+            ordered_xcn: List[str] = []
+            visited_xcn: Set[str] = set()
+
+            def _visit_xcn(nid: str) -> None:
+                if nid in visited_xcn or nid not in xcn_nids:
+                    return
+                visited_xcn.add(nid)
+                spec = graph.get(nid) or {}
+                inps = spec.get("inputs") or {}
+                for dep_key in ("external_text", "image"):
+                    ref = inps.get(dep_key)
+                    if isinstance(ref, list) and len(ref) == 2:
+                        dep_id = str(ref[0])
+                        if dep_id in xcn_nids:
+                            _visit_xcn(dep_id)
+                ordered_xcn.append(nid)
+
+            for nid in xcn_nids:
+                _visit_xcn(nid)
+
+            for nid in ordered_xcn:
+                spec = graph[nid]
                 await broadcast_comfy("executing", {"node": nid, "prompt_id": prompt_id})
                 inputs = spec.get("inputs") or {}
 
@@ -970,14 +1312,18 @@ def run_worker(args: argparse.Namespace) -> None:
                 wired_img = None
                 if "image" in needed and isinstance(inputs.get("image"), list):
                     src_id = str(inputs["image"][0])
-                    src_spec = graph.get(src_id, {})
-                    if src_spec.get("class_type") == "LoadImage":
-                        img_name = str((src_spec.get("inputs") or {}).get("image") or "demo_ref.png")
-                        img_path = dev_uploads_dir / Path(img_name).name
-                        if img_path.is_file():
-                            from PIL import Image
+                    src_slot = int(inputs["image"][1])
+                    if src_id in node_outputs and src_slot < len(node_outputs[src_id]):
+                        wired_img = node_outputs[src_id][src_slot]
+                    else:
+                        src_spec = graph.get(src_id, {})
+                        if src_spec.get("class_type") == "LoadImage":
+                            img_name = str((src_spec.get("inputs") or {}).get("image") or "demo_ref.png")
+                            img_path = _resolve_input_image(img_name)
+                            if img_path is not None and img_path.is_file():
+                                from PIL import Image
 
-                            wired_img = Image.open(img_path).convert("RGB")
+                                wired_img = Image.open(img_path).convert("RGB")
 
                 ext_text_val = None
                 if "external_text" in needed and isinstance(inputs.get("external_text"), list):
@@ -1147,6 +1493,10 @@ def run_worker(args: argparse.Namespace) -> None:
         task = app_inst.get("watcher_task")
         if task:
             task.cancel()
+        try:
+            lc.unload_all(include_comfy=False, clear_ram=False)
+        except Exception:
+            pass
         for ws in list(hmr_ws_clients):
             await ws.close()
         for ws in list(comfy_ws_clients):
@@ -1156,20 +1506,24 @@ def run_worker(args: argparse.Namespace) -> None:
     app.on_cleanup.append(on_cleanup)
 
     logger.info(
-        "ComfyUI 1.43.0 Dev HMR Sandbox ready at http://%s:%s (mock=%s, comfy_root=%s)",
+        "ComfyUI %s Dev HMR Server ready at http://%s:%s (mode=%s, python=%s, comfy_root=%s)",
+        frontend_version,
         args.host,
         args.port,
-        mock_wd14.mock_enabled,
+        "mock" if mock_wd14.mock_enabled else "REAL",
+        sys.executable,
         comfy_root_path or "none",
     )
     web.run_app(app, host=args.host, port=args.port, print=None)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="XCN Every Prompt — ComfyUI 1.43.0 Dev HMR Server")
+    parser = argparse.ArgumentParser(description="XCN Every Prompt — ComfyUI Dev HMR Server (Real Node Execution)")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8199)
-    parser.add_argument("--real", action="store_true", help="Default to real local WD14/LLM models instead of fast mocks")
+    parser.add_argument("--port", type=int, default=8300)
+    parser.add_argument("--real", action="store_true", help="Run real local/API WD14 & LLM engines (default)")
+    parser.add_argument("--mock", action="store_true", help="Use fast offline mock engines instead of real models")
+    parser.add_argument("--clean-data", action="store_true", help="Wipe dev/.dev_data before starting")
     parser.add_argument("--use-prod-data", action="store_true", help="Copy plugin data/ into an isolated dev/.dev_data/prod_copy/ snapshot (never writes to production data/)")
     parser.add_argument("--comfy-root", default="", help="Path to ComfyUI root for auto-discovering tags/wildcards/models")
     parser.add_argument("--open", action="store_true", help="Open browser automatically on start")

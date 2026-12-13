@@ -62,12 +62,12 @@ function connectHmr() {
   });
 }
 
-let currentMock = true;
+let currentMock = false;
 function updateMockButton(isMock) {
   currentMock = isMock;
   if (!mockBtnEl) return;
-  mockBtnEl.textContent = isMock ? "🧪 Mock 推理: 开" : "🔥 真实模型: 开";
-  mockBtnEl.style.borderColor = isMock ? "rgba(96,165,250,0.45)" : "rgba(251,191,36,0.55)";
+  mockBtnEl.textContent = isMock ? "Mock 推理: 开" : "真实运行: 开";
+  mockBtnEl.style.borderColor = isMock ? "rgba(96,165,250,0.45)" : "rgba(52,211,153,0.55)";
 }
 
 function mountDevBar() {
@@ -119,7 +119,7 @@ function mountDevBar() {
     return b;
   };
 
-  mockBtnEl = mkBtn("🧪 Mock 推理: 开", async () => {
+  mockBtnEl = mkBtn("真实运行: 开", async () => {
     const res = await fetch("/xcn_dev/mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -128,19 +128,19 @@ function mountDevBar() {
     updateMockButton(Boolean(res.mock));
   });
 
-  const seedBtn = mkBtn("🌱 注入演示词库", async () => {
-    seedBtn.textContent = "注入中...";
-    const res = await fetch("/xcn_dev/seed_demo", { method: "POST" }).then((r) => r.json());
-    seedBtn.textContent = `✓ 已注入 (${res.imported_prompts} 新)`;
-    setTimeout(() => { seedBtn.textContent = "🌱 注入演示词库"; }, 2200);
+  const cleanBtn = mkBtn("清空测试库", async () => {
+    if (!window.confirm("确定清空 dev/.dev_data 下的测试会话、提示词文件、规则文件、历史与附件？不会影响正式 resources/ 与 runtime/ 目录。")) return;
+    cleanBtn.textContent = "清理中...";
+    await fetch("/xcn_dev/reset_data", { method: "POST" });
+    location.reload();
   });
 
-  const resetBtn = mkBtn("↻ 重置演示画布", async () => {
+  const resetBtn = mkBtn("重置画布", async () => {
     const wf = await fetch("/default_workflow", { cache: "no-store" }).then((r) => r.json());
     await app.loadGraphData(wf);
   });
 
-  bar.append(badge, mockBtnEl, seedBtn, resetBtn);
+  bar.append(badge, mockBtnEl, cleanBtn, resetBtn);
   document.body.appendChild(bar);
 }
 
