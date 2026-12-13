@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
 import re
 import sqlite3
@@ -13,9 +14,33 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import DATA_DIR
+from .paths import DB_PATH, PROMPTS_DIR, RULES_DIR
+from .resource_files import (
+    atomic_write_json,
+    atomic_write_text,
+    compute_dir_signature,
+    format_frontmatter_markdown,
+    parse_frontmatter_markdown,
+    safe_resource_slug,
+)
+
+logger = logging.getLogger("xcn_every_prompt.database")
 
 VALID_KINDS = ("full", "prefix", "artist", "negative", "snippet")
+_PROMPT_FILE_EXTS = (".md", ".json", ".txt")
+_RULE_FILE_EXTS = (".json",)
+_PROMPT_FRONTMATTER_ORDER = (
+    "id",
+    "title",
+    "kind",
+    "folder",
+    "tags",
+    "notes",
+    "favorite",
+    "use_count",
+    "created_at",
+    "updated_at",
+)
 _PUBLIC_SNAPSHOT_SESSION = """
     s.id IS NOT NULL AND COALESCE(
         CASE WHEN json_valid(s.replay_config_json)
@@ -55,12 +80,61 @@ def _content_hash(final_prompt: str, negative_prompt: str = "") -> str:
 
 
 class PromptDatabase:
-    """Thread-safe SQLite database for XCN Every Prompt."""
+    """Thread-safe SQLite database with file-backed primary storage for prompts & rule sets.
 
-    def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = Path(db_path) if db_path else (DATA_DIR / "every_prompt.db")
+    - `resources/prompts/` holds prompt library presets (`*.md` / `*.json` / `*.txt`), indexed in SQLite + FTS5.
+    - `resources/rules/` holds cleaning rule sets (`*.json`), indexed in SQLite.
+    - `runtime/db/every_prompt.db` persists chat sessions, messages, auto-history, run snapshots, and search indices.
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        *,
+        rules_dir: Optional[Path] = None,
+        prompts_dir: Optional[Path] = None,
+        config_manager: Optional[Any] = None,
+    ):
+        cfg_mgr = config_manager
+        if db_path is not None:
+            self.db_path = Path(db_path)
+            try:
+                is_default_db = self.db_path.resolve() == DB_PATH.resolve()
+            except OSError:
+                is_default_db = False
+            if rules_dir is not None:
+                self.rules_dir = Path(rules_dir)
+            elif cfg_mgr is not None:
+                self.rules_dir = cfg_mgr.rules_dir
+            elif is_default_db:
+                self.rules_dir = RULES_DIR
+            else:
+                self.rules_dir = self.db_path.parent / "rules"
+
+            if prompts_dir is not None:
+                self.prompts_dir = Path(prompts_dir)
+            elif cfg_mgr is not None:
+                self.prompts_dir = cfg_mgr.prompts_dir
+            elif is_default_db:
+                self.prompts_dir = PROMPTS_DIR
+            else:
+                self.prompts_dir = self.db_path.parent / "prompts"
+        else:
+            if cfg_mgr is None:
+                from .config import get_config_manager
+
+                cfg_mgr = get_config_manager()
+            self.db_path = cfg_mgr.db_path
+            self.rules_dir = Path(rules_dir) if rules_dir is not None else cfg_mgr.rules_dir
+            self.prompts_dir = Path(prompts_dir) if prompts_dir is not None else cfg_mgr.prompts_dir
+
+        self._config_manager = cfg_mgr
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.rules_dir.mkdir(parents=True, exist_ok=True)
+        self.prompts_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._rules_dir_sig: Optional[Tuple[Tuple[str, int, int], ...]] = None
+        self._prompts_dir_sig: Optional[Tuple[Tuple[str, int, int], ...]] = None
         self._init_schema()
         self._ensure_defaults()
 
@@ -231,9 +305,14 @@ class PromptDatabase:
                 CREATE INDEX IF NOT EXISTS idx_run_snapshots_session ON run_snapshots(session_id, created_at DESC);
                 """
             )
+            p_cols = {r["name"] for r in conn.execute("PRAGMA table_info(prompts)").fetchall()}
+            if "source_file" not in p_cols:
+                conn.execute("ALTER TABLE prompts ADD COLUMN source_file TEXT NOT NULL DEFAULT ''")
             rs_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rule_sets)").fetchall()}
             if "expose_as_role" not in rs_cols:
                 conn.execute("ALTER TABLE rule_sets ADD COLUMN expose_as_role INTEGER NOT NULL DEFAULT 0")
+            if "source_file" not in rs_cols:
+                conn.execute("ALTER TABLE rule_sets ADD COLUMN source_file TEXT NOT NULL DEFAULT ''")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
             if "assembly_json" not in cols:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN assembly_json TEXT NOT NULL DEFAULT '[]'")
@@ -254,17 +333,549 @@ class PromptDatabase:
             )
             self._migrate_chat_turns_to_messages_locked(conn)
 
+    def _get_rule_scan_dirs(self) -> List[Path]:
+        dirs: List[Path] = [self.rules_dir]
+        if self._config_manager is not None and hasattr(self._config_manager, "get_rule_dirs"):
+            for d in self._config_manager.get_rule_dirs():
+                if d not in dirs:
+                    dirs.append(d)
+        return dirs
+
+    def _get_prompt_scan_dirs(self) -> List[Path]:
+        dirs: List[Path] = [self.prompts_dir]
+        if self._config_manager is not None and hasattr(self._config_manager, "get_prompt_dirs"):
+            for d in self._config_manager.get_prompt_dirs():
+                if d not in dirs:
+                    dirs.append(d)
+        return dirs
+
+    @staticmethod
+    def _is_within_dir(path: Path, root: Path) -> bool:
+        try:
+            return path.resolve().is_relative_to(root.resolve())
+        except (OSError, RuntimeError):
+            return False
+
+    def _rule_file_path_for(self, rule_id: int, name: str, existing_source: str = "") -> Path:
+        slug = safe_resource_slug(name, fallback=f"rule_{rule_id}")
+        old_resolved: Optional[Path] = None
+        if existing_source:
+            old_p = Path(existing_source)
+            if self._is_within_dir(old_p, self.rules_dir):
+                try:
+                    old_resolved = old_p.resolve()
+                except OSError:
+                    old_resolved = None
+                if old_p.stem.casefold() == slug.casefold():
+                    return old_p
+        cand = self.rules_dir / f"{slug}.json"
+        if cand.exists():
+            try:
+                if old_resolved is not None and cand.resolve() == old_resolved:
+                    return cand
+            except OSError:
+                pass
+            cand = self.rules_dir / f"{slug}_{rule_id}.json"
+            n = 2
+            while cand.exists():
+                try:
+                    if old_resolved is not None and cand.resolve() == old_resolved:
+                        break
+                except OSError:
+                    pass
+                cand = self.rules_dir / f"{slug}_{rule_id}_{n}.json"
+                n += 1
+        return cand
+
+    def _write_rule_set_file_locked(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        previous_source: str = "",
+    ) -> Path:
+        item = self._row_to_ruleset(row)
+        target = self._rule_file_path_for(int(item["id"]), item["name"], existing_source=previous_source)
+        payload = {
+            "id": int(item["id"]),
+            "name": item["name"],
+            "description": item["description"],
+            "deduplicate": bool(item["deduplicate"]),
+            "normalize_commas": bool(item["normalize_commas"]),
+            "expose_as_role": bool(item["expose_as_role"]),
+            "rules": item["rules"],
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+        }
+        atomic_write_json(target, payload)
+        target_resolved = str(target.resolve())
+        conn.execute("UPDATE rule_sets SET source_file = ? WHERE id = ?", (target_resolved, int(item["id"])))
+        if previous_source:
+            prev_p = Path(previous_source)
+            try:
+                if prev_p.is_file() and prev_p.resolve() != target.resolve() and self._is_within_dir(prev_p, self.rules_dir):
+                    prev_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return target
+
+    def _sync_rules_from_disk_locked(self, conn: sqlite3.Connection, *, force: bool = False) -> None:
+        scan_dirs = self._get_rule_scan_dirs()
+        sig = compute_dir_signature(scan_dirs, _RULE_FILE_EXTS, recursive=False)
+        if not force and self._rules_dir_sig == sig:
+            return
+
+        present_files = {fpath_str for fpath_str, _size, _mtime in sig}
+        parsed_entries: List[Tuple[str, Dict[str, Any], Optional[int], str]] = []
+        id_claim_counts: Dict[int, int] = {}
+        seen_names = set()
+        for fpath_str, _size, _mtime in sig:
+            fp = Path(fpath_str)
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8-sig"))
+            except Exception as exc:
+                logger.warning("Skipping invalid rule file %s: %s", fp, exc)
+                continue
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("name") or fp.stem).strip()
+            if not name or name.casefold() in seen_names:
+                continue
+            seen_names.add(name.casefold())
+            cand_id: Optional[int] = None
+            if raw.get("id") is not None:
+                try:
+                    cid = int(raw["id"])
+                    if cid > 0:
+                        cand_id = cid
+                        id_claim_counts[cid] = id_claim_counts.get(cid, 0) + 1
+                except (TypeError, ValueError):
+                    cand_id = None
+            parsed_entries.append((fpath_str, raw, cand_id, name))
+
+        for fpath_str, raw, cand_id, name in parsed_entries:
+            desc = str(raw.get("description") or "")
+            dedup = 1 if bool(raw.get("deduplicate", True)) else 0
+            norm_c = 1 if bool(raw.get("normalize_commas", True)) else 0
+            expose = 1 if bool(raw.get("expose_as_role", False)) else 0
+            rules_val = raw.get("rules") if isinstance(raw.get("rules"), list) else []
+            rules_json = json.dumps(rules_val, ensure_ascii=False)
+            now = _now_ts()
+            try:
+                created_at = float(raw.get("created_at") or now)
+            except (TypeError, ValueError):
+                created_at = now
+            try:
+                updated_at = float(raw.get("updated_at") or now)
+            except (TypeError, ValueError):
+                updated_at = now
+
+            existing = conn.execute("SELECT * FROM rule_sets WHERE source_file = ?", (fpath_str,)).fetchone()
+            if existing is None and cand_id is not None:
+                by_id = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (cand_id,)).fetchone()
+                if by_id is not None:
+                    old_src = str(by_id["source_file"] or "")
+                    if not old_src or old_src == fpath_str or (old_src not in present_files and id_claim_counts.get(cand_id, 0) == 1):
+                        existing = by_id
+            if existing is None:
+                by_name = conn.execute("SELECT * FROM rule_sets WHERE name = ?", (name,)).fetchone()
+                if by_name is not None:
+                    old_src = str(by_name["source_file"] or "")
+                    if not old_src or old_src == fpath_str or old_src not in present_files:
+                        existing = by_name
+
+            if existing is not None:
+                # Avoid unique-name collision if another row already holds `name`
+                conflict = conn.execute(
+                    "SELECT id FROM rule_sets WHERE name = ? AND id != ?",
+                    (name, existing["id"]),
+                ).fetchone()
+                if conflict is not None:
+                    conn.execute("DELETE FROM rule_sets WHERE id = ?", (conflict["id"],))
+                conn.execute(
+                    """
+                    UPDATE rule_sets
+                    SET name = ?, description = ?, deduplicate = ?, normalize_commas = ?,
+                        rules_json = ?, expose_as_role = ?, updated_at = ?, source_file = ?
+                    WHERE id = ?
+                    """,
+                    (name, desc, dedup, norm_c, rules_json, expose, updated_at, fpath_str, existing["id"]),
+                )
+            else:
+                explicit_id: Optional[int] = None
+                if cand_id is not None and conn.execute("SELECT 1 FROM rule_sets WHERE id = ?", (cand_id,)).fetchone() is None:
+                    explicit_id = cand_id
+                if explicit_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO rule_sets(id, name, description, deduplicate, normalize_commas, rules_json, expose_as_role, created_at, updated_at, source_file)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (explicit_id, name, desc, dedup, norm_c, rules_json, expose, created_at, updated_at, fpath_str),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO rule_sets(name, description, deduplicate, normalize_commas, rules_json, expose_as_role, created_at, updated_at, source_file)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (name, desc, dedup, norm_c, rules_json, expose, created_at, updated_at, fpath_str),
+                    )
+
+        # Remove rows ONLY when their backing file no longer exists on disk (never on transient parse failure)
+        tracked_rows = conn.execute("SELECT id, source_file FROM rule_sets WHERE source_file != ''").fetchall()
+        for tr in tracked_rows:
+            if tr["source_file"] not in present_files:
+                conn.execute("DELETE FROM rule_sets WHERE id = ?", (tr["id"],))
+
+        self._rules_dir_sig = sig
+
+    def _prompt_file_path_for(self, prompt_id: int, title: str, folder: str, existing_source: str = "") -> Path:
+        folder_slug = safe_resource_slug(folder or "Default", fallback="Default", max_len=40)
+        title_slug = safe_resource_slug(title or "prompt", fallback="prompt", max_len=40)
+        old_resolved: Optional[Path] = None
+        if existing_source:
+            old_p = Path(existing_source)
+            if self._is_within_dir(old_p, self.prompts_dir):
+                try:
+                    old_resolved = old_p.resolve()
+                except OSError:
+                    old_resolved = None
+        base_dir = self.prompts_dir / folder_slug
+        cand = base_dir / f"{int(prompt_id):04d}_{title_slug}.md"
+        if cand.exists():
+            try:
+                if old_resolved is not None and cand.resolve() == old_resolved:
+                    return cand
+            except OSError:
+                pass
+            n = 2
+            while cand.exists():
+                try:
+                    if old_resolved is not None and cand.resolve() == old_resolved:
+                        break
+                except OSError:
+                    pass
+                cand = base_dir / f"{int(prompt_id):04d}_{title_slug}_{n}.md"
+                n += 1
+        return cand
+
+    def _prune_empty_prompt_parent(self, parent: Path) -> None:
+        try:
+            root_res = self.prompts_dir.resolve()
+            cur = parent.resolve()
+            while cur != root_res and cur.is_relative_to(root_res):
+                if any(cur.iterdir()):
+                    break
+                cur.rmdir()
+                cur = cur.parent
+        except OSError:
+            pass
+
+    def _write_prompt_file_locked(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        previous_source: str = "",
+    ) -> Path:
+        item = self._row_to_prompt(row)
+        target = self._prompt_file_path_for(
+            int(item["id"]), item["title"], item["folder"], existing_source=previous_source
+        )
+        md_text = format_frontmatter_markdown(
+            {
+                "id": int(item["id"]),
+                "title": item["title"],
+                "kind": item["kind"],
+                "folder": item["folder"],
+                "tags": item["tags"],
+                "notes": item["notes"],
+                "favorite": bool(item["favorite"]),
+                "use_count": int(item["use_count"]),
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+            },
+            item["content"],
+            key_order=_PROMPT_FRONTMATTER_ORDER,
+        )
+        atomic_write_text(target, md_text, encoding="utf-8")
+        target_resolved = str(target.resolve())
+        conn.execute("UPDATE prompts SET source_file = ? WHERE id = ?", (target_resolved, int(item["id"])))
+        if previous_source:
+            prev_p = Path(previous_source)
+            try:
+                if prev_p.is_file() and prev_p.resolve() != target.resolve() and self._is_within_dir(prev_p, self.prompts_dir):
+                    prev_parent = prev_p.parent
+                    prev_p.unlink(missing_ok=True)
+                    self._prune_empty_prompt_parent(prev_parent)
+            except OSError:
+                pass
+        return target
+
+    @staticmethod
+    def _parse_prompt_file(path: Path, scan_root: Path) -> Optional[Dict[str, Any]]:
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                raw = path.read_text(encoding="gb18030")
+            except Exception:
+                return None
+        except OSError:
+            return None
+
+        try:
+            rel_parent = path.resolve().parent.relative_to(scan_root.resolve())
+            inferred_folder = rel_parent.as_posix() if str(rel_parent) not in ("", ".") else "Default"
+        except Exception:
+            inferred_folder = "Default"
+
+        ext = path.suffix.lower()
+        now = _now_ts()
+        if ext == ".json":
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return None
+            if not isinstance(data, dict):
+                return None
+            content = str(data.get("content") or "")
+            if not content.strip():
+                return None
+            title = str(data.get("title") or path.stem).strip() or path.stem
+            kind = str(data.get("kind") or "full").strip()
+            if kind not in VALID_KINDS:
+                kind = "full"
+            folder = str(data.get("folder") or inferred_folder).strip() or "Default"
+            tags_raw = data.get("tags")
+            tags = [str(t).strip() for t in tags_raw if str(t).strip()] if isinstance(tags_raw, list) else []
+            notes = str(data.get("notes") or "")
+            favorite = bool(data.get("favorite", False))
+            try:
+                use_count = max(0, int(data.get("use_count", 0)))
+            except (TypeError, ValueError):
+                use_count = 0
+            try:
+                created_at = float(data.get("created_at") or now)
+            except (TypeError, ValueError):
+                created_at = now
+            try:
+                updated_at = float(data.get("updated_at") or now)
+            except (TypeError, ValueError):
+                updated_at = now
+            raw_id = data.get("id")
+        elif ext == ".md":
+            meta, body = parse_frontmatter_markdown(raw)
+            content = body
+            if not content.strip():
+                return None
+            title = str(meta.get("title") or path.stem).strip() or path.stem
+            kind = str(meta.get("kind") or "full").strip()
+            if kind not in VALID_KINDS:
+                kind = "full"
+            folder = str(meta.get("folder") or inferred_folder).strip() or "Default"
+            tags_raw = meta.get("tags")
+            if isinstance(tags_raw, list):
+                tags = [str(t).strip() for t in tags_raw if str(t).strip()]
+            elif isinstance(tags_raw, str) and tags_raw.strip():
+                tags = [t.strip() for t in tags_raw.split(",") if t.strip()]
+            else:
+                tags = []
+            notes = str(meta.get("notes") or "")
+            favorite = bool(meta.get("favorite", False))
+            try:
+                use_count = max(0, int(meta.get("use_count", 0)))
+            except (TypeError, ValueError):
+                use_count = 0
+            try:
+                created_at = float(meta.get("created_at") or now)
+            except (TypeError, ValueError):
+                created_at = now
+            try:
+                updated_at = float(meta.get("updated_at") or now)
+            except (TypeError, ValueError):
+                updated_at = now
+            raw_id = meta.get("id")
+        else:
+            content = raw.strip()
+            if not content:
+                return None
+            title = path.stem.strip() or "Untitled Prompt"
+            kind = "full"
+            folder = inferred_folder
+            tags = []
+            notes = ""
+            favorite = False
+            use_count = 0
+            created_at = now
+            updated_at = now
+            raw_id = None
+
+        explicit_id: Optional[int] = None
+        if raw_id is not None:
+            try:
+                iv = int(raw_id)
+                if iv > 0:
+                    explicit_id = iv
+            except (TypeError, ValueError):
+                pass
+        return {
+            "id": explicit_id,
+            "title": title,
+            "content": content,
+            "kind": kind,
+            "folder": folder,
+            "tags": tags,
+            "notes": notes,
+            "favorite": favorite,
+            "use_count": use_count,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+
+    def _sync_prompts_from_disk_locked(self, conn: sqlite3.Connection, *, force: bool = False) -> None:
+        scan_dirs = self._get_prompt_scan_dirs()
+        sig = compute_dir_signature(scan_dirs, _PROMPT_FILE_EXTS, recursive=True)
+        if not force and self._prompts_dir_sig == sig:
+            return
+
+        present_files = {fpath_str for fpath_str, _size, _mtime in sig}
+        parsed_entries: List[Tuple[str, Dict[str, Any]]] = []
+        id_claim_counts: Dict[int, int] = {}
+        for fpath_str, _size, _mtime in sig:
+            fp = Path(fpath_str)
+            scan_root = self.prompts_dir
+            for cand_root in scan_dirs:
+                if self._is_within_dir(fp, cand_root):
+                    scan_root = cand_root
+                    break
+            parsed = self._parse_prompt_file(fp, scan_root)
+            if not parsed:
+                continue
+            pid = parsed.get("id")
+            if isinstance(pid, int) and pid > 0:
+                id_claim_counts[pid] = id_claim_counts.get(pid, 0) + 1
+            parsed_entries.append((fpath_str, parsed))
+
+        for fpath_str, parsed in parsed_entries:
+            tags_json = json.dumps(parsed["tags"], ensure_ascii=False)
+            fav_int = 1 if parsed["favorite"] else 0
+
+            existing = conn.execute("SELECT * FROM prompts WHERE source_file = ?", (fpath_str,)).fetchone()
+            if existing is None and parsed["id"] is not None:
+                by_id = conn.execute("SELECT * FROM prompts WHERE id = ?", (parsed["id"],)).fetchone()
+                if by_id is not None:
+                    old_src = str(by_id["source_file"] or "")
+                    if not old_src or old_src == fpath_str or (old_src not in present_files and id_claim_counts.get(int(parsed["id"]), 0) == 1):
+                        existing = by_id
+
+            if existing is not None:
+                changed = (
+                    existing["title"] != parsed["title"]
+                    or existing["content"] != parsed["content"]
+                    or existing["kind"] != parsed["kind"]
+                    or existing["folder"] != parsed["folder"]
+                    or existing["tags_json"] != tags_json
+                    or existing["notes"] != parsed["notes"]
+                    or int(existing["favorite"]) != fav_int
+                    or existing["source_file"] != fpath_str
+                )
+                if changed:
+                    conn.execute(
+                        """
+                        UPDATE prompts
+                        SET title = ?, content = ?, kind = ?, folder = ?, tags_json = ?,
+                            notes = ?, favorite = ?, use_count = MAX(use_count, ?),
+                            updated_at = ?, source_file = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            parsed["title"],
+                            parsed["content"],
+                            parsed["kind"],
+                            parsed["folder"],
+                            tags_json,
+                            parsed["notes"],
+                            fav_int,
+                            parsed["use_count"],
+                            parsed["updated_at"],
+                            fpath_str,
+                            existing["id"],
+                        ),
+                    )
+            else:
+                explicit_id = parsed["id"]
+                if explicit_id is not None and conn.execute("SELECT 1 FROM prompts WHERE id = ?", (explicit_id,)).fetchone() is not None:
+                    explicit_id = None
+                if explicit_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO prompts(id, title, content, kind, folder, tags_json, notes, favorite, use_count, created_at, updated_at, source_file)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            explicit_id,
+                            parsed["title"],
+                            parsed["content"],
+                            parsed["kind"],
+                            parsed["folder"],
+                            tags_json,
+                            parsed["notes"],
+                            fav_int,
+                            parsed["use_count"],
+                            parsed["created_at"],
+                            parsed["updated_at"],
+                            fpath_str,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO prompts(title, content, kind, folder, tags_json, notes, favorite, use_count, created_at, updated_at, source_file)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            parsed["title"],
+                            parsed["content"],
+                            parsed["kind"],
+                            parsed["folder"],
+                            tags_json,
+                            parsed["notes"],
+                            fav_int,
+                            parsed["use_count"],
+                            parsed["created_at"],
+                            parsed["updated_at"],
+                            fpath_str,
+                        ),
+                    )
+
+        # Delete DB mirror ONLY when the backing file truly no longer exists on disk
+        tracked_rows = conn.execute("SELECT id, source_file FROM prompts WHERE source_file != ''").fetchall()
+        for tr in tracked_rows:
+            if tr["source_file"] not in present_files:
+                conn.execute("DELETE FROM prompts WHERE id = ?", (tr["id"],))
+
+        self._prompts_dir_sig = sig
+
     def _ensure_defaults(self) -> None:
         with self._lock, self._connect() as conn:
-            count = conn.execute("SELECT COUNT(*) FROM rule_sets").fetchone()[0]
-            if count == 0:
+            # 1) Rules: export any legacy un-backed SQLite rows first (even if some files already exist),
+            # materialize default rule JSON only when both disk and DB are empty, then sync disk -> DB.
+            existing_rule_files = compute_dir_signature(self._get_rule_scan_dirs(), _RULE_FILE_EXTS, recursive=False)
+            rule_rows = conn.execute("SELECT * FROM rule_sets ORDER BY id ASC").fetchall()
+            unbacked_rules = [r for r in rule_rows if not str(r["source_file"] or "").strip()]
+            if unbacked_rules:
+                for r in unbacked_rules:
+                    self._write_rule_set_file_locked(conn, r)
+            elif not existing_rule_files and not rule_rows:
                 now = _now_ts()
                 default_rules = [
                     {"find": "censored", "replace": "", "mode": "exclude_tag", "enabled": True},
                     {"find": "bar censor", "replace": "", "mode": "exclude_tag", "enabled": True},
                     {"find": "mosaic censoring", "replace": "", "mode": "exclude_tag", "enabled": True},
                 ]
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO rule_sets(name, description, deduplicate, normalize_commas, rules_json, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -279,6 +890,18 @@ class PromptDatabase:
                         now,
                     ),
                 )
+                row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (cur.lastrowid,)).fetchone()
+                if row is not None:
+                    self._write_rule_set_file_locked(conn, row)
+            self._sync_rules_from_disk_locked(conn, force=True)
+
+            # 2) Prompts: export any legacy un-backed SQLite rows first (never re-exporting already-backed deleted files)
+            unbacked_prompts = conn.execute(
+                "SELECT * FROM prompts WHERE source_file IS NULL OR source_file = '' ORDER BY id ASC"
+            ).fetchall()
+            for pr in unbacked_prompts:
+                self._write_prompt_file_locked(conn, pr)
+            self._sync_prompts_from_disk_locked(conn, force=True)
 
     @staticmethod
     def _row_to_prompt(row: sqlite3.Row) -> Dict[str, Any]:
@@ -360,6 +983,7 @@ class PromptDatabase:
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
         now = _now_ts()
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
             cur = conn.execute(
                 """
                 INSERT INTO prompts(title, content, kind, folder, tags_json, notes, favorite, use_count, created_at, updated_at)
@@ -378,18 +1002,25 @@ class PromptDatabase:
                 ),
             )
             row = conn.execute("SELECT * FROM prompts WHERE id = ?", (cur.lastrowid,)).fetchone()
+            if row is not None:
+                self._write_prompt_file_locked(conn, row)
+                self._prompts_dir_sig = compute_dir_signature(self._get_prompt_scan_dirs(), _PROMPT_FILE_EXTS, recursive=True)
+                row = conn.execute("SELECT * FROM prompts WHERE id = ?", (cur.lastrowid,)).fetchone()
             return self._row_to_prompt(row)
 
     def get_prompt(self, prompt_id: int) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
             row = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
             return self._row_to_prompt(row) if row else None
 
     def update_prompt(self, prompt_id: int, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
             existing = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
             if not existing:
                 return None
+            prev_source = str(existing["source_file"] or "")
             title = str(patch.get("title", existing["title"])).strip() or existing["title"]
             content = str(patch.get("content", existing["content"]))
             kind = str(patch.get("kind", existing["kind"]))
@@ -413,15 +1044,38 @@ class PromptDatabase:
                 (title, content, kind, folder, tags_json, notes, favorite, now, int(prompt_id)),
             )
             row = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
+            if row is not None:
+                self._write_prompt_file_locked(conn, row, previous_source=prev_source)
+                self._prompts_dir_sig = compute_dir_signature(self._get_prompt_scan_dirs(), _PROMPT_FILE_EXTS, recursive=True)
+                row = conn.execute("SELECT * FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
             return self._row_to_prompt(row)
 
     def delete_prompt(self, prompt_id: int) -> bool:
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
+            existing = conn.execute("SELECT source_file FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
             cur = conn.execute("DELETE FROM prompts WHERE id = ?", (int(prompt_id),))
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                if existing and existing["source_file"]:
+                    fp = Path(existing["source_file"])
+                    try:
+                        if fp.is_file() and self._is_within_dir(fp, self.prompts_dir):
+                            parent = fp.parent
+                            fp.unlink(missing_ok=True)
+                            self._prune_empty_prompt_parent(parent)
+                    except OSError:
+                        pass
+                self._prompts_dir_sig = compute_dir_signature(self._get_prompt_scan_dirs(), _PROMPT_FILE_EXTS, recursive=True)
+                return True
+            return False
 
     def increment_prompt_use(self, prompt_id: int) -> None:
+        # Track usage frequency in SQLite only; read/random usage must never rewrite or convert user files on disk.
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
+            existing = conn.execute("SELECT id FROM prompts WHERE id = ?", (int(prompt_id),)).fetchone()
+            if not existing:
+                return
             conn.execute(
                 "UPDATE prompts SET use_count = use_count + 1, updated_at = ? WHERE id = ?",
                 (_now_ts(), int(prompt_id)),
@@ -429,6 +1083,7 @@ class PromptDatabase:
 
     def list_folders(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
             if kind and kind in VALID_KINDS:
                 rows = conn.execute(
                     "SELECT folder, COUNT(*) AS cnt FROM prompts WHERE kind = ? GROUP BY folder ORDER BY folder",
@@ -464,6 +1119,7 @@ class PromptDatabase:
 
         q = (query or "").strip()
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
             if q:
                 # Combine FTS5 match + LIKE substring fallback for reliable CJK & partial tag search
                 like_pat = f"%{q}%"
@@ -735,11 +1391,13 @@ class PromptDatabase:
 
     def list_rule_sets(self) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
+            self._sync_rules_from_disk_locked(conn)
             rows = conn.execute("SELECT * FROM rule_sets ORDER BY id ASC").fetchall()
             return [self._row_to_ruleset(r) for r in rows]
 
     def get_rule_set(self, rule_set_id: int) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
+            self._sync_rules_from_disk_locked(conn)
             row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (int(rule_set_id),)).fetchone()
             return self._row_to_ruleset(row) if row else None
 
@@ -761,12 +1419,14 @@ class PromptDatabase:
         rules_json = json.dumps(rules, ensure_ascii=False) if isinstance(rules, list) else None
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._sync_rules_from_disk_locked(conn)
             if rule_set_id:
                 existing_by_id = conn.execute(
-                    "SELECT id FROM rule_sets WHERE id = ?",
+                    "SELECT id, source_file FROM rule_sets WHERE id = ?",
                     (int(rule_set_id),),
                 ).fetchone()
                 if existing_by_id:
+                    prev_source = str(existing_by_id["source_file"] or "")
                     conn.execute(
                         """
                         UPDATE rule_sets
@@ -780,6 +1440,10 @@ class PromptDatabase:
                          expose_as_role, now, existing_by_id["id"]),
                     )
                     row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (int(rule_set_id),)).fetchone()
+                    if row is not None:
+                        self._write_rule_set_file_locked(conn, row, previous_source=prev_source)
+                        self._rules_dir_sig = compute_dir_signature(self._get_rule_scan_dirs(), _RULE_FILE_EXTS, recursive=False)
+                        row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (int(rule_set_id),)).fetchone()
                     return self._row_to_ruleset(row)
 
             if not clean_name:
@@ -788,8 +1452,9 @@ class PromptDatabase:
             deduplicate = True if deduplicate is None else deduplicate
             normalize_commas = True if normalize_commas is None else normalize_commas
             rules_json = rules_json or "[]"
-            existing = conn.execute("SELECT id, expose_as_role FROM rule_sets WHERE name = ?", (clean_name,)).fetchone()
+            existing = conn.execute("SELECT id, expose_as_role, source_file FROM rule_sets WHERE name = ?", (clean_name,)).fetchone()
             if existing:
+                prev_source = str(existing["source_file"] or "")
                 eff_expose = (
                     int(existing["expose_as_role"])
                     if expose_as_role is None
@@ -812,6 +1477,10 @@ class PromptDatabase:
                     ),
                 )
                 row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (existing["id"],)).fetchone()
+                if row is not None:
+                    self._write_rule_set_file_locked(conn, row, previous_source=prev_source)
+                    self._rules_dir_sig = compute_dir_signature(self._get_rule_scan_dirs(), _RULE_FILE_EXTS, recursive=False)
+                    row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (existing["id"],)).fetchone()
                 return self._row_to_ruleset(row)
 
             eff_expose = 1 if expose_as_role else 0
@@ -832,12 +1501,28 @@ class PromptDatabase:
                 ),
             )
             row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (cur.lastrowid,)).fetchone()
+            if row is not None:
+                self._write_rule_set_file_locked(conn, row)
+                self._rules_dir_sig = compute_dir_signature(self._get_rule_scan_dirs(), _RULE_FILE_EXTS, recursive=False)
+                row = conn.execute("SELECT * FROM rule_sets WHERE id = ?", (cur.lastrowid,)).fetchone()
             return self._row_to_ruleset(row)
 
     def delete_rule_set(self, rule_set_id: int) -> bool:
         with self._lock, self._connect() as conn:
+            self._sync_rules_from_disk_locked(conn)
+            existing = conn.execute("SELECT source_file FROM rule_sets WHERE id = ?", (int(rule_set_id),)).fetchone()
             cur = conn.execute("DELETE FROM rule_sets WHERE id = ?", (int(rule_set_id),))
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                if existing and existing["source_file"]:
+                    fp = Path(existing["source_file"])
+                    try:
+                        if fp.is_file() and self._is_within_dir(fp, self.rules_dir):
+                            fp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._rules_dir_sig = compute_dir_signature(self._get_rule_scan_dirs(), _RULE_FILE_EXTS, recursive=False)
+                return True
+            return False
 
     @staticmethod
     def _default_user_actor() -> Dict[str, Any]:
@@ -1078,6 +1763,8 @@ class PromptDatabase:
 
     def stats(self) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:
+            self._sync_prompts_from_disk_locked(conn)
+            self._sync_rules_from_disk_locked(conn)
             prompts_cnt = conn.execute("SELECT COUNT(*) FROM prompts").fetchone()[0]
             history_cnt = conn.execute("SELECT COUNT(*) FROM history").fetchone()[0]
             rules_cnt = conn.execute("SELECT COUNT(*) FROM rule_sets").fetchone()[0]
@@ -1097,6 +1784,8 @@ class PromptDatabase:
                 "turns": max(turns_cnt, messages_cnt),
                 "by_kind": by_kind,
                 "db_path": str(self.db_path),
+                "rules_dir": str(self.rules_dir),
+                "prompts_dir": str(self.prompts_dir),
             }
 
     # --- Chat Sessions & QAAAAAA Atomic Messages ---

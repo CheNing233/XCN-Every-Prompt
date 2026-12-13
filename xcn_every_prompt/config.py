@@ -13,20 +13,55 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PLUGIN_ROOT / "data"
-MODELS_DIR = PLUGIN_ROOT / "models"
-TAGGER_MODELS_DIR = MODELS_DIR / "tagger"
-LLM_MODELS_DIR = MODELS_DIR / "llm"
-WILDCARDS_DIR = DATA_DIR / "wildcards"
-TAGS_DIR = DATA_DIR / "tags"
-CACHE_DIR = DATA_DIR / "cache"
-PROCESSORS_DIR = DATA_DIR / "processors"
+from .paths import (
+    ATTACHMENTS_DIR,
+    CACHE_DIR,
+    CONFIG_FILE,
+    CUSTOM_TAGS_FILE,
+    DATA_DIR,
+    DB_DIR,
+    DB_PATH,
+    LEGACY_DATA_DIR,
+    LEGACY_MODELS_DIR,
+    LLM_MODELS_DIR,
+    MODELS_DIR,
+    PLUGIN_ROOT,
+    PROCESSORS_DIR,
+    PROMPTS_DIR,
+    RESOURCES_DIR,
+    RULES_DIR,
+    RUNTIME_DIR,
+    SKILLS_DIR,
+    TAG_INDEX_DB_PATH,
+    TAG_REPOS_DIR,
+    TAGGER_MODELS_DIR,
+    TAGS_DIR,
+    WILDCARD_INDEX_DIR,
+    WILDCARDS_DIR,
+    PluginLayout,
+    is_legacy_layout_migrated,
+    migrate_legacy_layout,
+)
+from .resource_files import (
+    atomic_write_text,
+    format_frontmatter_markdown,
+    parse_frontmatter_markdown,
+)
 
 _MCP_ROLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _SKILL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_RESERVED_SKILL_IDS = frozenset({"readme"})
+
+
+def _validate_skill_id(skill_id: str) -> str:
+    sid = str(skill_id or "").strip()
+    if not sid or not _SKILL_ID_RE.fullmatch(sid):
+        raise ValueError("skill_id 必须匹配 ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+    if sid.casefold() in _RESERVED_SKILL_IDS:
+        raise ValueError(f"Skill ID '{sid}' 为保留名称，请换用其他名称。")
+    return sid
 _VALID_CONTEXT_POLICIES = ("multi_turn", "single_turn", "optional")
 _VALID_IMAGE_CARDINALITIES = ("merge_all", "take_first", "take_last", "strict_one")
 _VALID_FALLBACK_POLICIES = ("fail_fast", "fallback_to_cache")
@@ -219,6 +254,234 @@ _SKILL_ALIAS_TO_ID.update({
 })
 
 
+_SKILL_FILE_EXTS = (".md", ".json", ".txt")
+_SKILL_FRONTMATTER_ORDER = ("id", "label", "description")
+
+
+def _parse_skill_file(path: Path) -> Optional[Dict[str, str]]:
+    """Parse a skill file (`.md` with optional frontmatter, `.json`, or `.txt`)."""
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            raw = path.read_text(encoding="gb18030")
+        except Exception:
+            return None
+    except OSError:
+        return None
+
+    ext = path.suffix.lower()
+    sid = ""
+    label = ""
+    description = ""
+    instruction = ""
+
+    if ext == ".json":
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        sid = str(data.get("id") or path.stem).strip()
+        label = str(data.get("label") or "").strip()
+        description = str(data.get("description") or "").strip()
+        instruction = str(data.get("instruction") or data.get("prompt") or data.get("content") or "").strip()
+    elif ext == ".md":
+        meta, body = parse_frontmatter_markdown(raw)
+        sid = str(meta.get("id") or path.stem).strip()
+        label = str(meta.get("label") or meta.get("name") or "").strip()
+        description = str(meta.get("description") or "").strip()
+        instruction = body.strip()
+    else:
+        sid = path.stem.strip()
+        instruction = raw.strip()
+
+    if not sid or not _SKILL_ID_RE.match(sid) or not instruction:
+        return None
+    return {
+        "id": sid,
+        "label": label,
+        "description": description,
+        "instruction": instruction,
+    }
+
+
+def _write_skill_file(
+    skills_dir: Path,
+    *,
+    skill_id: str,
+    label: str,
+    description: str,
+    instruction: str,
+) -> Path:
+    """Atomically persist a skill entry as `<skills_dir>/<skill_id>.md`."""
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    target = skills_dir / f"{skill_id}.md"
+    content = format_frontmatter_markdown(
+        {
+            "id": skill_id,
+            "label": label or skill_id,
+            "description": description or "",
+        },
+        instruction.strip(),
+        key_order=_SKILL_FRONTMATTER_ORDER,
+    )
+    atomic_write_text(target, content, encoding="utf-8")
+    return target
+
+
+def _scan_skills_from_dirs(
+    skill_dirs: Sequence[Path],
+    *,
+    writable_dir: Optional[Path] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Scan skill files from priority-ordered directories (first match per skill_id wins)."""
+    found: Dict[str, Dict[str, Any]] = {}
+    writable_resolved: Optional[Path] = None
+    if writable_dir is not None:
+        try:
+            writable_resolved = writable_dir.resolve()
+        except OSError:
+            writable_resolved = writable_dir
+
+    ext_priority = {".md": 0, ".json": 1, ".txt": 2}
+    for root in skill_dirs:
+        if not root.is_dir():
+            continue
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            continue
+        is_writable_root = writable_resolved is not None and root_resolved == writable_resolved
+        try:
+            candidates = sorted(
+                root.iterdir(),
+                key=lambda p: (ext_priority.get(p.suffix.lower(), 9), p.name.casefold()),
+            )
+        except OSError:
+            continue
+        for item in candidates:
+            if item.name.startswith(".") or item.name.casefold() == "readme.md":
+                continue
+            if item.suffix.lower() not in _SKILL_FILE_EXTS:
+                continue
+            try:
+                resolved = item.resolve(strict=True)
+                if not resolved.is_file() or not resolved.is_relative_to(root_resolved):
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            parsed = _parse_skill_file(resolved)
+            if not parsed:
+                continue
+            sid = parsed["id"]
+            if sid in found:
+                continue
+            found[sid] = {
+                **parsed,
+                "file_path": str(resolved),
+                "writable": is_writable_root,
+            }
+    return found
+
+
+def list_skills_from_dirs(
+    skill_dirs: Sequence[Path],
+    *,
+    writable_dir: Optional[Path] = None,
+    fallback_cfg: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Build canonical Skill catalog from file-backed `skills/` directories (with builtin fallback)."""
+    disk_map = _scan_skills_from_dirs(skill_dirs, writable_dir=writable_dir)
+    llm_cfg = (fallback_cfg or {}).get("llm", {}) if isinstance(fallback_cfg, dict) else {}
+    task_prompts = llm_cfg.get("task_prompts", {}) if isinstance(llm_cfg, dict) else {}
+    skill_meta = llm_cfg.get("skill_meta", {}) if isinstance(llm_cfg, dict) else {}
+    if not isinstance(task_prompts, dict):
+        task_prompts = {}
+    if not isinstance(skill_meta, dict):
+        skill_meta = {}
+
+    items: List[Dict[str, Any]] = []
+    for meta in BUILTIN_SKILL_CATALOG:
+        sid = meta["id"]
+        default_inst = DEFAULT_TASK_PROMPTS.get(sid, "")
+        disk_entry = disk_map.get(sid)
+        if disk_entry is not None:
+            inst = disk_entry["instruction"] or default_inst
+            label = disk_entry["label"] or meta["label"]
+            desc = disk_entry["description"] if disk_entry["description"] != "" else meta["description"]
+            file_path = disk_entry["file_path"]
+            writable = bool(disk_entry.get("writable", True))
+        else:
+            live_inst = str(task_prompts.get(sid) or "").strip()
+            inst = live_inst or default_inst
+            custom_m = skill_meta.get(sid) if isinstance(skill_meta.get(sid), dict) else {}
+            label = str(custom_m.get("label") or "").strip() or meta["label"]
+            desc = str(custom_m.get("description") or "").strip() or meta["description"]
+            file_path = str((writable_dir / f"{sid}.md") if writable_dir else "")
+            writable = True
+
+        is_modified = (
+            inst != default_inst
+            or label != meta["label"]
+            or desc != meta["description"]
+        )
+        items.append({
+            "id": sid,
+            "label": label,
+            "description": desc,
+            "jinja": meta["jinja"],
+            "instruction": inst,
+            "builtin": True,
+            "is_modified": is_modified,
+            "default_instruction": default_inst,
+            "file_path": file_path,
+            "writable": writable,
+        })
+
+    seen_custom = set()
+    for sid in sorted(disk_map.keys(), key=lambda s: s.casefold()):
+        if sid in _SKILL_CATALOG_BY_ID:
+            continue
+        seen_custom.add(sid)
+        entry = disk_map[sid]
+        items.append({
+            "id": sid,
+            "label": entry["label"] or sid,
+            "description": entry["description"],
+            "jinja": f"{{{{ skill('{sid}') }}}}",
+            "instruction": entry["instruction"],
+            "builtin": False,
+            "is_modified": False,
+            "default_instruction": "",
+            "file_path": entry["file_path"],
+            "writable": bool(entry.get("writable", False)),
+        })
+
+    for raw_k, raw_v in task_prompts.items():
+        key_str = str(raw_k or "").strip()
+        if not key_str or key_str in _SKILL_CATALOG_BY_ID or key_str in seen_custom:
+            continue
+        inst = str(raw_v or "").strip()
+        if not inst:
+            continue
+        custom_m = skill_meta.get(key_str) if isinstance(skill_meta.get(key_str), dict) else {}
+        items.append({
+            "id": key_str,
+            "label": str(custom_m.get("label") or "").strip() or key_str,
+            "description": str(custom_m.get("description") or "").strip(),
+            "jinja": f"{{{{ skill('{key_str}') }}}}",
+            "instruction": inst,
+            "builtin": False,
+            "is_modified": False,
+            "default_instruction": "",
+            "file_path": "",
+            "writable": True,
+        })
+    return items
+
+
 def list_skills_from_config(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Return canonical Skill catalog entries (6 builtin + custom task_prompts) enriched with live config."""
     llm_cfg = (cfg or {}).get("llm", {})
@@ -375,16 +638,28 @@ def _require_bool(value: Any, field: str) -> bool:
     raise ValueError(f"字段 '{field}' 必须为布尔值 (true/false)")
 
 
+_EXTRA_DIR_PATH_KEYS = (
+    "extra_tagger_dirs",
+    "extra_llm_dirs",
+    "extra_wildcard_dirs",
+    "extra_tag_csv_dirs",
+    "extra_skill_dirs",
+    "extra_rule_dirs",
+    "extra_prompt_dirs",
+)
+
+
 def _validate_paths_patch(paths_patch: Any) -> None:
     if not isinstance(paths_patch, dict):
         raise ValueError("字段 'paths' 必须为对象")
-    for key in ("extra_tagger_dirs", "extra_llm_dirs", "extra_wildcard_dirs", "extra_tag_csv_dirs"):
+    for key in _EXTRA_DIR_PATH_KEYS:
         if key in paths_patch:
             val = paths_patch[key]
             if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
                 raise ValueError(f"字段 'paths.{key}' 必须为字符串数组")
-    if "auto_discover_comfy_assets" in paths_patch:
-        _require_bool(paths_patch["auto_discover_comfy_assets"], "paths.auto_discover_comfy_assets")
+    for bkey in ("auto_discover_comfy_assets", "auto_discover_lmstudio"):
+        if bkey in paths_patch:
+            _require_bool(paths_patch[bkey], f"paths.{bkey}")
 
 
 def _normalize_paths_section(raw_paths: Any) -> Dict[str, Any]:
@@ -392,12 +667,13 @@ def _normalize_paths_section(raw_paths: Any) -> Dict[str, Any]:
     if not isinstance(raw_paths, dict):
         return copy.deepcopy(defaults)
     out = copy.deepcopy(defaults)
-    for key in ("extra_tagger_dirs", "extra_llm_dirs", "extra_wildcard_dirs", "extra_tag_csv_dirs"):
+    for key in _EXTRA_DIR_PATH_KEYS:
         raw_list = raw_paths.get(key)
         if isinstance(raw_list, list):
             out[key] = [x.strip() for x in raw_list if isinstance(x, str) and x.strip()]
-    if isinstance(raw_paths.get("auto_discover_comfy_assets"), bool):
-        out["auto_discover_comfy_assets"] = raw_paths["auto_discover_comfy_assets"]
+    for bkey in ("auto_discover_comfy_assets", "auto_discover_lmstudio"):
+        if isinstance(raw_paths.get(bkey), bool):
+            out[bkey] = raw_paths[bkey]
     return out
 
 
@@ -411,10 +687,17 @@ def default_config() -> Dict[str, Any]:
             "extra_tagger_dirs": [],
             "extra_wildcard_dirs": [],
             "extra_tag_csv_dirs": [],
+            "extra_skill_dirs": [],
+            "extra_rule_dirs": [],
+            "extra_prompt_dirs": [],
         },
         "vram": {
             "free_comfy_vram_before_load": True,
             "strict_serial_unload": True,
+            "keep_alive_sec": 300,
+            "unload_before_comfy_queue": True,
+            "preload_to_ram": True,
+            "ram_reserve_gb": 6.0,
         },
         "tagger": {
             "model": "",
@@ -431,24 +714,8 @@ def default_config() -> Dict[str, Any]:
             "roles": [],
         },
         "llm": {
-            "default_profile": "openai-compatible",
-            "profiles": [
-                {
-                    "id": "openai-compatible",
-                    "name": "OpenAI / Remote API",
-                    "provider": "openai_api",
-                    "enabled": True,
-                    "base_url": "https://api.openai.com/v1",
-                    "api_key": "",
-                    "model": "gpt-4o-mini",
-                    "temperature": 0.75,
-                    "top_p": 0.90,
-                    "max_tokens": 512,
-                    "strip_thinking": True,
-                    "post_unload_hook": "none",
-                    "timeout_sec": 90,
-                },
-            ],
+            "default_profile": "",
+            "profiles": [],
             "task_prompts": copy.deepcopy(DEFAULT_TASK_PROMPTS),
             "skill_meta": {},
         },
@@ -469,11 +736,11 @@ def default_config() -> Dict[str, Any]:
             "mcp_roles": [],
         },
         "roles": {
-            "allow_unmanaged_local_models": True,
+            "allow_unmanaged_local_models": False,
             "disabled_fn_ids": [],
         },
         "replay": {
-            "default_fallback_policy": "fail_fast",
+            "default_fallback_policy": "fallback_to_cache",
             "max_images": 8,
             "default_max_retries": 0,
         },
@@ -491,35 +758,187 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
 
 
 class ConfigManager:
-    """Thread-safe configuration and local asset path manager."""
+    """Thread-safe configuration, file-backed skills, and unified resource directory manager."""
 
-    def __init__(self, data_dir: Optional[Path] = None, comfy_root: Optional[Path] = None):
-        self.data_dir = Path(data_dir) if data_dir else DATA_DIR
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.config_path = self.data_dir / "config.json"
+    def __init__(
+        self,
+        data_dir: Optional[Path] = None,
+        comfy_root: Optional[Path] = None,
+        *,
+        resources_dir: Optional[Path] = None,
+        runtime_dir: Optional[Path] = None,
+        layout: Optional[PluginLayout] = None,
+    ):
+        self.layout = layout or PluginLayout.resolve(
+            data_dir=data_dir,
+            resources_dir=resources_dir,
+            runtime_dir=runtime_dir,
+        )
+        self.layout.ensure_directories()
+        if self.layout.is_default_plugin_layout:
+            migrate_legacy_layout(self.layout)
+        self.resources_dir = self.layout.resources_dir
+        self.runtime_dir = self.layout.runtime_dir
+        self.data_dir = self.layout.runtime_dir  # Backwards-compatible alias
+        self.config_path = self.layout.config_path
         self.comfy_root = Path(comfy_root) if comfy_root else detect_comfy_root()
         self._lock = threading.RLock()
         self._config: Dict[str, Any] = default_config()
         self.load()
 
+    @property
+    def skills_dir(self) -> Path:
+        return self.layout.skills_dir
+
+    @property
+    def wildcards_dir(self) -> Path:
+        return self.layout.wildcards_dir
+
+    @property
+    def tags_dir(self) -> Path:
+        return self.layout.tags_dir
+
+    @property
+    def tag_repos_dir(self) -> Path:
+        return self.layout.tag_repos_dir
+
+    @property
+    def custom_tags_file(self) -> Path:
+        return self.layout.custom_tags_file
+
+    @property
+    def models_dir(self) -> Path:
+        return self.layout.models_dir
+
+    @property
+    def llm_models_dir(self) -> Path:
+        return self.layout.llm_models_dir
+
+    @property
+    def tagger_models_dir(self) -> Path:
+        return self.layout.tagger_models_dir
+
+    @property
+    def processors_dir(self) -> Path:
+        return self.layout.processors_dir
+
+    @property
+    def rules_dir(self) -> Path:
+        return self.layout.rules_dir
+
+    @property
+    def prompts_dir(self) -> Path:
+        return self.layout.prompts_dir
+
+    @property
+    def attachments_dir(self) -> Path:
+        return self.layout.attachments_dir
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.layout.cache_dir
+
+    @property
+    def db_path(self) -> Path:
+        return self.layout.db_path
+
+    @property
+    def tag_index_db_path(self) -> Path:
+        return self.layout.tag_index_db_path
+
+    @property
+    def wildcard_index_dir(self) -> Path:
+        return self.layout.wildcard_index_dir
+
+    def _skill_file_exists_for_id(self, skill_id: str) -> bool:
+        for ext in _SKILL_FILE_EXTS:
+            if (self.layout.skills_dir / f"{skill_id}{ext}").is_file():
+                return True
+        return False
+
+    def _ensure_skill_files_locked(
+        self,
+        *,
+        legacy_task_prompts: Optional[Dict[str, Any]] = None,
+        legacy_skill_meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Materialize default builtin skills & migrate any legacy config.json skills into `skills/*.md`."""
+        self.layout.skills_dir.mkdir(parents=True, exist_ok=True)
+        tp = legacy_task_prompts if isinstance(legacy_task_prompts, dict) else {}
+        sm = legacy_skill_meta if isinstance(legacy_skill_meta, dict) else {}
+
+        for meta in BUILTIN_SKILL_CATALOG:
+            sid = meta["id"]
+            if self._skill_file_exists_for_id(sid):
+                continue
+            inst = str(tp.get(sid) or "").strip() or DEFAULT_TASK_PROMPTS[sid]
+            cm = sm.get(sid) if isinstance(sm.get(sid), dict) else {}
+            label = str(cm.get("label") or "").strip() or meta["label"]
+            desc = str(cm.get("description") or "").strip() or meta["description"]
+            _write_skill_file(
+                self.layout.skills_dir,
+                skill_id=sid,
+                label=label,
+                description=desc,
+                instruction=inst,
+            )
+
+        for raw_k, raw_v in tp.items():
+            sid = str(raw_k or "").strip()
+            if not sid or sid in _SKILL_CATALOG_BY_ID or not _SKILL_ID_RE.fullmatch(sid) or sid.casefold() in _RESERVED_SKILL_IDS:
+                continue
+            inst = str(raw_v or "").strip()
+            if not inst or self._skill_file_exists_for_id(sid):
+                continue
+            cm = sm.get(sid) if isinstance(sm.get(sid), dict) else {}
+            label = str(cm.get("label") or "").strip() or sid
+            desc = str(cm.get("description") or "").strip()
+            _write_skill_file(
+                self.layout.skills_dir,
+                skill_id=sid,
+                label=label,
+                description=desc,
+                instruction=inst,
+            )
+
     def load(self) -> Dict[str, Any]:
         with self._lock:
             base = default_config()
-            if self.config_path.is_file():
+            config_existed = self.config_path.is_file()
+            raw_legacy_tp: Optional[Dict[str, Any]] = None
+            raw_legacy_sm: Optional[Dict[str, Any]] = None
+            if config_existed:
                 try:
                     raw = json.loads(self.config_path.read_text(encoding="utf-8"))
                     if isinstance(raw, dict):
+                        raw_llm = raw.get("llm")
+                        if isinstance(raw_llm, dict):
+                            if isinstance(raw_llm.get("task_prompts"), dict):
+                                raw_legacy_tp = raw_llm.get("task_prompts")
+                            if isinstance(raw_llm.get("skill_meta"), dict):
+                                raw_legacy_sm = raw_llm.get("skill_meta")
                         base = _deep_merge(base, raw)
                 except Exception:
                     pass
             base = self._normalize_runtime_sections(base)
+            self._ensure_skill_files_locked(
+                legacy_task_prompts=raw_legacy_tp,
+                legacy_skill_meta=raw_legacy_sm,
+            )
+            had_legacy_skills = bool(raw_legacy_tp or raw_legacy_sm)
+            if had_legacy_skills and isinstance(base.get("llm"), dict):
+                base["llm"].pop("task_prompts", None)
+                base["llm"].pop("skill_meta", None)
             ext = base["external_access"]
+            needs_save = (not config_existed) or had_legacy_skills
             if ext.get("allow_remote") and not str(ext.get("bearer_token") or "").strip():
                 ext["bearer_token"] = secrets.token_urlsafe(24)
+                needs_save = True
+            if needs_save:
                 self._save_locked(base)
             else:
                 self._config = base
-            return copy.deepcopy(self._config)
+            return self.get()
 
     @staticmethod
     def _clamp_threshold(val: Any, default: float) -> float:
@@ -672,9 +1091,79 @@ class ConfigManager:
                             prof["max_retries"] = max(0, min(2, int(raw_mr)))
                         except (TypeError, ValueError):
                             prof.pop("max_retries", None)
+                if "system_prompt" in prof:
+                    prof["system_prompt"] = str(prof.get("system_prompt") or "")
+                if "keep_alive_sec" in prof:
+                    raw_ka = prof.get("keep_alive_sec")
+                    if raw_ka is None or (isinstance(raw_ka, str) and not raw_ka.strip()):
+                        prof.pop("keep_alive_sec", None)
+                    else:
+                        try:
+                            prof["keep_alive_sec"] = max(0, min(3600, int(raw_ka)))
+                        except (TypeError, ValueError):
+                            prof.pop("keep_alive_sec", None)
+                if "use_mmap" in prof:
+                    raw_mm = prof.get("use_mmap")
+                    if isinstance(raw_mm, bool):
+                        prof["use_mmap"] = raw_mm
+                    elif isinstance(raw_mm, str) and raw_mm.strip().lower() in ("auto", "true", "false"):
+                        low_mm = raw_mm.strip().lower()
+                        prof["use_mmap"] = "auto" if low_mm == "auto" else (low_mm == "true")
+                    else:
+                        prof["use_mmap"] = "auto"
+                if "flash_attn" in prof:
+                    prof["flash_attn"] = bool(prof.get("flash_attn"))
+                if "n_batch" in prof:
+                    raw_nb = prof.get("n_batch")
+                    if raw_nb is None or (isinstance(raw_nb, str) and not raw_nb.strip()):
+                        prof.pop("n_batch", None)
+                    else:
+                        try:
+                            prof["n_batch"] = max(64, min(8192, int(raw_nb)))
+                        except (TypeError, ValueError):
+                            prof.pop("n_batch", None)
+                if "n_threads" in prof:
+                    raw_nt = prof.get("n_threads")
+                    if raw_nt is None or (isinstance(raw_nt, str) and not raw_nt.strip()):
+                        prof.pop("n_threads", None)
+                    else:
+                        try:
+                            prof["n_threads"] = max(0, min(128, int(raw_nt)))
+                        except (TypeError, ValueError):
+                            prof.pop("n_threads", None)
+                if "preload_to_ram" in prof:
+                    if prof.get("preload_to_ram") is None:
+                        prof.pop("preload_to_ram", None)
+                    else:
+                        prof["preload_to_ram"] = bool(prof.get("preload_to_ram"))
                 norm_profiles.append(prof)
             llm["profiles"] = norm_profiles
+        else:
+            llm["profiles"] = []
+        valid_profile_ids = {str(p.get("id") or "").strip() for p in llm["profiles"] if isinstance(p, dict)}
+        raw_default_profile = str(llm.get("default_profile") or "").strip()
+        llm["default_profile"] = raw_default_profile if raw_default_profile in valid_profile_ids else ""
         cfg["llm"] = llm
+
+        vram_cfg = cfg.get("vram")
+        if not isinstance(vram_cfg, dict):
+            vram_cfg = {}
+        try:
+            ka_sec = max(0, min(3600, int(vram_cfg.get("keep_alive_sec", 300))))
+        except (TypeError, ValueError):
+            ka_sec = 300
+        try:
+            ram_res_gb = round(max(1.0, min(64.0, float(vram_cfg.get("ram_reserve_gb", 6.0)))), 1)
+        except (TypeError, ValueError):
+            ram_res_gb = 6.0
+        cfg["vram"] = {
+            "free_comfy_vram_before_load": bool(vram_cfg.get("free_comfy_vram_before_load", True)),
+            "strict_serial_unload": bool(vram_cfg.get("strict_serial_unload", True)),
+            "keep_alive_sec": ka_sec,
+            "unload_before_comfy_queue": bool(vram_cfg.get("unload_before_comfy_queue", True)),
+            "preload_to_ram": bool(vram_cfg.get("preload_to_ram", True)),
+            "ram_reserve_gb": ram_res_gb,
+        }
 
         roles_cfg = cfg.get("roles")
         if not isinstance(roles_cfg, dict):
@@ -689,16 +1178,16 @@ class ConfigManager:
                     seen_fn.add(s)
                     disabled_fn_ids.append(s)
         cfg["roles"] = {
-            "allow_unmanaged_local_models": bool(roles_cfg.get("allow_unmanaged_local_models", True)),
+            "allow_unmanaged_local_models": bool(roles_cfg.get("allow_unmanaged_local_models", False)),
             "disabled_fn_ids": disabled_fn_ids,
         }
 
         rep = cfg.get("replay")
         if not isinstance(rep, dict):
             rep = {}
-        policy = str(rep.get("default_fallback_policy") or "fail_fast").strip()
+        policy = str(rep.get("default_fallback_policy") or "fallback_to_cache").strip()
         if policy not in ("fail_fast", "fallback_to_cache"):
-            policy = "fail_fast"
+            policy = "fallback_to_cache"
         try:
             max_imgs = max(1, min(32, int(rep.get("max_images", 8))))
         except (TypeError, ValueError):
@@ -715,9 +1204,33 @@ class ConfigManager:
         cfg["paths"] = _normalize_paths_section(cfg.get("paths"))
         return cfg
 
+    def _skill_dirs_locked(self) -> List[Path]:
+        paths_cfg = self._config.get("paths") if isinstance(self._config.get("paths"), dict) else {}
+        candidates: List[Path] = [self.layout.skills_dir]
+        for extra in paths_cfg.get("extra_skill_dirs", []):
+            if str(extra).strip():
+                candidates.append(Path(extra))
+        return self._dedup_existing_dirs(candidates)
+
+    def _list_skills_locked(self) -> List[Dict[str, Any]]:
+        return list_skills_from_dirs(
+            self._skill_dirs_locked(),
+            writable_dir=self.layout.skills_dir,
+            fallback_cfg=self._config,
+        )
+
     def get(self) -> Dict[str, Any]:
         with self._lock:
-            return copy.deepcopy(self._config)
+            out = copy.deepcopy(self._config)
+            live_skills = self._list_skills_locked()
+            llm = out.setdefault("llm", {})
+            llm["task_prompts"] = {item["id"]: item["instruction"] for item in live_skills}
+            llm["skill_meta"] = {
+                item["id"]: {"label": item["label"], "description": item["description"]}
+                for item in live_skills
+                if (not item["builtin"]) or item["is_modified"]
+            }
+            return out
 
     def ensure_bearer_token(self, *, force_regenerate: bool = False) -> str:
         """Ensure external_access.bearer_token is a non-empty 32+ char secret and persist it."""
@@ -814,25 +1327,64 @@ class ConfigManager:
                     if pid in prev_api_keys and str(p.get("api_key") or "").strip() == "***":
                         p["api_key"] = prev_api_keys[pid]
 
-            # Ensure profiles list remains valid
+            # Sync legacy `llm.task_prompts` / `llm.skill_meta` patches directly to file-backed `skills/*.md`
+            if isinstance(raw_llm_patch, dict):
+                patched_tp = raw_llm_patch.get("task_prompts")
+                patched_sm = raw_llm_patch.get("skill_meta")
+                touched_ids = set()
+                if isinstance(patched_tp, dict):
+                    touched_ids.update(str(k).strip() for k in patched_tp.keys() if str(k).strip())
+                if isinstance(patched_sm, dict):
+                    touched_ids.update(str(k).strip() for k in patched_sm.keys() if str(k).strip())
+                if touched_ids:
+                    current_by_id = {item["id"]: item for item in self._list_skills_locked()}
+                    for sid in touched_ids:
+                        if not _SKILL_ID_RE.match(sid):
+                            continue
+                        existing = current_by_id.get(sid) or {}
+                        new_inst = (
+                            str(patched_tp.get(sid) or "").strip()
+                            if isinstance(patched_tp, dict) and sid in patched_tp
+                            else str(existing.get("instruction") or DEFAULT_TASK_PROMPTS.get(sid, "")).strip()
+                        )
+                        if not new_inst:
+                            continue
+                        sm_entry = patched_sm.get(sid) if isinstance(patched_sm, dict) and isinstance(patched_sm.get(sid), dict) else {}
+                        builtin_meta = _SKILL_CATALOG_BY_ID.get(sid) or {}
+                        new_label = str(sm_entry.get("label") or "").strip() or str(existing.get("label") or builtin_meta.get("label") or sid)
+                        new_desc = str(sm_entry.get("description") or "").strip() or str(existing.get("description") or builtin_meta.get("description") or "")
+                        _write_skill_file(
+                            self.layout.skills_dir,
+                            skill_id=sid,
+                            label=new_label,
+                            description=new_desc,
+                            instruction=new_inst,
+                        )
+
+            # Ensure profiles list remains a list (empty list is valid — no implicit default LLM role)
             profiles = merged.get("llm", {}).get("profiles", [])
-            if not isinstance(profiles, list) or not profiles:
-                merged["llm"]["profiles"] = default_config()["llm"]["profiles"]
+            if not isinstance(profiles, list):
+                merged["llm"]["profiles"] = []
             merged = self._normalize_runtime_sections(merged)
             if merged["external_access"]["allow_remote"] and not merged["external_access"]["bearer_token"]:
                 merged["external_access"]["bearer_token"] = secrets.token_urlsafe(24)
             self._save_locked(merged)
-            return copy.deepcopy(self._config)
+            return self.get()
 
     def _save_locked(self, candidate: Dict[str, Any]) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.layout.runtime_dir.mkdir(parents=True, exist_ok=True)
+        # Keep runtime/config.json lean: skills live as standalone files under resources/skills/
+        to_persist = copy.deepcopy(candidate)
+        if isinstance(to_persist.get("llm"), dict):
+            to_persist["llm"].pop("task_prompts", None)
+            to_persist["llm"].pop("skill_meta", None)
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.data_dir, prefix="config.", suffix=".tmp", delete=False,
+                mode="w", encoding="utf-8", dir=self.layout.runtime_dir, prefix="config.", suffix=".tmp", delete=False,
             ) as tmp:
                 tmp_path = Path(tmp.name)
-                json.dump(candidate, tmp, ensure_ascii=False, indent=2)
+                json.dump(to_persist, tmp, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.config_path)
         except BaseException:
             if tmp_path is not None:
@@ -849,11 +1401,31 @@ class ConfigManager:
         profiles = llm_cfg.get("profiles", [])
         target = (profile_id or "").strip()
         if not target or target == "default":
-            target = llm_cfg.get("default_profile") or (profiles[0]["id"] if profiles else "openai-compatible")
+            target = llm_cfg.get("default_profile") or (profiles[0]["id"] if profiles else "")
         for p in profiles:
             if p.get("id") == target or p.get("name") == target:
                 return copy.deepcopy(p)
-        return copy.deepcopy(profiles[0]) if profiles else default_config()["llm"]["profiles"][0]
+        if profiles:
+            return copy.deepcopy(profiles[0])
+        return {
+            "id": "",
+            "name": "",
+            "provider": "llama_cpp_subprocess",
+            "enabled": True,
+            "model_path": "",
+            "system_prompt": "",
+            "temperature": 0.75,
+            "top_p": 0.90,
+            "max_tokens": 512,
+            "strip_thinking": True,
+            "auto_unload": False,
+            "use_mmap": "auto",
+            "flash_attn": True,
+            "n_batch": 2048,
+            "n_threads": 0,
+            "preload_to_ram": True,
+            "timeout_sec": 90,
+        }
 
     def list_llm_profile_ids(self) -> List[str]:
         cfg = self.get()
@@ -865,10 +1437,52 @@ class ConfigManager:
         return ids
 
     def list_skills(self) -> List[Dict[str, Any]]:
-        return list_skills_from_config(self.get())
+        with self._lock:
+            return self._list_skills_locked()
 
     def resolve_skill(self, name: str) -> Optional[Dict[str, Any]]:
-        return resolve_skill_entry(name, self.get())
+        raw = str(name or "").strip()
+        if not raw:
+            return None
+        low = raw.casefold()
+        target_id = _SKILL_ALIAS_TO_ID.get(low, raw)
+        items = self.list_skills()
+        for entry in items:
+            if entry["id"] == target_id or entry["id"].casefold() == low:
+                return entry
+        for entry in items:
+            if str(entry.get("label") or "").casefold() == low:
+                return entry
+        return None
+
+    def _remove_owned_skill_siblings_locked(self, sid: str, *, keep_path: Optional[Path] = None) -> bool:
+        """Delete only files inside writable `skills_dir` whose parsed skill ID actually matches `sid`."""
+        deleted = False
+        if not self.layout.skills_dir.is_dir():
+            return False
+        skills_root = self.layout.skills_dir.resolve()
+        keep_resolved = keep_path.resolve() if keep_path is not None else None
+        for item in list(self.layout.skills_dir.iterdir()):
+            if item.name.startswith(".") or item.name.casefold() == "readme.md":
+                continue
+            if item.suffix.lower() not in _SKILL_FILE_EXTS or not item.is_file():
+                continue
+            try:
+                resolved = item.resolve(strict=True)
+                if not resolved.is_relative_to(skills_root):
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            if keep_resolved is not None and resolved == keep_resolved:
+                continue
+            parsed = _parse_skill_file(resolved)
+            if parsed and parsed["id"] == sid:
+                try:
+                    resolved.unlink()
+                    deleted = True
+                except OSError:
+                    pass
+        return deleted
 
     def upsert_skill(
         self,
@@ -878,9 +1492,7 @@ class ConfigManager:
         description: str = "",
         instruction: str = "",
     ) -> Dict[str, Any]:
-        sid = str(skill_id or "").strip()
-        if not sid or not _SKILL_ID_RE.match(sid):
-            raise ValueError("skill_id 必须匹配 ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+        sid = _validate_skill_id(skill_id)
         inst = str(instruction or "").strip()
         if not inst:
             raise ValueError("Skill instruction 不能为空")
@@ -888,52 +1500,55 @@ class ConfigManager:
         clean_desc = str(description or "").strip()
 
         with self._lock:
-            candidate = copy.deepcopy(self._config)
-            llm = candidate.setdefault("llm", {})
-            tp = llm.setdefault("task_prompts", {})
-            sm = llm.setdefault("skill_meta", {})
-            tp[sid] = inst
             if sid in _SKILL_CATALOG_BY_ID:
                 builtin_meta = _SKILL_CATALOG_BY_ID[sid]
                 eff_label = clean_label or builtin_meta["label"]
                 eff_desc = clean_desc or builtin_meta["description"]
-                if eff_label != builtin_meta["label"] or eff_desc != builtin_meta["description"]:
-                    sm[sid] = {"label": eff_label, "description": eff_desc}
-                else:
-                    sm.pop(sid, None)
             else:
-                sm[sid] = {
-                    "label": clean_label or sid,
-                    "description": clean_desc,
-                }
-            self._save_locked(candidate)
-            for entry in list_skills_from_config(self._config):
+                eff_label = clean_label or sid
+                eff_desc = clean_desc
+
+            written = _write_skill_file(
+                self.layout.skills_dir,
+                skill_id=sid,
+                label=eff_label,
+                description=eff_desc,
+                instruction=inst,
+            )
+            # Clean up any sibling file in writable skills_dir that belongs to this exact skill_id
+            self._remove_owned_skill_siblings_locked(sid, keep_path=written)
+
+            for entry in self._list_skills_locked():
                 if entry["id"] == sid:
                     return entry
             return {
                 "id": sid,
-                "label": clean_label or sid,
-                "description": clean_desc,
+                "label": eff_label,
+                "description": eff_desc,
                 "jinja": f"{{{{ skill('{sid}') }}}}",
                 "instruction": inst,
                 "builtin": sid in _SKILL_CATALOG_BY_ID,
                 "is_modified": False,
                 "default_instruction": DEFAULT_TASK_PROMPTS.get(sid, ""),
+                "file_path": str(written),
+                "writable": True,
             }
 
     def reset_skill(self, skill_id: str) -> Optional[Dict[str, Any]]:
         sid = str(skill_id or "").strip()
         if sid not in _SKILL_CATALOG_BY_ID:
             return None
+        builtin_meta = _SKILL_CATALOG_BY_ID[sid]
         with self._lock:
-            candidate = copy.deepcopy(self._config)
-            llm = candidate.setdefault("llm", {})
-            tp = llm.setdefault("task_prompts", {})
-            sm = llm.setdefault("skill_meta", {})
-            tp[sid] = DEFAULT_TASK_PROMPTS[sid]
-            sm.pop(sid, None)
-            self._save_locked(candidate)
-            for entry in list_skills_from_config(self._config):
+            written = _write_skill_file(
+                self.layout.skills_dir,
+                skill_id=sid,
+                label=builtin_meta["label"],
+                description=builtin_meta["description"],
+                instruction=DEFAULT_TASK_PROMPTS[sid],
+            )
+            self._remove_owned_skill_siblings_locked(sid, keep_path=written)
+            for entry in self._list_skills_locked():
                 if entry["id"] == sid:
                     return entry
             return None
@@ -944,17 +1559,19 @@ class ConfigManager:
             raise ValueError(f"内置 Skill '{sid}' 不允许删除，请使用重置默认。")
         if not sid:
             return False
+        sid = _validate_skill_id(sid)
         with self._lock:
-            candidate = copy.deepcopy(self._config)
-            llm = candidate.setdefault("llm", {})
-            tp = llm.setdefault("task_prompts", {})
-            sm = llm.setdefault("skill_meta", {})
-            existed = (sid in tp) or (sid in sm)
-            tp.pop(sid, None)
-            sm.pop(sid, None)
-            if existed:
-                self._save_locked(candidate)
-            return existed
+            deleted = self._remove_owned_skill_siblings_locked(sid)
+            # Clean any legacy in-memory entries as well
+            llm = self._config.get("llm")
+            if isinstance(llm, dict):
+                if isinstance(llm.get("task_prompts"), dict) and sid in llm["task_prompts"]:
+                    llm["task_prompts"].pop(sid, None)
+                    deleted = True
+                if isinstance(llm.get("skill_meta"), dict) and sid in llm["skill_meta"]:
+                    llm["skill_meta"].pop(sid, None)
+                    deleted = True
+            return deleted
 
     # --- Per-Role MCP Whitelist Credentials ---
 
@@ -1119,7 +1736,30 @@ class ConfigManager:
             return True
 
     def get_custom_processors_dir(self) -> Path:
-        return self.data_dir / "processors"
+        return self.layout.processors_dir
+
+    def get_directories_summary(self) -> Dict[str, Any]:
+        return self.layout.to_dict()
+
+    def get_skill_dirs(self) -> List[Path]:
+        with self._lock:
+            return self._skill_dirs_locked()
+
+    def get_rule_dirs(self) -> List[Path]:
+        cfg = self.get()["paths"]
+        candidates: List[Path] = [self.layout.rules_dir]
+        for extra in cfg.get("extra_rule_dirs", []):
+            if str(extra).strip():
+                candidates.append(Path(extra))
+        return self._dedup_existing_dirs(candidates)
+
+    def get_prompt_dirs(self) -> List[Path]:
+        cfg = self.get()["paths"]
+        candidates: List[Path] = [self.layout.prompts_dir]
+        for extra in cfg.get("extra_prompt_dirs", []):
+            if str(extra).strip():
+                candidates.append(Path(extra))
+        return self._dedup_existing_dirs(candidates)
 
     # --- Unified Asset Directory Discovery ---
 
@@ -1139,7 +1779,10 @@ class ConfigManager:
 
     def get_tagger_dirs(self) -> List[Path]:
         cfg = self.get()["paths"]
-        candidates: List[Path] = [TAGGER_MODELS_DIR]
+        candidates: List[Path] = [self.layout.tagger_models_dir]
+        if self.layout.is_default_plugin_layout or cfg.get("auto_discover_comfy_assets", True):
+            candidates.append(TAGGER_MODELS_DIR)
+            candidates.append(LEGACY_MODELS_DIR / "tagger")
         for extra in cfg.get("extra_tagger_dirs", []):
             if str(extra).strip():
                 candidates.append(Path(extra))
@@ -1154,7 +1797,10 @@ class ConfigManager:
 
     def get_llm_dirs(self) -> List[Path]:
         cfg = self.get()["paths"]
-        candidates: List[Path] = [LLM_MODELS_DIR]
+        candidates: List[Path] = [self.layout.llm_models_dir]
+        if self.layout.is_default_plugin_layout or cfg.get("auto_discover_comfy_assets", True):
+            candidates.append(LLM_MODELS_DIR)
+            candidates.append(LEGACY_MODELS_DIR / "llm")
         for extra in cfg.get("extra_llm_dirs", []):
             if str(extra).strip():
                 candidates.append(Path(extra))
@@ -1170,7 +1816,11 @@ class ConfigManager:
 
     def get_wildcard_dirs(self) -> List[Path]:
         cfg = self.get()["paths"]
-        candidates: List[Path] = [self.data_dir / "wildcards", WILDCARDS_DIR]
+        candidates: List[Path] = [self.layout.wildcards_dir]
+        if self.layout.is_default_plugin_layout or cfg.get("auto_discover_comfy_assets", True):
+            candidates.append(WILDCARDS_DIR)
+        if self.layout.is_default_plugin_layout and not is_legacy_layout_migrated(self.layout):
+            candidates.append(LEGACY_DATA_DIR / "wildcards")
         for extra in cfg.get("extra_wildcard_dirs", []):
             if str(extra).strip():
                 candidates.append(Path(extra))
@@ -1270,12 +1920,17 @@ class ConfigManager:
             if not folder.is_dir():
                 return
             for csv_file in sorted(folder.glob("*.csv"), key=lambda p: p.name.casefold()):
+                # `custom_tags.csv` is managed as the dedicated user overlay layer in TagDictionary
+                if csv_file.name.casefold() == "custom_tags.csv":
+                    continue
                 _classify_append(csv_file)
             _scan_repos_dir(folder / "repos")
 
-        _scan_dir(self.data_dir / "tags")
-        if (self.data_dir / "tags") != TAGS_DIR and cfg.get("auto_discover_comfy_assets", True):
+        _scan_dir(self.layout.tags_dir)
+        if self.layout.tags_dir != TAGS_DIR and cfg.get("auto_discover_comfy_assets", True):
             _scan_dir(TAGS_DIR)
+        if self.layout.is_default_plugin_layout and not is_legacy_layout_migrated(self.layout) and (LEGACY_DATA_DIR / "tags").is_dir():
+            _scan_dir(LEGACY_DATA_DIR / "tags")
 
         for extra in cfg.get("extra_tag_csv_dirs", []):
             if str(extra).strip():

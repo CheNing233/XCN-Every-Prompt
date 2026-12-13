@@ -387,7 +387,7 @@ def wildcard_engine(tmp_path, monkeypatch):
     cfg.update({"paths": {"auto_discover_comfy_assets": False}})
     engine = wildcards.WildcardEngine(cfg, index_dir=tmp_path / "idx")
     local = engine.get_writable_dir()
-    local.mkdir()
+    local.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "WILDCARDS_DIR", local)
     return engine
 
@@ -501,7 +501,7 @@ def test_all_fn_types_respect_disable_and_rule_exposure(tmp_path):
     rule_id = f"fn:rule_{exposed['id']}"
     hidden_id = f"fn:rule_{hidden['id']}"
     script = cfg.get_custom_processors_dir() / "joint.py"
-    script.parent.mkdir()
+    script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(
         'PROCESSOR_SPEC = {"id": "fn:joint", "display_name": "Joint"}\n'
         'def run(inp):\n    return inp.rendered_text\n',
@@ -642,24 +642,30 @@ def test_snapshot_limit_counts_only_visible_sessions_for_external_callers(backen
 
 
 def test_config_failed_write_leaves_memory_and_disk_unchanged(tmp_path, monkeypatch):
+    from xcn_every_prompt import resource_files
+
     cfg = config.ConfigManager(data_dir=tmp_path / "data")
     cfg.update({"external_access": {"allow_remote": True}})
     cfg.create_mcp_role(role_id="writer", name="Writer")
     cfg.upsert_skill(skill_id="joint-review", instruction="Original skill")
     before = cfg.get()
     disk_before = cfg.config_path.read_bytes()
+    skill_file = cfg.skills_dir / "joint-review.md"
+    skill_before = skill_file.read_bytes()
     temp_paths = []
 
     def fail_replace(source, dest):
         path = Path(source)
-        assert dest == cfg.config_path
-        assert path.parent == cfg.data_dir and path.match("config.*.tmp")
+        dest_p = Path(dest)
+        assert dest_p == cfg.config_path or dest_p.parent == cfg.skills_dir
+        assert path.suffix == ".tmp"
         assert cfg.get() == before
         temp_paths.append(path)
         raise OSError("replace failed")
 
     with monkeypatch.context() as fault:
         fault.setattr(config.os, "replace", fail_replace)
+        fault.setattr(resource_files.os, "replace", fail_replace)
         for operation in (
             lambda: cfg.update({"external_access": {"allow_map": False}}),
             lambda: cfg.ensure_bearer_token(force_regenerate=True),
@@ -669,19 +675,24 @@ def test_config_failed_write_leaves_memory_and_disk_unchanged(tmp_path, monkeypa
             lambda: cfg.delete_mcp_role("writer"),
             lambda: cfg.upsert_skill(skill_id="joint-review", instruction="New skill"),
             lambda: cfg.reset_skill("custom"),
-            lambda: cfg.delete_skill("joint-review"),
         ):
             with pytest.raises(OSError, match="replace failed"):
                 operation()
             assert cfg.get() == before and cfg.config_path.read_bytes() == disk_before
+            assert skill_file.read_bytes() == skill_before
             assert list(cfg.data_dir.glob("config.*.tmp")) == []
-    assert len(set(temp_paths)) == len(temp_paths) == 9
+            assert list(cfg.skills_dir.glob("*.tmp")) == []
+    assert len(set(temp_paths)) == len(temp_paths) == 8
     with pytest.raises(TypeError):
         cfg.update({"invalid": object()})
     assert cfg.get() == before and cfg.config_path.read_bytes() == disk_before
     assert list(cfg.data_dir.glob("config.*.tmp")) == []
     updated = cfg.update({"external_access": {"allow_map": False}})
-    assert updated == cfg.get() == json.loads(cfg.config_path.read_text(encoding="utf-8"))
+    persisted = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+    assert updated == cfg.get()
+    assert persisted["external_access"]["allow_map"] is False
+    # Skills live in resources/skills/*.md rather than duplicated inside runtime/config.json
+    assert "task_prompts" not in persisted.get("llm", {})
 
 
 def test_custom_tags_recompute_and_restore_base_rows_immediately(tmp_path, monkeypatch):

@@ -91,15 +91,13 @@ def test_default_config_has_no_local_role_clutter():
     from xcn_every_prompt.config import default_config
 
     cfg = default_config()
-    profiles = cfg["llm"]["profiles"]
-    ids = [p["id"] for p in profiles]
-    assert ids == ["openai-compatible"]
-    assert cfg["llm"]["default_profile"] == "openai-compatible"
-    assert profiles[0]["api_key"] == ""
-    assert profiles[0]["base_url"] == "https://api.openai.com/v1"
+    assert cfg["llm"]["profiles"] == []
+    assert cfg["llm"]["default_profile"] == ""
     assert cfg["tagger"]["roles"] == []
     assert cfg["external_access"]["mcp_roles"] == []
     assert cfg["external_access"]["bearer_token"] == ""
+    assert cfg["roles"]["allow_unmanaged_local_models"] is False
+    assert cfg["replay"]["default_fallback_policy"] == "fallback_to_cache"
 
 
 def test_bundled_upstream_tag_repos_and_rich_wiki_mapping(tmp_path):

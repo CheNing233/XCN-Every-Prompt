@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import CACHE_DIR, ConfigManager, get_config_manager
+from .config import ConfigManager, get_config_manager
 
 MAX_EDITABLE_WILDCARD_BYTES = 1024 * 1024
 
@@ -54,7 +54,7 @@ class WildcardEngine:
 
     def __init__(self, config_manager: Optional[ConfigManager] = None, index_dir: Optional[Path] = None):
         self.config_manager = config_manager or get_config_manager()
-        self.index_dir = Path(index_dir) if index_dir else (CACHE_DIR / "wildcard_idx")
+        self.index_dir = Path(index_dir) if index_dir else self.config_manager.wildcard_index_dir
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._catalog_cache: Dict[str, Tuple[Path, Path]] = {}
@@ -62,7 +62,7 @@ class WildcardEngine:
         self._last_scan_dirs: Tuple[str, ...] = ()
 
     def get_writable_dir(self) -> Path:
-        return self.config_manager.data_dir.resolve() / "wildcards"
+        return self.config_manager.wildcards_dir.resolve()
 
     @staticmethod
     def _checked_local_target(target: Path, writable_dir: Path) -> Path:

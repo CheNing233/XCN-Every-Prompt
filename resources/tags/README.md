@@ -1,7 +1,8 @@
 # Upstream Danbooru / e621 / ZH / Wiki Tag Repositories
 
-All upstream tag dictionaries live unmodified under `data/tags/repos/` and update directly via `git pull` / `git submodule update --remote`.
-`xcn_every_prompt/tag_dict.py` reads each upstream CSV schema natively at index build time (`data/tag_index.db`) without modifying upstream files.
+All upstream tag dictionaries live unmodified under `resources/tags/repos/` and update directly via `git pull` / `git submodule update --remote`.
+`xcn_every_prompt/tag_dict.py` reads each upstream CSV schema natively at index build time (`runtime/cache/tag_index.db`) without modifying upstream files.
+Custom user tags are persisted cleanly in `resources/tags/custom_tags.csv` (decoupled from the rebuildable index cache).
 
 | Local Path | Sync Mode | Upstream Repository | License | Role |
 | :--- | :--- | :--- | :--- | :--- |
@@ -21,4 +22,4 @@ git submodule update --init --remote --depth 1
 
 ## Adding Custom CSV Dictionaries
 
-Drop any extra `.csv` files directly into `data/tags/` (standard Danbooru CSV, WD14 CSV, 2-column `-zh.csv`, `amenorira` CSV, or `danbooru_tag_wiki` CSV are all auto-detected), or configure extra directories in **工作台 → 角色设置**.
+Drop any extra `.csv` files directly into `resources/tags/` (standard Danbooru CSV, WD14 CSV, 2-column `-zh.csv`, `amenorira` CSV, or `danbooru_tag_wiki` CSV are all auto-detected), or configure extra directories in **工作台 → 词库词典 → 标签词典**.

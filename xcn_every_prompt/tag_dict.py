@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
+import io
 import json
 import logging
 import re
@@ -11,9 +13,10 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .config import DATA_DIR, ConfigManager, get_config_manager
+from .config import ConfigManager, get_config_manager
+from .resource_files import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -74,22 +77,42 @@ CATEGORY_NAME_TO_ID: Dict[str, int] = {v: k for k, v in CATEGORY_NAMES.items()}
 
 
 class TagDictionary:
-    """Indexes local Danbooru CSVs + Chinese translations into a fast local SQLite index."""
+    """Indexes local Danbooru CSVs + Chinese translations into a rebuildable SQLite cache.
 
-    def __init__(self, config_manager: Optional[ConfigManager] = None, index_db_path: Optional[Path] = None):
+    User custom tags live as the primary source of truth in `resources/tags/custom_tags.csv`,
+    completely decoupled from the rebuildable `runtime/cache/tag_index.db` index cache.
+    """
+
+    _CUSTOM_CSV_HEADER = ("name", "category", "post_count", "aliases", "zh", "updated_at")
+
+    def __init__(
+        self,
+        config_manager: Optional[ConfigManager] = None,
+        index_db_path: Optional[Path] = None,
+        custom_tags_path: Optional[Path] = None,
+    ):
         self.config_manager = config_manager or get_config_manager()
-        self.db_path = Path(index_db_path) if index_db_path else (DATA_DIR / "tag_index.db")
+        self.db_path = Path(index_db_path) if index_db_path else self.config_manager.tag_index_db_path
+        self.custom_tags_path = Path(custom_tags_path) if custom_tags_path else self.config_manager.custom_tags_file
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.custom_tags_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._ready = False
+        self._custom_file_sig: Optional[Tuple[int, int]] = None
         self._init_schema()
+        self.ensure_custom_tags_file()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -100,6 +123,13 @@ class TagDictionary:
                     value TEXT NOT NULL
                 )
                 """
+            )
+            existing_tables = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            had_custom_without_override = (
+                "custom_tags" in existing_tables and "overridden_base_tags" not in existing_tables
             )
             ver_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             needs_reset = not ver_row or ver_row["value"] != _SCHEMA_VERSION
@@ -113,6 +143,9 @@ class TagDictionary:
                     DELETE FROM meta WHERE key = 'sources_sig';
                     """
                 )
+            elif had_custom_without_override:
+                # Legacy cache DB missing overridden_base_tags: force base rebuild before custom tag deletes
+                conn.execute("DELETE FROM meta WHERE key = 'sources_sig'")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS tags (
@@ -162,6 +195,200 @@ class TagDictionary:
             )
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (_SCHEMA_VERSION,))
 
+    def _custom_file_stat_sig(self) -> Optional[Tuple[int, int]]:
+        try:
+            st = self.custom_tags_path.stat()
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def _write_custom_tags_file_locked(self, conn: sqlite3.Connection, *, mark_overlay_applied: bool = False) -> None:
+        rows = conn.execute(
+            """
+            SELECT name, category, post_count, aliases, zh, updated_at
+            FROM custom_tags
+            ORDER BY name ASC
+            """
+        ).fetchall()
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(self._CUSTOM_CSV_HEADER)
+        for r in rows:
+            writer.writerow([
+                r["name"],
+                int(r["category"]),
+                int(r["post_count"]),
+                str(r["aliases"] or ""),
+                str(r["zh"] or ""),
+                float(r["updated_at"] or 0.0),
+            ])
+        atomic_write_text(self.custom_tags_path, buf.getvalue(), encoding="utf-8-sig")
+        self._custom_file_sig = self._custom_file_stat_sig()
+        if mark_overlay_applied and self._custom_file_sig is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('custom_tags_overlay_sig', ?)",
+                (f"{self._custom_file_sig[0]}:{self._custom_file_sig[1]}",),
+            )
+
+    def _read_custom_tags_csv(self) -> List[Tuple[str, str, int, int, str, str, float]]:
+        if not self.custom_tags_path.is_file():
+            return []
+        encoding, errors = self._csv_encoding(self.custom_tags_path)
+        items: Dict[str, Tuple[str, str, int, int, str, str, float]] = {}
+        with self.custom_tags_path.open("r", encoding=encoding, errors=errors, newline="") as f:
+            reader = csv.reader(f, strict=True)
+            first_row = next(reader, None)
+            if not first_row:
+                return []
+            headers = [c.strip().lower().replace(" ", "_") for c in first_row]
+            name_idx = _find_col(headers, _TAG_ALIASES)
+            if name_idx >= 0:
+                cat_idx = _find_col(headers, _CAT_ALIASES)
+                cnt_idx = _find_col(headers, _COUNT_ALIASES)
+                ali_idx = _find_col(headers, _ALIAS_ALIASES)
+                zh_idx = _find_col(headers, _ZH_ALIASES)
+                upd_idx = headers.index("updated_at") if "updated_at" in headers else -1
+                row_iter = reader
+            else:
+                name_idx, cat_idx, cnt_idx, ali_idx, zh_idx, upd_idx = 0, 1, 2, 3, 4, 5
+                row_iter = [first_row, *reader]
+
+            for row in row_iter:
+                if not row or len(row) <= name_idx:
+                    continue
+                cname = self._canonical_tag_name(row[name_idx])
+                if not cname:
+                    continue
+                cat = self._normalize_category(row[cat_idx]) if 0 <= cat_idx < len(row) else 0
+                cnt = 1000
+                if 0 <= cnt_idx < len(row) and str(row[cnt_idx]).strip():
+                    try:
+                        cnt = max(0, int(row[cnt_idx]))
+                    except (TypeError, ValueError):
+                        cnt = 1000
+                aliases = str(row[ali_idx] or "").strip().lower() if 0 <= ali_idx < len(row) else ""
+                zh = str(row[zh_idx] or "").strip() if 0 <= zh_idx < len(row) else ""
+                upd = 0.0
+                if 0 <= upd_idx < len(row) and str(row[upd_idx]).strip():
+                    try:
+                        upd = float(row[upd_idx])
+                    except (TypeError, ValueError):
+                        upd = 0.0
+                items[cname] = (cname, cname.replace("_", " "), cat, cnt, aliases, zh, upd)
+        return list(items.values())
+
+    def ensure_custom_tags_file(self) -> Path:
+        """Ensure `resources/tags/custom_tags.csv` exists and sync with SQLite custom_tags."""
+        with self._lock, self._connect() as conn:
+            if not self.custom_tags_path.is_file():
+                # Lossless migration: export any existing SQLite custom_tags rows into custom_tags.csv
+                self._write_custom_tags_file_locked(conn)
+            else:
+                has_tags = conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] > 0
+                self._sync_custom_tags_from_file_locked(conn, apply_overlay=has_tags)
+        return self.custom_tags_path
+
+    def _sync_custom_tags_from_file_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        apply_overlay: bool = True,
+        strict_read: bool = False,
+    ) -> bool:
+        sig = self._custom_file_stat_sig()
+        if sig is None:
+            return False
+        sig_str = f"{sig[0]}:{sig[1]}"
+        db_custom_cnt = conn.execute("SELECT COUNT(*) FROM custom_tags").fetchone()[0]
+        overlay_row = conn.execute("SELECT value FROM meta WHERE key = 'custom_tags_overlay_sig'").fetchone()
+        overlay_applied_for_sig = bool(overlay_row and overlay_row["value"] == sig_str)
+        if (
+            self._custom_file_sig == sig
+            and (db_custom_cnt > 0 or sig[0] <= 64)
+            and (not apply_overlay or overlay_applied_for_sig)
+        ):
+            return False
+
+        try:
+            records = self._read_custom_tags_csv()
+        except Exception as exc:
+            logger.warning("Keeping existing custom_tags mirror after CSV read error (%s): %s", self.custom_tags_path, exc)
+            if strict_read:
+                raise RuntimeError(f"无法读取 custom_tags.csv，已取消写入以避免覆盖原文件: {exc}") from exc
+            return False
+
+        existing_rows = {
+            r["name"]: (
+                r["name"],
+                r["name_spaced"],
+                int(r["category"]),
+                int(r["post_count"]),
+                str(r["aliases"] or ""),
+                str(r["zh"] or ""),
+                float(r["updated_at"] or 0.0),
+            )
+            for r in conn.execute("SELECT * FROM custom_tags").fetchall()
+        }
+        incoming_map = {rec[0]: rec for rec in records}
+        data_changed = incoming_map != existing_rows
+        if not data_changed and (not apply_overlay or overlay_applied_for_sig):
+            self._custom_file_sig = sig
+            return False
+
+        removed = set(existing_rows.keys()) - set(incoming_map.keys())
+        added = set(incoming_map.keys()) - set(existing_rows.keys())
+
+        if apply_overlay and added:
+            for cname in added:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO overridden_base_tags
+                    SELECT * FROM tags WHERE name = ?
+                    AND NOT EXISTS (SELECT 1 FROM custom_tags WHERE name = ?)
+                    """,
+                    (cname, cname),
+                )
+
+        if data_changed:
+            conn.execute("DELETE FROM custom_tags")
+            if records:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO custom_tags(name, name_spaced, category, post_count, aliases, zh, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    records,
+                )
+
+        if apply_overlay:
+            has_tags = conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] > 0
+            if removed:
+                for cname in removed:
+                    conn.execute("DELETE FROM tags WHERE name = ?", (cname,))
+                    conn.execute("INSERT OR REPLACE INTO tags SELECT * FROM overridden_base_tags WHERE name = ?", (cname,))
+                    conn.execute("DELETE FROM overridden_base_tags WHERE name = ?", (cname,))
+            # Also restore any base tag whose custom entry was removed while overlay was deferred
+            stale_overridden = conn.execute(
+                """
+                SELECT o.name FROM overridden_base_tags o
+                LEFT JOIN custom_tags c ON c.name = o.name
+                WHERE c.name IS NULL
+                """
+            ).fetchall()
+            for r in stale_overridden:
+                cname = r["name"]
+                conn.execute("DELETE FROM tags WHERE name = ?", (cname,))
+                conn.execute("INSERT OR REPLACE INTO tags SELECT * FROM overridden_base_tags WHERE name = ?", (cname,))
+                conn.execute("DELETE FROM overridden_base_tags WHERE name = ?", (cname,))
+            if records and (has_tags or added or not overlay_applied_for_sig):
+                self._apply_custom_tag_overlay(conn, None)
+            if removed or stale_overridden or records or not overlay_applied_for_sig:
+                conn.execute("INSERT INTO tags_fts(tags_fts) VALUES ('rebuild')")
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('custom_tags_overlay_sig', ?)", (sig_str,))
+
+        self._custom_file_sig = sig
+        return True
+
     def _compute_sources_signature(self, sources: Dict[str, List[Path]]) -> str:
         sig_items = []
         for group in ("main", "translations", "rich", "wiki"):
@@ -182,6 +409,8 @@ class TagDictionary:
                 row = conn.execute("SELECT value FROM meta WHERE key = 'sources_sig'").fetchone()
                 cnt = conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0]
                 if not force and row and row["value"] == sig and cnt > 0:
+                    self._sync_custom_tags_from_file_locked(conn, apply_overlay=True)
+                    cnt = conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0]
                     self._ready = True
                     return {
                         "rebuilt": False,
@@ -243,6 +472,7 @@ class TagDictionary:
                 )
 
             with self._connect() as conn:
+                self._sync_custom_tags_from_file_locked(conn, apply_overlay=False)
                 conn.execute("DELETE FROM overridden_base_tags")
                 conn.execute("DELETE FROM tags")
                 conn.execute("DELETE FROM tag_details")
@@ -276,6 +506,12 @@ class TagDictionary:
                 self._apply_custom_tag_overlay(conn)
                 conn.execute("INSERT INTO tags_fts(tags_fts) VALUES ('rebuild')")
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sources_sig', ?)", (signature,))
+                cur_custom_sig = self._custom_file_stat_sig()
+                if cur_custom_sig is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('custom_tags_overlay_sig', ?)",
+                        (f"{cur_custom_sig[0]}:{cur_custom_sig[1]}",),
+                    )
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES ('sources_json', ?)",
                     (json.dumps({k: [str(p) for p in v] for k, v in sources.items()}, ensure_ascii=False),),
@@ -582,6 +818,9 @@ class TagDictionary:
     ) -> List[Dict[str, Any]]:
         if not self._ready:
             self.ensure_built()
+        else:
+            with self._lock, self._connect() as sync_conn:
+                self._sync_custom_tags_from_file_locked(sync_conn, apply_overlay=True)
 
         q_raw = (query or "").strip()
         is_artist_trigger = q_raw.startswith("@")
@@ -798,6 +1037,7 @@ class TagDictionary:
     def list_custom_tags(self, query: str = "", limit: int = 200) -> List[Dict[str, Any]]:
         q = (query or "").strip().lower()
         with self._lock, self._connect() as conn:
+            self._sync_custom_tags_from_file_locked(conn, apply_overlay=self._ready)
             if q:
                 q_under = q.replace(" ", "_")
                 q_space = q.replace("_", " ")
@@ -859,6 +1099,7 @@ class TagDictionary:
         if not self._ready:
             self.ensure_built()
         with self._lock, self._connect() as conn:
+            self._sync_custom_tags_from_file_locked(conn, apply_overlay=True, strict_read=True)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO overridden_base_tags
@@ -882,6 +1123,7 @@ class TagDictionary:
                 (cname, name_spaced, cat, cnt, clean_aliases, clean_zh, now),
             )
             self._apply_custom_tag_overlay(conn, cname)
+            self._write_custom_tags_file_locked(conn, mark_overlay_applied=True)
             row = conn.execute("SELECT * FROM custom_tags WHERE name = ?", (cname,)).fetchone()
             return self._format_custom_row(row)
 
@@ -893,6 +1135,7 @@ class TagDictionary:
         if not self._ready:
             self.ensure_built()
         with self._lock, self._connect() as conn:
+            self._sync_custom_tags_from_file_locked(conn, apply_overlay=True, strict_read=True)
             cur = conn.execute("DELETE FROM custom_tags WHERE name = ?", (cname,))
             if cur.rowcount == 0:
                 return False
@@ -900,6 +1143,7 @@ class TagDictionary:
             conn.execute("INSERT INTO tags SELECT * FROM overridden_base_tags WHERE name = ?", (cname,))
             conn.execute("DELETE FROM overridden_base_tags WHERE name = ?", (cname,))
             conn.execute("INSERT INTO tags_fts(tags_fts) VALUES ('rebuild')")
+            self._write_custom_tags_file_locked(conn, mark_overlay_applied=True)
             return True
 
     def stats(self) -> Dict[str, Any]:
@@ -915,6 +1159,8 @@ class TagDictionary:
                 "custom_tags_count": custom_cnt,
                 "ready": self._ready or cnt > 0,
                 "db_path": str(self.db_path),
+                "tags_dir": str(self.config_manager.tags_dir),
+                "custom_tags_file": str(self.custom_tags_path),
                 "sources": sources,
             }
 

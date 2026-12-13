@@ -8,35 +8,38 @@ venv/
 .env.*
 *.log
 
-# Local runtime state & user data
-data/*.db
-data/*.db-wal
-data/*.db-shm
-data/*.db-journal
-data/config.json
-data/config.*.tmp
-data/attachments/
-data/cache/
-data/comfy_input/
-data/processors/
-data/tags/*
-!data/tags/README.md
-!data/tags/repos/
-data/tags/repos/*
-!data/tags/repos/danbooru-tags-data-zh
-!data/tags/repos/datasets_danbooru_tag_wiki
-data/wildcards/*
-!data/wildcards/README.md
-dev/.dev_data/
-dev/.venv/
+# Unified runtime state, databases, attachments, caches & dev sandbox
+/runtime/
+/dev/.dev_data/
+/dev/.venv/
 *.xcn-session.zip
 *xcn_every_prompt_backup*.json
 
-# Heavy local model binaries & subdirectories (users place or auto-discover locally)
-models/llm/*
-!models/llm/README.md
-models/tagger/*
-!models/tagger/README.md
+# Legacy runtime paths (kept ignored for seamless upgrade from older layouts)
+/data/
+/models/
+
+# User-configurable resources (keep directory READMEs & upstream tag submodules tracked; ignore local user data & binaries)
+resources/skills/*
+!resources/skills/README.md
+resources/wildcards/*
+!resources/wildcards/README.md
+resources/processors/*
+!resources/processors/README.md
+resources/rules/*
+!resources/rules/README.md
+resources/prompts/*
+!resources/prompts/README.md
+resources/tags/*
+!resources/tags/README.md
+!resources/tags/repos/
+resources/tags/repos/*
+!resources/tags/repos/danbooru-tags-data-zh
+!resources/tags/repos/datasets_danbooru_tag_wiki
+resources/models/llm/*
+!resources/models/llm/README.md
+resources/models/tagger/*
+!resources/models/tagger/README.md
 
 # Frontend toolchain & build intermediates (compiled web/ bundle is tracked for ComfyUI)
 frontend/node_modules/

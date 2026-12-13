@@ -1,6 +1,6 @@
 """Atomic Git synchronization and status inspection for upstream tag repositories.
 
-All upstream repositories remain completely unmodified on disk under `data/tags/repos/`:
+All upstream repositories remain completely unmodified on disk under `resources/tags/repos/`:
   1. `danbooru-tags-data-zh`      (MIT — 5-category ZH translations + aliases + notes)
   2. `datasets_danbooru_tag_wiki` (Danbooru Wiki descriptions + Other Names)
   3. `dbr-e621-lists-archive`     (Unlicense — sparse shallow checkout of latest merged EN tag CSV only)
@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .config import ConfigManager, TAGS_DIR, get_config_manager, sniff_tag_csv_kind
+from .config import ConfigManager, get_config_manager, sniff_tag_csv_kind
 
 logger = logging.getLogger(__name__)
 
@@ -326,7 +326,7 @@ def get_upstream_repos_status(
 ) -> Dict[str, Any]:
     """Inspect local upstream tag repositories without making any network requests."""
     cm = config_manager or get_config_manager()
-    root = Path(repos_dir) if repos_dir else (TAGS_DIR / "repos")
+    root = Path(repos_dir) if repos_dir else cm.tag_repos_dir
     sources = cm.get_tag_csv_sources()
     all_active = [p for group in ("main", "rich", "wiki", "translations") for p in sources.get(group, [])]
 
@@ -408,7 +408,7 @@ def sync_upstream_tag_repos(
 
     t_start = time.perf_counter()
     cm = config_manager or get_config_manager()
-    root = Path(repos_dir) if repos_dir else (TAGS_DIR / "repos")
+    root = Path(repos_dir) if repos_dir else cm.tag_repos_dir
     root.mkdir(parents=True, exist_ok=True)
     active_specs = [s for s in specs if include_dbr or not s.sparse]
     snapshots: List[_RepoSnapshot] = []

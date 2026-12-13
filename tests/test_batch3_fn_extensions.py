@@ -57,7 +57,7 @@ def shim_app(tmp_path, monkeypatch):
 @pytest.fixture
 def local_processors(tmp_path):
     directory = tmp_path / "data" / "processors"
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, exist_ok=True)
     scripts = {
         "uppercase.py": """
             PROCESSOR_SPEC = {"display_name": "Uppercase"}
