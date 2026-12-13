@@ -76,7 +76,12 @@ export function TagsTab({ active, portalContainer, onInsertTag, config, onConfig
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
   const [insertExpression, setInsertExpression] = useState(true);
-  const [stats, setStats] = useState<{ total: number; translated: number } | null>(null);
+  const [stats, setStats] = useState<{
+    total: number;
+    translated: number;
+    tagsDir?: string;
+    customTagsFile?: string;
+  } | null>(null);
   const [tags, setTags] = useState<TagSearchItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
@@ -115,6 +120,8 @@ export function TagsTab({ active, portalContainer, onInsertTag, config, onConfig
           setStats({
             total: Number(tags?.total_tags ?? 0),
             translated: Number(tags?.translated_tags ?? 0),
+            tagsDir: typeof tags?.tags_dir === "string" ? tags.tags_dir : undefined,
+            customTagsFile: typeof tags?.custom_tags_file === "string" ? tags.custom_tags_file : undefined,
           });
         }
       })
@@ -289,11 +296,18 @@ export function TagsTab({ active, portalContainer, onInsertTag, config, onConfig
     <div className="flex min-w-0 flex-col gap-3 text-foreground">
       <section className="grid gap-3 rounded-xl border border-border bg-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p role="status" className="m-0 text-xs text-muted-foreground tabular-nums">
-            {stats
-              ? "索引包含 " + stats.total.toLocaleString() + " 条标签，其中 " + stats.translated.toLocaleString() + " 条有中文翻译"
-              : statsError ? "索引统计暂不可用" : "正在加载索引统计…"}
-          </p>
+          <div className="grid min-w-0 gap-1">
+            <p role="status" className="m-0 text-xs text-muted-foreground tabular-nums">
+              {stats
+                ? "索引包含 " + stats.total.toLocaleString() + " 条标签，其中 " + stats.translated.toLocaleString() + " 条有中文翻译"
+                : statsError ? "索引统计暂不可用" : "正在加载索引统计…"}
+            </p>
+            <p className="m-0 min-w-0 text-[11px] text-muted-foreground">
+              词典目录 <code className="break-all font-mono text-foreground">{stats?.tagsDir || "resources/tags/"}</code>
+              {" · "}
+              自定义标签 <code className="break-all font-mono text-foreground">{stats?.customTagsFile || "resources/tags/custom_tags.csv"}</code>
+            </p>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"

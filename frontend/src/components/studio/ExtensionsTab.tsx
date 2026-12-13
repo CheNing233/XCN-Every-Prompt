@@ -112,6 +112,7 @@ function normalizeRule(rule: RuleEntry) {
 
 function RuleSetsEditor({ active, portalContainer, onConfigSaved }: RuleSetsEditorProps) {
   const [ruleSets, setRuleSets] = useState<RuleSetItem[]>([]);
+  const [rulesDir, setRulesDir] = useState("resources/rules/");
   const [selectedId, setSelectedId] = useState<number>();
   const [draft, setDraft] = useState<RuleSetItem | null>(null);
   const [revision, setRevision] = useState(0);
@@ -129,8 +130,11 @@ function RuleSetsEditor({ active, portalContainer, onConfigSaved }: RuleSetsEdit
     setLoading(true);
     setLoadError("");
     void xcnApi.listRules()
-      .then(({ items }) => {
-        if (!ignore) setRuleSets(items ?? []);
+      .then(({ items, rules_dir }) => {
+        if (!ignore) {
+          setRuleSets(items ?? []);
+          if (rules_dir) setRulesDir(rules_dir);
+        }
       })
       .catch((error: unknown) => {
         if (!ignore) setLoadError(errorMessage(error));
@@ -222,6 +226,12 @@ function RuleSetsEditor({ active, portalContainer, onConfigSaved }: RuleSetsEdit
 
   return (
     <>
+      <div className={cn(PANEL_CLASS, "mb-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-muted-foreground")}>
+        <p className="m-0 min-w-0">
+          本地规则目录 <code className="break-all font-mono text-foreground">{rulesDir}</code>
+        </p>
+        <span>每个规则集对应一个独立 <code>.json</code> 文件，支持双向实时同步</span>
+      </div>
       <form onSubmit={saveRuleSet} className={cn(PANEL_CLASS, "grid gap-3 p-3 sm:p-4")} aria-busy={loading || pending !== null}>
         <div className="flex flex-wrap items-end justify-between gap-2 border-b border-border pb-3">
           <div className={cn(FIELD_CLASS, "max-w-full")}>
@@ -379,7 +389,7 @@ const FN_GROUPS = [
   ["rule_set", "清洗规则工具"],
   ["python_file", "本地脚本工具"],
 ] as const;
-const DEFAULT_PROCESSORS_DIR = "data/processors/";
+const DEFAULT_PROCESSORS_DIR = "resources/processors/";
 const TEXT_FN_CONTRACT = {
   badge_protocol: "FN",
   text_input: "required",

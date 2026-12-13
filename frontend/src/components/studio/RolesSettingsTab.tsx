@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, Copy, Eye, ImagePlus, Plus, RefreshCw, Save, ScanSearch, Star, Trash2, X, Zap } from "lucide-react";
+import { ChevronDown, Copy, Cpu, Eye, HardDrive, ImagePlus, Plus, RefreshCw, Save, ScanSearch, Trash2, X, Zap } from "lucide-react";
 
 import { buildMcpStdioConfig, copyExternalAccessText, getMcpRoleToken } from "@/components/node/ExternalAccessPopover";
 import { Badge } from "@/components/ui/badge";
@@ -14,9 +14,11 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   xcnApi,
   type ConfigResponse,
+  type LifecycleStatus,
   type LlmModelInfo,
   type LlmProfile,
   type McpRoleConfig,
+  type PluginDirectoriesSummary,
   type ProcessorSpecInfo,
   type TaggerModelInfo,
   type TaggerRoleConfig,
@@ -32,6 +34,7 @@ export interface RolesSettingsTabProps {
   portalContainer?: HTMLElement | null;
   config: XcnConfig | null;
   onConfigSaved: () => Promise<void> | void;
+  onLifecycleUpdate?: (lifecycle: LifecycleStatus) => void;
   hideSkillsSubTab?: boolean;
 }
 
@@ -87,8 +90,8 @@ const IMAGE_POLICIES: readonly Option<ImageCardinality>[] = [
   ["strict_one", "限定单图"],
 ];
 const FALLBACK_POLICIES = [
-  ["fail_fast", "立即中止"],
   ["fallback_to_cache", "使用上次缓存"],
+  ["fail_fast", "立即中止"],
 ] as const;
 const ROLE_FALLBACK_POLICIES = [["inherit", "继承全局"], ...FALLBACK_POLICIES] as const;
 const SCAN_PATHS = [["extra_llm_dirs", "额外 LLM 目录"], ["extra_tagger_dirs", "额外 WD14 目录"]] as const;
@@ -100,6 +103,12 @@ const MCP_PERMISSIONS = [
   ["allow_remote", "允许局域网访问"],
 ] as const;
 
+const MMAP_MODES = [
+  ["auto", "自动（运存热态启用 mmap，冷盘按需回退）"],
+  ["true", "始终启用 mmap"],
+  ["false", "禁用 mmap（顺序直读进显存）"],
+] as const;
+
 const LLM_DEFAULTS = {
   enabled: true,
   n_ctx: 4096,
@@ -107,7 +116,13 @@ const LLM_DEFAULTS = {
   temperature: 0.75,
   max_tokens: 512,
   strip_thinking: true,
-  auto_unload: true,
+  system_prompt: "",
+  auto_unload: false,
+  use_mmap: "auto" as const,
+  flash_attn: true,
+  n_batch: 2048,
+  n_threads: 0,
+  preload_to_ram: true,
 };
 const TAGGER_DEFAULTS = {
   enabled: true,
@@ -127,13 +142,13 @@ const EXTERNAL_DEFAULTS: ExternalAccess = {
   allow_run: false,
   allow_unauthenticated_loopback: true,
 };
-const REPLAY_DEFAULTS: ReplayOptions = { default_fallback_policy: "fail_fast", max_images: 8, default_max_retries: 0 };
+const REPLAY_DEFAULTS: ReplayOptions = { default_fallback_policy: "fallback_to_cache", max_images: 8, default_max_retries: 0 };
 
 type LlmPreset = Pick<LlmProfile, "name" | "provider"> & Partial<LlmProfile>;
 const LLM_PRESETS: readonly LlmPreset[] = [
-  { name: "Local GGUF（独立子进程）", provider: "llama_cpp_subprocess", n_ctx: 4096, n_gpu_layers: -1 },
-  { name: "Local GGUF（同进程快启）", provider: "llama_cpp_inprocess", auto_unload: true },
-  { name: "ToriiGate 单轮反推", provider: "llama_cpp_subprocess", context_policy: "single_turn", image_cardinality: "take_first" },
+  { name: "Local GGUF（独立子进程 · 常驻快启）", provider: "llama_cpp_subprocess", n_ctx: 4096, n_gpu_layers: -1, auto_unload: false },
+  { name: "Local GGUF（同进程缓存）", provider: "llama_cpp_inprocess", auto_unload: false },
+  { name: "ToriiGate 单轮反推", provider: "llama_cpp_subprocess", context_policy: "single_turn", image_cardinality: "take_first", auto_unload: false },
   { name: "LM Studio 本地服务", provider: "openai_api", base_url: "http://127.0.0.1:1234/v1", post_unload_hook: "lms_unload_all" },
   { name: "Ollama 本地服务", provider: "openai_api", base_url: "http://127.0.0.1:11434/v1", post_unload_hook: "ollama_keep_alive_0" },
   { name: "OpenAI 兼容 API", provider: "openai_api", post_unload_hook: "none" },
@@ -145,13 +160,11 @@ type RoleSummary = {
   protocol: BadgeProtocol;
   vision?: boolean;
   singleTurn?: boolean;
-  isDefault?: boolean;
   disabled?: boolean;
 };
 type FnEntry = { id: string; name: string; source: string; spec?: ProcessorSpecInfo; error?: string };
 type RoleEntry = RoleSummary & (
   | { kind: "llm"; index: number; profile: LlmProfile }
-  | { kind: "tagger-default"; settings: GlobalTagger }
   | { kind: "tagger"; index: number; settings: TaggerRoleConfig }
   | { kind: "fn"; entry: FnEntry }
   | { kind: "mcp"; role: McpRoleConfig }
@@ -271,7 +284,6 @@ function RoleBadges({ role, compact = false }: { role: RoleSummary; compact?: bo
       <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">{role.protocol}</Badge>
       {role.vision && <Badge variant="outline" className="px-1.5 py-0 text-[10px]"><Eye aria-hidden="true" className="size-2.5" /> 视觉</Badge>}
       {!compact && role.singleTurn && <Badge variant="outline" className="px-1.5 py-0 text-[10px]">单轮</Badge>}
-      {role.isDefault && <Badge variant="warning" className="px-1.5 py-0 text-[10px]"><Star aria-hidden="true" className="size-2.5 text-warning" /> 默认</Badge>}
       {role.disabled && <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">已停用</Badge>}
     </div>
   );
@@ -371,21 +383,24 @@ function mergeFnMetadata(response: ConfigResponse, previous: ConfigResponse | nu
 }
 
 function LlmRoleEditor({
-  profile, models, isDefault, canDelete, disabled, testing, canTest, onChange, onDefault, onDelete, onTest, portalContainer,
+  profile, models, disabled, testing, canTest, onChange, onDelete, onTest, onPreload, portalContainer,
 }: PortalProps & {
   profile: LlmProfile;
   models: LlmModelInfo[];
-  isDefault: boolean;
-  canDelete: boolean;
   disabled: boolean;
   testing: boolean;
   canTest: boolean;
   onChange: (patch: Partial<LlmProfile>) => void;
-  onDefault: () => void;
   onDelete: () => void;
   onTest: () => void;
+  onPreload?: (target: "ram" | "vram") => void;
 }) {
+  const sysPromptId = useId();
+  const sysHintId = useId();
   const provider = profile.provider || "llama_cpp_subprocess";
+  const isGguf = provider === "llama_cpp_subprocess" || provider === "llama_cpp_inprocess";
+  const isLocal = isGguf || provider === "transformers_local";
+  const mmapValue = profile.use_mmap === true ? "true" : profile.use_mmap === false ? "false" : "auto";
   const localChoices: Option[] = [[AUTO, "自动选择本地模型"]];
   const seenPaths = new Set<string>();
   for (const model of models) {
@@ -412,13 +427,39 @@ function LlmRoleEditor({
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <SettingsSwitch label="启用角色" checked={profile.enabled !== false} onChange={(enabled) => onChange({ enabled })} />
-          <Button size="sm" className={ACTION_CLASS} disabled={disabled || isDefault || profile.enabled === false || !profile.id?.trim()} onClick={onDefault}>
-            <Star aria-hidden="true" className="size-3.5" /> 设为默认
-          </Button>
         </div>
       </div>
+      <section className="grid min-w-0 gap-2 border-t border-border pt-3">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={sysPromptId} className="text-xs font-semibold text-foreground">
+            系统提示词（可选）
+          </label>
+          {Boolean(profile.system_prompt?.trim()) && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onChange({ system_prompt: "" })}
+            >
+              清空
+            </Button>
+          )}
+        </div>
+        <p id={sysHintId} className="m-0 text-[11px] text-muted-foreground">
+          留空时不注入任何系统提示词；仅在填写此处或显式使用 {"{{ skill(...) }}"} 时生效。
+        </p>
+        <Textarea
+          id={sysPromptId}
+          aria-describedby={sysHintId}
+          rows={3}
+          value={profile.system_prompt ?? ""}
+          placeholder="留空 = 不发送 system prompt（推荐用于自由对话与通用推理）"
+          className="resize-y text-xs"
+          onChange={(event) => onChange({ system_prompt: event.currentTarget.value })}
+        />
+      </section>
       <section className="grid min-w-0 gap-3 border-t border-border pt-3">
-        <h3 className="m-0 text-xs font-semibold">推理参数</h3>
+        <h3 className="m-0 text-xs font-semibold">推理参数与三级缓存</h3>
         <SettingsSelect label="Provider" value={provider} choices={PROVIDERS} disabled={disabled || testing}
           portalContainer={portalContainer} onValueChange={(value) => onChange({ provider: value })} />
         {provider === "openai_api" ? (
@@ -459,9 +500,66 @@ function LlmRoleEditor({
               <SettingsNumber label="上下文长度 n_ctx" value={profile.n_ctx} placeholder="4096" onChange={(n_ctx) => onChange({ n_ctx })} />
               <SettingsNumber label="GPU 层数 n_gpu_layers（-1 = 全部）" value={profile.n_gpu_layers}
                 placeholder="-1" onChange={(n_gpu_layers) => onChange({ n_gpu_layers })} />
+              <SettingsNumber
+                label="显存热驻留时长（秒，留空继承全局，0 = 即时卸载）"
+                value={profile.keep_alive_sec}
+                placeholder="继承全局"
+                min={0}
+                max={3600}
+                onChange={(keep_alive_sec) => onChange({ keep_alive_sec: keep_alive_sec ?? null })}
+              />
+              {isGguf && (
+                <SettingsSelect
+                  label="权重加载方式（mmap）"
+                  value={mmapValue}
+                  choices={MMAP_MODES}
+                  disabled={disabled || testing}
+                  portalContainer={portalContainer}
+                  onValueChange={(value) =>
+                    onChange({ use_mmap: value === "true" ? true : value === "false" ? false : "auto" })
+                  }
+                />
+              )}
+              {isGguf && (
+                <SettingsNumber
+                  label="Prompt 批大小 n_batch"
+                  value={profile.n_batch}
+                  placeholder="2048"
+                  min={64}
+                  max={8192}
+                  onChange={(n_batch) => onChange({ n_batch })}
+                />
+              )}
+              {isGguf && (
+                <SettingsNumber
+                  label="CPU 线程数 n_threads（0 = 自动物理核）"
+                  value={profile.n_threads}
+                  placeholder="0"
+                  min={0}
+                  max={128}
+                  onChange={(n_threads) => onChange({ n_threads })}
+                />
+              )}
             </div>
-            <SettingsSwitch label="用完自动卸载模型" checked={profile.auto_unload !== false}
-              onChange={(auto_unload) => onChange({ auto_unload })} />
+            <div className="flex flex-wrap gap-x-5 gap-y-1">
+              <SettingsSwitch
+                label="冷启动前预热权重至运存页缓存 (L1)"
+                checked={profile.preload_to_ram !== false}
+                onChange={(preload_to_ram) => onChange({ preload_to_ram })}
+              />
+              {isGguf && (
+                <SettingsSwitch
+                  label="启用 Flash Attention 加速"
+                  checked={profile.flash_attn !== false}
+                  onChange={(flash_attn) => onChange({ flash_attn })}
+                />
+              )}
+              <SettingsSwitch
+                label="每次生成后立即释放显存（禁用连聊热驻留）"
+                checked={Boolean(profile.auto_unload)}
+                onChange={(auto_unload) => onChange({ auto_unload })}
+              />
+            </div>
           </>
         )}
         <div className={GRID_CLASS}>
@@ -493,10 +591,20 @@ function LlmRoleEditor({
       </section>
       <div className="flex flex-wrap gap-2 border-t border-border pt-3">
         <Button className={ACTION_CLASS} onClick={onTest} disabled={!canTest}>
-          <Zap aria-hidden="true" className="size-3.5" /> {testing ? "检测中…" : "测试可用"}
+          <Zap aria-hidden="true" className="size-3.5" /> {testing ? "执行中…" : "测试可用"}
         </Button>
+        {isLocal && onPreload && (
+          <>
+            <Button variant="outline" onClick={() => onPreload("ram")} disabled={!canTest} title="将模型权重预读入系统运存页缓存（0 MB 显存占用），显著加快后续换入显存速度">
+              <HardDrive aria-hidden="true" className="size-3.5" /> 预热到运存 (L1)
+            </Button>
+            <Button variant="outline" onClick={() => onPreload("vram")} disabled={!canTest} title="立即加载并常驻显存（首轮 0ms 响应；空闲超时或 ComfyUI 出图前自动归还显存）">
+              <Cpu aria-hidden="true" className="size-3.5" /> 载入显存 (L2)
+            </Button>
+          </>
+        )}
         <Button variant="destructive" className={DELETE_ACTION_CLASS}
-          disabled={!canDelete || testing} title={canDelete ? undefined : "至少保留一个语言模型角色"} onClick={onDelete}>
+          disabled={disabled || testing} onClick={onDelete}>
           <Trash2 aria-hidden="true" className="size-3.5" /> 删除角色
         </Button>
       </div>
@@ -528,7 +636,7 @@ function TaggerRoleEditor({
       <div className={GRID_CLASS}>
         <label className={FIELD_CLASS}>
           显示名称
-          <Input value={settings.name ?? ""} placeholder="默认图片反推"
+          <Input value={settings.name ?? ""} placeholder="WD14 图片反推"
             onChange={(event) => onChange({ name: event.currentTarget.value })} />
         </label>
         <label className={FIELD_CLASS}>
@@ -739,9 +847,10 @@ function McpRoleEditor({ role, pending, disabled, onChange, onSave, onRotate, on
 }
 
 function RuntimeSettings({
-  settings, patch, pathDrafts, onPathChange, disabled, pending, onRegenerateToken, onCopyToken, portalContainer,
+  settings, directories, patch, pathDrafts, onPathChange, disabled, pending, onRegenerateToken, onCopyToken, onCopyDirectory, portalContainer,
 }: PortalProps & {
-  settings: Pick<SettingsSections, "paths" | "replay" | "roles" | "vram"> & { externalAccess: ExternalAccess };
+  settings: Pick<SettingsSections, "paths" | "replay" | "vram"> & { externalAccess: ExternalAccess };
+  directories?: PluginDirectoriesSummary;
   patch: PatchSection;
   pathDrafts: PathDrafts;
   onPathChange: (key: keyof PathDrafts, value: string) => void;
@@ -749,21 +858,65 @@ function RuntimeSettings({
   pending: PendingAction | null;
   onRegenerateToken: () => void;
   onCopyToken: () => void;
+  onCopyDirectory: (path: string, label: string) => void;
 }) {
-  const { vram, roles, replay, paths, externalAccess } = settings;
+  const { vram, replay, paths, externalAccess } = settings;
   const token = externalAccess.bearer_token;
+  const resDirs = directories?.resources;
+  const runDirs = directories?.runtime;
+  const resourceEntries: ReadonlyArray<readonly [string, string]> = [
+    ["指令模板 (Skills)", resDirs?.skills || "resources/skills/"],
+    ["随机词表 (Wildcards)", resDirs?.wildcards || "resources/wildcards/"],
+    ["标签词典 (Tags)", resDirs?.tags || "resources/tags/"],
+    ["自定义标签 CSV", resDirs?.custom_tags_file || "resources/tags/custom_tags.csv"],
+    ["本地 LLM 模型", resDirs?.llm_models || "resources/models/llm/"],
+    ["WD14 反推模型", resDirs?.tagger_models || "resources/models/tagger/"],
+    ["Python 文本工具", resDirs?.processors || "resources/processors/"],
+    ["清洗规则集 (Rules)", resDirs?.rules || "resources/rules/"],
+    ["提示词库 (Prompts)", resDirs?.prompts || "resources/prompts/"],
+  ];
+  const runtimeEntries: ReadonlyArray<readonly [string, string]> = [
+    ["运行配置文件", runDirs?.config_file || "runtime/config.json"],
+    ["主数据库 (会话/历史)", runDirs?.db_file || "runtime/db/every_prompt.db"],
+    ["会话图片附件", runDirs?.attachments || "runtime/attachments/"],
+    ["词典索引缓存 (可删重建)", runDirs?.tag_index_db || "runtime/cache/tag_index.db"],
+    ["词表偏移缓存 (可删重建)", runDirs?.wildcard_index || "runtime/cache/wildcard_idx/"],
+  ];
   return (
     <fieldset disabled={disabled} className="grid min-w-0 gap-3">
-      <SettingsBlock title="显存与模型选择">
+      <SettingsBlock title="显存与三级缓存调度（L0 / L1 运存 / L2 显存）">
         <div className={GRID_CLASS}>
-          <SettingsSwitch label="加载模型前释放 ComfyUI 显存" checked={vram.free_comfy_vram_before_load !== false}
+          <SettingsNumber
+            label="默认显存热驻留时长（秒，0 = 用完立即释放）"
+            value={vram.keep_alive_sec ?? 300}
+            placeholder="300"
+            min={0}
+            max={3600}
+            onChange={(keep_alive_sec) => patch("vram", { keep_alive_sec: keep_alive_sec ?? 300 })}
+          />
+          <SettingsNumber
+            label="运存安全预留底线（GB，保护 ComfyUI）"
+            value={vram.ram_reserve_gb ?? 6.0}
+            placeholder="6.0"
+            step={0.5}
+            min={1}
+            max={64}
+            onChange={(ram_reserve_gb) => patch("vram", { ram_reserve_gb: ram_reserve_gb ?? 6.0 })}
+          />
+          <SettingsSwitch
+            label="冷启动前预热权重至运存页缓存 (L1)"
+            checked={vram.preload_to_ram !== false}
+            onChange={(preload_to_ram) => patch("vram", { preload_to_ram })}
+          />
+          <SettingsSwitch
+            label="ComfyUI 出图前自动归还显存（保留运存预热）"
+            checked={vram.unload_before_comfy_queue !== false}
+            onChange={(unload_before_comfy_queue) => patch("vram", { unload_before_comfy_queue })}
+          />
+          <SettingsSwitch label="加载本地模型前释放 ComfyUI 显存" checked={vram.free_comfy_vram_before_load !== false}
             onChange={(free_comfy_vram_before_load) => patch("vram", { free_comfy_vram_before_load })} />
-          <SettingsSwitch label="多角色依次卸载显存" checked={vram.strict_serial_unload !== false}
+          <SettingsSwitch label="多角色严格串行隔离（同时仅占 1 个本地模型）" checked={vram.strict_serial_unload !== false}
             onChange={(strict_serial_unload) => patch("vram", { strict_serial_unload })} />
-        </div>
-        <div className="border-t border-border pt-2">
-          <SettingsSwitch label="允许直接选用未添加的本地模型" checked={roles.allow_unmanaged_local_models !== false}
-            onChange={(allow_unmanaged_local_models) => patch("roles", { allow_unmanaged_local_models })} />
         </div>
       </SettingsBlock>
       <SettingsBlock title="默认重算与重试设置">
@@ -777,7 +930,57 @@ function RuntimeSettings({
             onChange={(value) => patch("replay", { default_max_retries: value ?? REPLAY_DEFAULTS.default_max_retries })} />
         </div>
       </SettingsBlock>
-      <SettingsBlock title="本地模型扫描目录">
+      <SettingsBlock title="插件专属目录总览（resources / runtime）">
+        <p className="m-0 text-xs text-muted-foreground">
+          所有可配置资源统一收口在 <code>resources/</code> 同级目录下，所有运行时状态与可重建缓存统一收口在 <code>runtime/</code>，插件启动时自动创建。
+        </p>
+        <dl className="m-0 grid min-w-0 gap-2 text-xs sm:grid-cols-2">
+          {resourceEntries.map(([label, dirPath]) => (
+            <div key={label} className="grid min-w-0 gap-1 rounded-md border border-border/80 bg-secondary/40 px-2.5 py-2">
+              <dt className="text-[11px] font-medium text-muted-foreground">{label}</dt>
+              <dd className="m-0 flex min-w-0 items-center justify-between gap-1.5">
+                <code className="min-w-0 truncate font-mono text-[11px] text-foreground" title={dirPath}>{dirPath}</code>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-6 shrink-0"
+                  aria-label={`复制${label}路径`}
+                  onClick={() => onCopyDirectory(dirPath, label)}
+                >
+                  <Copy aria-hidden="true" className="size-3" />
+                </Button>
+              </dd>
+            </div>
+          ))}
+        </dl>
+        <details className="rounded-lg border border-border/80 bg-secondary/35 px-3">
+          <summary className="cursor-pointer py-2 text-xs font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            运行时目录与缓存路径（runtime/）
+          </summary>
+          <dl className="m-0 grid min-w-0 gap-2 pb-3 text-xs sm:grid-cols-2">
+            {runtimeEntries.map(([label, dirPath]) => (
+              <div key={label} className="grid min-w-0 gap-1 rounded-md border border-border/70 bg-background/60 px-2.5 py-1.5">
+                <dt className="text-[11px] text-muted-foreground">{label}</dt>
+                <dd className="m-0 flex min-w-0 items-center justify-between gap-1.5">
+                  <code className="min-w-0 truncate font-mono text-[11px] text-foreground" title={dirPath}>{dirPath}</code>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="size-6 shrink-0"
+                    aria-label={`复制${label}路径`}
+                    onClick={() => onCopyDirectory(dirPath, label)}
+                  >
+                    <Copy aria-hidden="true" className="size-3" />
+                  </Button>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      </SettingsBlock>
+      <SettingsBlock title="额外本地模型扫描目录">
         <div className={GRID_CLASS}>
           {SCAN_PATHS.map(([key, label]) => (
             <label className={FIELD_CLASS} key={key}>
@@ -962,7 +1165,7 @@ async function quickTag(file: File, settings: GlobalTagger) {
   }
 }
 
-export function RolesSettingsTab({ active, portalContainer, config, onConfigSaved, hideSkillsSubTab }: RolesSettingsTabProps) {
+export function RolesSettingsTab({ active, portalContainer, config, onConfigSaved, onLifecycleUpdate, hideSkillsSubTab }: RolesSettingsTabProps) {
   const [section, setSection] = useState<SettingsSection>("roles");
   const [data, setData] = useState<ConfigResponse | null>(null);
   const [edits, setEdits] = useState<SettingsPatch>({});
@@ -1031,10 +1234,10 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
 
   const tab = hideSkillsSubTab && section === "skills" ? "roles" : section;
   const llm = { ...base.llm, ...edits.llm };
-  const profiles = llm.profiles;
+  const profiles = llm.profiles ?? [];
   const tagger: GlobalTagger = { ...base.tagger, ...edits.tagger };
   const taggerRoles = tagger.roles ?? [];
-  const roles: RoleOptions = { allow_unmanaged_local_models: true, disabled_fn_ids: [], ...base.roles, ...edits.roles };
+  const roles: RoleOptions = { allow_unmanaged_local_models: false, disabled_fn_ids: [], ...base.roles, ...edits.roles };
   const paths = { ...base.paths, ...edits.paths };
   const vram = { ...base.vram, ...edits.vram };
   const replay = { ...REPLAY_DEFAULTS, ...base.replay, ...edits.replay };
@@ -1042,7 +1245,6 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
   const mcpRoles = mcpItems ?? externalAccess.mcp_roles ?? [];
   const llmModels = data?.llm_models ?? [];
   const taggerModels = data?.tagger_models ?? [];
-  const defaultProfileIndex = profiles.findIndex((profile) => profile.id === llm.default_profile);
   const busy = pending !== null || loading;
   const actionLocked = busy || Boolean(testingKey);
   const dirty = Object.keys(edits).length > 0 || Object.keys(pathDrafts).length > 0;
@@ -1058,25 +1260,19 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
 
   function editProfile(index: number, patch: Partial<LlmProfile>) {
     const nextProfiles = profiles.map((profile, position) => position === index ? { ...profile, ...patch } : profile);
-    const defaultId = index === defaultProfileIndex
-      ? (patch.enabled === false ? nextProfiles.find((profile) => profile.enabled !== false)?.id : patch.id)
-      : undefined;
-    patchSection("llm", defaultId === undefined ? { profiles: nextProfiles } : { profiles: nextProfiles, default_profile: defaultId });
+    patchSection("llm", { profiles: nextProfiles, default_profile: "" });
   }
 
   function deleteProfile(index: number) {
-    if (profiles.length <= 1) return;
     const remaining = profiles.filter((_, position) => position !== index);
-    const nextDefault = remaining.find((profile) => profile.id === llm.default_profile && profile.enabled !== false)
-      ?? remaining.find((profile) => profile.enabled !== false) ?? remaining[0];
-    patchSection("llm", { profiles: remaining, default_profile: nextDefault.id });
-    setSelectedKey(`llm:${remaining.indexOf(nextDefault)}`);
+    patchSection("llm", { profiles: remaining, default_profile: "" });
+    setSelectedKey(remaining.length > 0 ? `llm:${Math.min(index, remaining.length - 1)}` : "");
   }
 
   function addProfile(preset: LlmPreset) {
     const id = newRoleId("llm", profiles);
     const role: LlmProfile = { ...LLM_DEFAULTS, ...preset, id };
-    patchSection("llm", { profiles: [...profiles, role], default_profile: llm.default_profile || id });
+    patchSection("llm", { profiles: [...profiles, role], default_profile: "" });
     setSelectedKey(`llm:${profiles.length}`);
   }
 
@@ -1133,7 +1329,7 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
     }
     const patch: SettingsPatch = { ...edits };
     if (edits.llm?.profiles) {
-      patch.llm = { ...edits.llm, default_profile: llm.default_profile?.trim() || profileIds[0], profiles: profiles.map((profile, index) => ({
+      patch.llm = { ...edits.llm, default_profile: "", profiles: profiles.map((profile, index) => ({
         ...profile, id: profileIds[index],
       })) };
     }
@@ -1183,19 +1379,15 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
           profile.mmproj_path || profile.supports_vision || llmModels.some((model) =>
             modelPathKey(model.path) === modelPathKey(profile.model_path) && (model.mmproj_path || model.supports_vision)),
         ),
-        singleTurn: profileContext(profile) === "single_turn", isDefault: index === defaultProfileIndex, disabled: profile.enabled === false,
+        singleTurn: profileContext(profile) === "single_turn", disabled: profile.enabled === false,
       })),
     },
     {
       label: "图片反推",
-      entries: [{
-        kind: "tagger-default", key: "tagger:default", name: tagger.name?.trim() || "默认图片反推", settings: tagger,
-        protocol: taggerProtocol(tagger.model || taggerModels[0]?.name || "", taggerModels), vision: true, singleTurn: true,
-        isDefault: true, disabled: tagger.enabled === false,
-      }, ...taggerRoles.map((role, index): RoleEntry => ({
+      entries: taggerRoles.map((role, index): RoleEntry => ({
         kind: "tagger", key: `tagger:role:${index}`, index, name: role.name.trim() || role.id || "未命名反推角色", settings: role,
         protocol: taggerProtocol(role.model, taggerModels), vision: true, singleTurn: true, disabled: role.enabled === false,
-      }))],
+      })),
     },
     {
       label: "文本工具",
@@ -1213,8 +1405,8 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
       }),
     },
   ];
-  const selected = groups.flatMap((group) => group.entries).find((entry) => entry.key === selectedKey)
-    ?? groups[0].entries[defaultProfileIndex] ?? groups[0].entries[0] ?? groups[1].entries[0];
+  const allEntries = groups.flatMap((group) => group.entries);
+  const selected = allEntries.find((entry) => entry.key === selectedKey) ?? allEntries[0] ?? null;
 
   const discovery: DiscoveryItem[] = [
     ...llmModels.filter((model) => model.path && !model.is_embedding && !managedPaths.has(modelPathKey(model.path))).map((model): DiscoveryItem => {
@@ -1241,65 +1433,71 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
     })),
   ];
 
-  const testing = testingKey === selected.key;
+  const testing = Boolean(selected && testingKey === selected.key);
   const canTest = !actionLocked;
-  let editor: ReactNode;
-  switch (selected.kind) {
-    case "llm": {
-      const { index, profile } = selected;
-      editor = <LlmRoleEditor key={selected.key} profile={profile} models={llmModels} portalContainer={portalContainer}
-        isDefault={index === defaultProfileIndex} canDelete={profiles.length > 1} disabled={busy}
-        canTest={canTest} testing={testing}
-        onChange={(patch) => editProfile(index, patch)}
-        onDefault={() => patchSection("llm", { default_profile: profile.id })}
-        onDelete={() => deleteProfile(index)}
-        onTest={() => void runTrial(selected.key, async () => {
-          const result = await xcnApi.testLlmProfile(profile);
-          return typeof result.message === "string" && result.message ? result.message : "连接测试通过";
-        })} />;
-      break;
-    }
-    case "tagger":
-    case "tagger-default": {
-      const index = selected.kind === "tagger" ? selected.index : null;
-      editor = <TaggerRoleEditor key={selected.key} settings={selected.settings}
-        roleId={selected.kind === "tagger" ? selected.settings.id : "tagger"} models={taggerModels} portalContainer={portalContainer}
-        disabled={busy} canTest={canTest} testing={testing}
-        onChange={(patch) => index === null ? patchSection("tagger", patch) : editTagger(index, patch)}
-        onIdChange={index === null ? undefined : (id) => editTagger(index, { id })}
-        onDelete={index === null ? undefined : () => {
-          patchSection("tagger", { roles: taggerRoles.filter((_, position) => index !== position) });
-          setSelectedKey("tagger:default");
-        }}
-        onTest={(file) => void runTrial(selected.key, () => quickTag(file, { ...tagger, ...selected.settings }))} />;
-      break;
-    }
-    case "fn":
-      editor = <FnRoleEditor key={selected.key} entry={selected.entry} enabled={!selected.disabled} disabled={busy}
-        canTest={canTest} testing={testing} onEnabledChange={(enabled) => toggleFn(selected.entry.id, enabled)}
-        onTest={(sample) => void runTrial(selected.key, async () => {
-          const result = await xcnApi.testFnProcessor({ fn_id: selected.entry.id, text: sample });
-          return (result.output_text ?? result.result ?? result.text) || "（无文本输出）";
-        })} />;
-      break;
-    case "mcp": {
-      const { role } = selected;
-      editor = <McpRoleEditor key={selected.key} role={role} pending={pending} disabled={actionLocked}
-        onChange={(patch) => {
-          setMcpEdits((previous) => ({ ...previous, [role.id]: { ...previous[role.id], ...patch } }));
-          setNotice(null);
-        }}
-        onSave={() => void persist("mcp-save", "MCP 角色已保存", async () => {
-          const result = await xcnApi.updateMcpRole(role.id, mcpEdits[role.id] ?? {});
-          setMcpItems(result.items);
-          clearMcpEdits(role.id);
-        })}
-        onRotate={() => void persist("mcp-rotate", "MCP 密钥已轮换", async () => {
-          const result = await xcnApi.rotateMcpRoleSecret(role.id);
-          setMcpItems(result.items);
-        })}
-        onDelete={() => setDeleteTarget(role)} />;
-      break;
+  let editor: ReactNode = null;
+  if (selected) {
+    switch (selected.kind) {
+      case "llm": {
+        const { index, profile } = selected;
+        editor = <LlmRoleEditor key={selected.key} profile={profile} models={llmModels} portalContainer={portalContainer}
+          disabled={busy}
+          canTest={canTest} testing={testing}
+          onChange={(patch) => editProfile(index, patch)}
+          onDelete={() => deleteProfile(index)}
+          onTest={() => void runTrial(selected.key, async () => {
+            const result = await xcnApi.testLlmProfile(profile);
+            return typeof result.message === "string" && result.message ? result.message : "连接测试通过";
+          })}
+          onPreload={(target) => void runTrial(selected.key, async () => {
+            const result = await xcnApi.preloadLlm({ profile_id: profile.id, profile, target });
+            if (result.lifecycle) onLifecycleUpdate?.(result.lifecycle);
+            return result.message || (target === "ram" ? "已预热到运存 (L1)" : "已载入显存 (L2)");
+          })} />;
+        break;
+      }
+      case "tagger": {
+        const { index, settings } = selected;
+        editor = <TaggerRoleEditor key={selected.key} settings={settings}
+          roleId={settings.id} models={taggerModels} portalContainer={portalContainer}
+          disabled={busy} canTest={canTest} testing={testing}
+          onChange={(patch) => editTagger(index, patch)}
+          onIdChange={(id) => editTagger(index, { id })}
+          onDelete={() => {
+            const remaining = taggerRoles.filter((_, position) => index !== position);
+            patchSection("tagger", { roles: remaining });
+            setSelectedKey(remaining.length > 0 ? `tagger:role:${Math.min(index, remaining.length - 1)}` : "");
+          }}
+          onTest={(file) => void runTrial(selected.key, () => quickTag(file, { ...tagger, ...settings }))} />;
+        break;
+      }
+      case "fn":
+        editor = <FnRoleEditor key={selected.key} entry={selected.entry} enabled={!selected.disabled} disabled={busy}
+          canTest={canTest} testing={testing} onEnabledChange={(enabled) => toggleFn(selected.entry.id, enabled)}
+          onTest={(sample) => void runTrial(selected.key, async () => {
+            const result = await xcnApi.testFnProcessor({ fn_id: selected.entry.id, text: sample });
+            return (result.output_text ?? result.result ?? result.text) || "（无文本输出）";
+          })} />;
+        break;
+      case "mcp": {
+        const { role } = selected;
+        editor = <McpRoleEditor key={selected.key} role={role} pending={pending} disabled={actionLocked}
+          onChange={(patch) => {
+            setMcpEdits((previous) => ({ ...previous, [role.id]: { ...previous[role.id], ...patch } }));
+            setNotice(null);
+          }}
+          onSave={() => void persist("mcp-save", "MCP 角色已保存", async () => {
+            const result = await xcnApi.updateMcpRole(role.id, mcpEdits[role.id] ?? {});
+            setMcpItems(result.items);
+            clearMcpEdits(role.id);
+          })}
+          onRotate={() => void persist("mcp-rotate", "MCP 密钥已轮换", async () => {
+            const result = await xcnApi.rotateMcpRoleSecret(role.id);
+            setMcpItems(result.items);
+          })}
+          onDelete={() => setDeleteTarget(role)} />;
+        break;
+      }
     }
   }
 
@@ -1338,7 +1536,7 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
         )}
       >
         <div className="grid min-h-0 min-w-0 flex-1 items-start gap-3 md:grid-cols-[260px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:items-stretch lg:grid-cols-[290px_minmax(0,1fr)]">
-          <RoleList groups={groups} selectedKey={selected.key} models={discovery} loading={loading}
+          <RoleList groups={groups} selectedKey={selected?.key ?? ""} models={discovery} loading={loading}
             disabled={actionLocked} portalContainer={portalContainer}
             onSelect={setSelectedKey} onScan={() => setScan((count) => count + 1)}
             onLlmPreset={addProfile} onTaggerPreset={() => addTagger()}
@@ -1355,13 +1553,21 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
               });
             }} />
           <section className={cn(PANEL_CLASS, "grid min-h-0 content-start gap-3 p-3 sm:p-4 md:h-full md:overflow-y-auto md:overflow-x-hidden [scrollbar-gutter:stable]")} aria-label="角色详情">
-            <div className="grid min-w-0 gap-1.5 border-b border-border pb-3">
-              <h2 className="m-0 text-sm font-semibold break-words">{selected.name}</h2>
-              <RoleBadges role={selected} />
-            </div>
-            {editor}
-            {trial?.key === selected.key && (
-              <Notice result={trial} className={cn("max-h-48 rounded-md border border-border bg-secondary p-2.5 font-mono whitespace-pre-wrap", SCROLL_CLASS)} />
+            {selected ? (
+              <>
+                <div className="grid min-w-0 gap-1.5 border-b border-border pb-3">
+                  <h2 className="m-0 text-sm font-semibold break-words">{selected.name}</h2>
+                  <RoleBadges role={selected} />
+                </div>
+                {editor}
+                {trial?.key === selected.key && (
+                  <Notice result={trial} className={cn("max-h-48 rounded-md border border-border bg-secondary p-2.5 font-mono whitespace-pre-wrap", SCROLL_CLASS)} />
+                )}
+              </>
+            ) : (
+              <p className="m-0 py-6 text-center text-xs text-muted-foreground">
+                暂无选中的角色。可点击左侧「发现」添加本地模型，或点击「新增角色」手动创建。
+              </p>
             )}
           </section>
         </div>
@@ -1372,12 +1578,13 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
         </TabsContent>
       )}
       <TabsContent value="runtime" className={cn("mt-0 min-h-0 min-w-0 flex-1 p-4", SCROLL_CLASS)}>
-        <RuntimeSettings settings={{ vram, roles, replay, paths, externalAccess }} patch={patchSection} pathDrafts={pathDrafts}
+        <RuntimeSettings settings={{ vram, replay, paths, externalAccess }} directories={data?.directories} patch={patchSection} pathDrafts={pathDrafts}
           onPathChange={(key, value) => {
             setPathDrafts((previous) => ({ ...previous, [key]: value }));
             setNotice(null);
           }}
           pending={pending} disabled={actionLocked} portalContainer={portalContainer}
+          onCopyDirectory={(dirPath, label) => void copyExternalAccessText(dirPath, `${label}路径`).then(setNotice)}
           onCopyToken={() => void copyExternalAccessText(externalAccess.bearer_token, "全局 Bearer Token").then(setNotice)}
           onRegenerateToken={() => void persist("legacy-token", "全局 Bearer Token 已重新生成", async () => {
             adoptConfig(await xcnApi.saveConfig({}, { regenerate_bearer_token: true }));

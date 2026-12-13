@@ -9,11 +9,35 @@ export interface ApiBaseResponse {
   error?: string;
 }
 
+export interface RamWarmModelInfo {
+  path: string;
+  name: string;
+  size_mb: number;
+  warmed_at: number;
+}
+
 export interface LifecycleStatus {
   state?: string;
+  tier?: "unloaded" | "ram_warm" | "vram_hot" | "running" | string;
+  active_slot?: string | null;
   active_engine?: string;
   active_model?: string;
+  idle_remaining_sec?: number | null;
+  ram_warm_models?: RamWarmModelInfo[];
   vram_mb?: number;
+  vram?: {
+    cuda_available?: boolean;
+    device_name?: string;
+    total_mb?: number;
+    free_mb?: number;
+    used_mb?: number;
+  };
+  ram?: {
+    total_mb?: number;
+    available_mb?: number;
+    used_mb?: number;
+    used_percent?: number;
+  };
   [key: string]: unknown;
 }
 
@@ -26,6 +50,35 @@ export interface SkillItem {
   builtin?: boolean;
   is_modified?: boolean;
   default_instruction?: string;
+  file_path?: string;
+  writable?: boolean;
+}
+
+export interface PluginDirectoriesSummary {
+  resources_root?: string;
+  runtime_root?: string;
+  resources?: {
+    skills?: string;
+    wildcards?: string;
+    tags?: string;
+    tag_repos?: string;
+    custom_tags_file?: string;
+    models?: string;
+    llm_models?: string;
+    tagger_models?: string;
+    processors?: string;
+    rules?: string;
+    prompts?: string;
+  };
+  runtime?: {
+    config_file?: string;
+    db_dir?: string;
+    db_file?: string;
+    attachments?: string;
+    cache?: string;
+    tag_index_db?: string;
+    wildcard_index?: string;
+  };
 }
 
 export interface LlmProfile {
@@ -48,7 +101,14 @@ export interface LlmProfile {
   repeat_penalty?: number;
   strip_thinking?: boolean;
   enable_thinking?: boolean;
+  system_prompt?: string;
   auto_unload?: boolean;
+  keep_alive_sec?: number | null;
+  use_mmap?: "auto" | boolean;
+  flash_attn?: boolean;
+  n_batch?: number;
+  n_threads?: number;
+  preload_to_ram?: boolean;
   post_unload_hook?: string;
   timeout_sec?: number;
   enabled?: boolean;
@@ -120,10 +180,17 @@ export interface XcnConfig {
     extra_tagger_dirs: string[];
     extra_wildcard_dirs: string[];
     extra_tag_csv_dirs: string[];
+    extra_skill_dirs?: string[];
+    extra_rule_dirs?: string[];
+    extra_prompt_dirs?: string[];
   };
   vram: {
     free_comfy_vram_before_load: boolean;
     strict_serial_unload: boolean;
+    keep_alive_sec?: number;
+    unload_before_comfy_queue?: boolean;
+    preload_to_ram?: boolean;
+    ram_reserve_gb?: number;
   };
   tagger: {
     model: string;
@@ -472,6 +539,14 @@ export interface ChatMessageMeta {
   retry_count?: number;
   max_retries?: number;
   awaiting_external?: boolean;
+  reasoning?: string;
+  load_ms?: number;
+  gen_ms?: number;
+  cached_in_vram?: boolean;
+  stopped?: boolean;
+  streaming?: boolean;
+  stream_stage?: string;
+  stream_id?: string;
   [key: string]: unknown;
 }
 
@@ -714,10 +789,12 @@ export interface StatusResponse extends ApiBaseResponse {
   tagger_models_count: number;
   llm_models_count: number;
   comfy_root: string;
+  directories?: PluginDirectoriesSummary;
 }
 
 export interface ConfigResponse extends ApiBaseResponse {
   config: XcnConfig;
+  directories?: PluginDirectoriesSummary;
   llm_models: LlmModelInfo[];
   tagger_models: TaggerModelInfo[];
   skills?: SkillItem[];
@@ -728,6 +805,7 @@ export interface ConfigResponse extends ApiBaseResponse {
 
 export interface SkillsResponse extends ApiBaseResponse {
   items: SkillItem[];
+  skills_dir?: string;
 }
 
 export interface SessionDetailResponse extends ApiBaseResponse {
@@ -797,12 +875,240 @@ async function request<T = Record<string, unknown>>(path: string, options: Reque
   return data;
 }
 
+export interface SendMessagesPayload {
+  engines?: string[];
+  engine?: string;
+  text?: string;
+  attachments?: AttachmentMeta[];
+  llm_task?: string;
+  use_context?: boolean;
+  context_message_ids?: number[];
+  input_binding?: InputBinding | null;
+  seed?: number;
+  composer_state?: Record<string, unknown> | string;
+  external_text?: string;
+  pin_immediately?: boolean;
+  stream_token?: string;
+}
+
+export interface SendMessagesResponse {
+  ok: boolean;
+  cancelled?: boolean;
+  user_message: ChatMessage | null;
+  agent_messages: ChatMessage[];
+  messages: ChatMessage[];
+  turns: ChatTurn[];
+  images: AttachmentMeta[];
+  assembled: AssembledOutput;
+  lifecycle?: LifecycleStatus;
+  notice?: string;
+  used_vision?: boolean;
+  errors?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface RetryMessagePayload {
+  seed?: number;
+  composer_state?: Record<string, unknown> | string;
+  external_text?: string;
+  stream_token?: string;
+}
+
+export interface RetryMessageResponse {
+  ok: boolean;
+  cancelled?: boolean;
+  message?: ChatMessage;
+  messages?: ChatMessage[];
+  turns?: ChatTurn[];
+  images?: AttachmentMeta[];
+  assembled: AssembledOutput;
+  lifecycle?: LifecycleStatus;
+}
+
+export interface PreloadLlmResponse extends ApiBaseResponse {
+  tier?: string;
+  elapsed_ms?: number;
+  size_mb?: number;
+  cached_in_vram?: boolean;
+  message?: string;
+  lifecycle?: LifecycleStatus;
+}
+
+export type ChatStreamEvent =
+  | { type: "ready"; stream_token: string }
+  | { type: "user_message"; message: ChatMessage }
+  | {
+      type: "agent_start";
+      stream_id: string;
+      index?: number;
+      message_id?: number;
+      seq?: number;
+      engine: string;
+      actor: ChatActor;
+      reply_to?: number | null;
+    }
+  | {
+      type: "agent_stage";
+      stream_id: string;
+      index?: number;
+      message_id?: number;
+      engine: string;
+      stage: string;
+      cached_in_vram?: boolean;
+      size_mb?: number;
+    }
+  | {
+      type: "agent_delta";
+      stream_id: string;
+      index?: number;
+      message_id?: number;
+      engine: string;
+      content: string;
+      reasoning: string;
+    }
+  | {
+      type: "agent_done";
+      stream_id: string;
+      index?: number;
+      message_id?: number;
+      engine: string;
+      message: ChatMessage;
+    }
+  | {
+      type: "agent_error";
+      stream_id: string;
+      index?: number;
+      message_id?: number;
+      engine: string;
+      message: ChatMessage;
+      code?: string;
+      error?: string;
+    }
+  | {
+      type: "agent_cancelled";
+      stream_id: string;
+      index?: number;
+      message_id?: number;
+      engine: string;
+      has_partial?: boolean;
+    };
+
+async function readSsePost<TComplete>(
+  path: string,
+  payload: Record<string, unknown>,
+  opts: {
+    onEvent?: (event: ChatStreamEvent) => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<TComplete> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: buildAuthHeaders({ Accept: "text/event-stream" }, false),
+    body: JSON.stringify(payload),
+    signal: opts.signal,
+  });
+
+  const ctype = (res.headers.get("content-type") || "").toLowerCase();
+  if (!res.ok || ctype.includes("application/json")) {
+    let errData: (ApiBaseResponse & { hint?: string }) | null = null;
+    try {
+      errData = (await res.json()) as ApiBaseResponse & { hint?: string };
+    } catch {
+      // ignore non-json body
+    }
+    throw new Error(errData?.error || errData?.hint || `HTTP ${res.status} (${path})`);
+  }
+
+  if (!res.body) {
+    throw new Error(`Streaming response body unavailable (${path})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let completeResult: TComplete | null = null;
+
+  const processFrame = (rawFrame: string) => {
+    const trimmed = rawFrame.trim();
+    if (!trimmed) return;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split(/\r?\n/)) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const dataText = dataLines.join("\n");
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(dataText) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (eventName === "complete") {
+      completeResult = parsed as unknown as TComplete;
+      return;
+    }
+    if (eventName === "error") {
+      const errMsg =
+        (typeof parsed.error === "string" && parsed.error) ||
+        (typeof parsed.hint === "string" && parsed.hint) ||
+        "流式执行失败";
+      throw new Error(errMsg);
+    }
+    opts.onEvent?.({ ...parsed, type: (parsed.type as string) || eventName } as ChatStreamEvent);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        let boundaryMatch = buffer.match(/\r?\n\r?\n/);
+        while (boundaryMatch && boundaryMatch.index !== undefined) {
+          const frame = buffer.slice(0, boundaryMatch.index);
+          buffer = buffer.slice(boundaryMatch.index + boundaryMatch[0].length);
+          processFrame(frame);
+          boundaryMatch = buffer.match(/\r?\n\r?\n/);
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          processFrame(buffer);
+        }
+        break;
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  if (completeResult === null) {
+    throw new Error("流式连接提前结束");
+  }
+  return completeResult;
+}
+
 export const xcnApi = {
   status: () => request<StatusResponse>("/status"),
-  unloadVram: (includeComfy = true) =>
+  unloadVram: (includeComfy = true, clearRam = false) =>
     request<{ ok: boolean; lifecycle: LifecycleStatus }>("/vram/unload", {
       method: "POST",
-      body: JSON.stringify({ include_comfy: includeComfy }),
+      body: JSON.stringify({ include_comfy: includeComfy, clear_ram: clearRam }),
+    }),
+  cancelStream: (streamToken: string) =>
+    request<{ ok: boolean; cancelled: boolean }>("/stream/cancel", {
+      method: "POST",
+      body: JSON.stringify({ stream_token: streamToken }),
     }),
 
   getConfig: () => request<ConfigResponse>("/config"),
@@ -1007,40 +1313,21 @@ export const xcnApi = {
       method: "POST",
       body: JSON.stringify({}),
     }),
-  sendMessages: (
-    sessionId: string,
-    payload: {
-      engines?: string[];
-      engine?: string;
-      text?: string;
-      attachments?: AttachmentMeta[];
-      llm_task?: string;
-      use_context?: boolean;
-      context_message_ids?: number[];
-      input_binding?: InputBinding | null;
-      seed?: number;
-      composer_state?: Record<string, unknown> | string;
-      external_text?: string;
-      pin_immediately?: boolean;
-    }
-  ) =>
-    request<{
-      ok: boolean;
-      user_message: ChatMessage | null;
-      agent_messages: ChatMessage[];
-      messages: ChatMessage[];
-      turns: ChatTurn[];
-      images: AttachmentMeta[];
-      assembled: AssembledOutput;
-      lifecycle?: LifecycleStatus;
-      notice?: string;
-      used_vision?: boolean;
-      errors?: Array<Record<string, unknown>>;
-      [key: string]: unknown;
-    }>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
+  sendMessages: (sessionId: string, payload: SendMessagesPayload) =>
+    request<SendMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  sendMessagesStream: (
+    sessionId: string,
+    payload: SendMessagesPayload,
+    opts?: { onEvent?: (event: ChatStreamEvent) => void; signal?: AbortSignal }
+  ) =>
+    readSsePost<SendMessagesResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/messages/stream`,
+      payload as unknown as Record<string, unknown>,
+      opts
+    ),
   updateMessage: (
     messageId: number,
     patch: {
@@ -1097,26 +1384,21 @@ export const xcnApi = {
         body: JSON.stringify(payload),
       }
     ),
-  retryMessage: (
-    messageId: number,
-    payload: {
-      seed?: number;
-      composer_state?: Record<string, unknown> | string;
-      external_text?: string;
-    } = {}
-  ) =>
-    request<{
-      ok: boolean;
-      message?: ChatMessage;
-      messages?: ChatMessage[];
-      turns?: ChatTurn[];
-      images?: AttachmentMeta[];
-      assembled: AssembledOutput;
-      lifecycle?: LifecycleStatus;
-    }>(`/messages/${messageId}/retry`, {
+  retryMessage: (messageId: number, payload: RetryMessagePayload = {}) =>
+    request<RetryMessageResponse>(`/messages/${messageId}/retry`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  retryMessageStream: (
+    messageId: number,
+    payload: RetryMessagePayload = {},
+    opts?: { onEvent?: (event: ChatStreamEvent) => void; signal?: AbortSignal }
+  ) =>
+    readSsePost<RetryMessageResponse>(
+      `/messages/${messageId}/retry/stream`,
+      payload as unknown as Record<string, unknown>,
+      opts
+    ),
   completeRemoteRun: (payload: {
     run_id: string;
     ok: boolean;
@@ -1334,7 +1616,7 @@ export const xcnApi = {
     if (folder) qs.set("folder", folder);
     if (favorite) qs.set("favorite", "1");
     qs.set("limit", String(limit));
-    return request<{ ok: boolean; items: PromptLibraryItem[]; folders: string[] }>(`/library?${qs.toString()}`);
+    return request<{ ok: boolean; items: PromptLibraryItem[]; folders: string[]; prompts_dir?: string }>(`/library?${qs.toString()}`);
   },
   createPrompt: (item: Partial<PromptLibraryItem> & { content: string }) =>
     request<{ ok: boolean; item: PromptLibraryItem }>("/library", {
@@ -1551,7 +1833,7 @@ export const xcnApi = {
       body: JSON.stringify({ template, seed }),
     }),
 
-  listRules: () => request<{ ok: boolean; items: RuleSetItem[] }>("/rules"),
+  listRules: () => request<{ ok: boolean; items: RuleSetItem[]; rules_dir?: string }>("/rules"),
   saveRuleSet: (rs: RuleSetItem) =>
     request<{ ok: boolean; item: RuleSetItem }>("/rules", {
       method: "POST",
@@ -1564,6 +1846,15 @@ export const xcnApi = {
     request<Record<string, unknown> & ApiBaseResponse>("/llm/test", {
       method: "POST",
       body: JSON.stringify({ profile }),
+    }),
+  preloadLlm: (payload: {
+    profile_id?: string;
+    profile?: Partial<LlmProfile>;
+    target?: "ram" | "vram";
+  }) =>
+    request<PreloadLlmResponse>("/llm/preload", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   tagImages: (attachments: Array<AttachmentMeta | string>, overrides?: Partial<XcnConfig["tagger"]>) =>
     request<Record<string, unknown> & ApiBaseResponse>("/tagger/tag", {

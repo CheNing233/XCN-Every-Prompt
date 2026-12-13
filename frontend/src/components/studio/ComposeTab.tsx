@@ -43,6 +43,12 @@ import {
 } from "@/lib/assembly";
 import { buildMsgToken } from "@/lib/jinja-tokens";
 import { resolveProcessorMeta, type ProcessorItem } from "@/lib/processor-catalog";
+import {
+  applyStreamEventToMessages,
+  createStreamStopController,
+  formatStreamCompletionStatus,
+  type StreamStopController,
+} from "@/lib/stream-chat";
 import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useXcnAssistantRuntime";
 import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
 import { PromptComposer, type StudioTabId } from "@/components/composer/PromptComposer";
@@ -160,7 +166,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
 
   const initial = binding?.getState();
   const [prompt, setPrompt] = React.useState<string>(initial?.prompt || "");
-  const [engine, setEngine] = React.useState<string>(String(initial?.engine || "template"));
+  const [engine, setEngine] = React.useState<string>(String(initial?.engine || "direct"));
   const [composerState, setComposerState] = React.useState<ComposerStateData>(() => {
     const raw = initial?.composer_state || {};
     const pureFinal = Boolean(
@@ -182,6 +188,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const [highlightedMessageId, setHighlightedMessageId] = React.useState<number | null>(null);
   const [secondaryEngines, setSecondaryEngines] = React.useState<string[]>([]);
   const [primaryDismissed, setPrimaryDismissed] = React.useState<boolean>(false);
+  const [outputUndoStack, setOutputUndoStack] = React.useState<OutputSpec[][]>([]);
   const [isRunning, setIsRunning] = React.useState(false);
 
   // Rename, Delete-Session & Save-to-Library overlays
@@ -210,9 +217,27 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   composerStateRef.current = composerState;
   const sessionGenRef = React.useRef<number>(0);
   const sendingLockRef = React.useRef<boolean>(false);
+  const undoingOutputsRef = React.useRef<boolean>(false);
+  const activeStreamStopRef = React.useRef<StreamStopController | null>(null);
+  const nextTempIdRef = React.useRef<number>(0);
   const loadReqSeqRef = React.useRef<number>(0);
   const deletingPortCountRef = React.useRef<number>(0);
   const deferredReloadRef = React.useRef<string | null>(null);
+
+  React.useEffect(() => {
+    setOutputUndoStack([]);
+  }, [activeSid]);
+
+  React.useEffect(() => {
+    return () => {
+      activeStreamStopRef.current?.stop();
+      activeStreamStopRef.current?.cleanup();
+    };
+  }, []);
+
+  const handleStopGeneration = React.useCallback(() => {
+    activeStreamStopRef.current?.stop();
+  }, []);
 
   const syncToNode = React.useCallback(
     async (
@@ -357,7 +382,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       if (cancelled) return;
       const st = binding?.getState();
       const nextPrompt = st?.prompt ?? "";
-      const nextEngine = String(st?.engine || "template");
+      const nextEngine = String(st?.engine || "direct");
       const rawCstate = st?.composer_state || {};
       const pureFinal = Boolean(
         rawCstate.snapshot_mode === "final_only" &&
@@ -586,14 +611,23 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       const reqGen = sessionGenRef.current;
       const st = binding?.getState();
       const primaryCap = resolveProcessorMeta(engine, catalogSources);
+      const resolvedPrimaryEng = primaryCap.value;
+      const validSecondary = Array.from(
+        new Set(
+          secondaryEngines
+            .map((e) => resolveProcessorMeta(e, catalogSources))
+            .filter((cap) => !cap.isSpeakOnly)
+            .map((cap) => cap.value)
+        )
+      );
 
       let dispatchedEngines: string[];
-      if (primaryDismissed && secondaryEngines.length > 0) {
-        dispatchedEngines = [...secondaryEngines];
-      } else if (primaryCap.isSpeakOnly && secondaryEngines.length > 0) {
-        dispatchedEngines = [...secondaryEngines];
+      if (primaryDismissed && validSecondary.length > 0) {
+        dispatchedEngines = [...validSecondary];
+      } else if (primaryCap.isSpeakOnly && validSecondary.length > 0) {
+        dispatchedEngines = [...validSecondary];
       } else {
-        dispatchedEngines = [engine, ...secondaryEngines];
+        dispatchedEngines = [resolvedPrimaryEng, ...validSecondary];
       }
       dispatchedEngines = Array.from(new Set(dispatchedEngines.filter(Boolean)));
       const dispatchedCaps = dispatchedEngines.map((e) => resolveProcessorMeta(e, catalogSources));
@@ -603,6 +637,9 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       const textToSend = overrideText !== undefined ? overrideText : prompt;
 
       let atts = [...(composerState.attachments || [])];
+      const stopCtrl = createStreamStopController();
+      activeStreamStopRef.current = stopCtrl;
+      const tempIdByStream = new Map<string, number>();
       setIsRunning(true);
       try {
         if (anyNeedsTaggerImg && atts.length === 0 && st?.wired_image_name) {
@@ -623,17 +660,34 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             ? composerState.context_turn_ids
             : [];
 
-        const res = await xcnApi.sendMessages(reqSid, {
-          engines: dispatchedEngines,
-          engine: dispatchedEngines[0] || engine,
-          text: anySupportsText ? textToSend : "",
-          attachments: atts,
-          llm_task: st?.llm_task || "auto",
-          use_context: composerState.use_context !== false,
-          ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
-          seed: Number(st?.seed ?? 0),
-          composer_state: composerState,
-        });
+        const res = await xcnApi.sendMessagesStream(
+          reqSid,
+          {
+            engines: dispatchedEngines,
+            engine: dispatchedEngines[0] || engine,
+            text: anySupportsText ? textToSend : "",
+            attachments: atts,
+            llm_task: st?.llm_task || "auto",
+            use_context: composerState.use_context !== false,
+            ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
+            seed: Number(st?.seed ?? 0),
+            composer_state: composerState,
+            stream_token: stopCtrl.token,
+          },
+          {
+            signal: stopCtrl.signal,
+            onEvent: (ev) => {
+              if (ev.type === "ready") {
+                stopCtrl.markReady();
+                return;
+              }
+              if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+              setActiveMessages((prev) =>
+                applyStreamEventToMessages(prev, ev, tempIdByStream, nextTempIdRef, reqSid)
+              );
+            },
+          }
+        );
 
         const listRes = await xcnApi.listSessions().catch(() => null);
         if (listRes?.items) setSessionsList(listRes.items);
@@ -681,20 +735,26 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         );
         onMetaChanged?.();
 
-        const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
-        const notice = typeof res.notice === "string" ? res.notice : "";
-        if (errCount > 0) {
-          showToast(`部分角色执行失败（${errCount} 个），其余角色已保留`, true);
-        } else {
-          showToast(notice || `已完成（${dispatchedCaps.map((c) => c.label).join(" + ")}），已释放显存`);
-        }
+        const roleSummary = dispatchedCaps.map((c) => c.label).join(" + ");
+        const completion = formatStreamCompletionStatus(roleSummary, res);
+        showToast(completion.text, completion.tone === "error");
       } catch (err) {
         if (activeSidRef.current === reqSid && sessionGenRef.current === reqGen) {
-          showToast(err instanceof Error ? err.message : String(err), true);
+          if (err instanceof DOMException && err.name === "AbortError") {
+            void loadSession(reqSid);
+            showToast("已停止生成");
+          } else {
+            setActiveMessages((prev) => prev.filter((m) => m.id > 0));
+            showToast(err instanceof Error ? err.message : String(err), true);
+          }
         }
       } finally {
+        stopCtrl.cleanup();
+        if (activeStreamStopRef.current === stopCtrl) {
+          activeStreamStopRef.current = null;
+          setIsRunning(false);
+        }
         sendingLockRef.current = false;
-        setIsRunning(false);
       }
     },
     [
@@ -713,6 +773,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       onLifecycleUpdate,
       syncToNode,
       onMetaChanged,
+      loadSession,
     ]
   );
 
@@ -798,8 +859,13 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
 
   const handleRetryMessage = React.useCallback(
     async (messageId: number, opts?: RetryMessageOptions) => {
+      if (sendingLockRef.current) return;
+      sendingLockRef.current = true;
       const reqSid = activeSid;
       const reqGen = sessionGenRef.current;
+      const stopCtrl = createStreamStopController();
+      activeStreamStopRef.current = stopCtrl;
+      const tempIdByStream = new Map<string, number>();
       setIsRunning(true);
       try {
         const baseSeed = Number(binding?.getState().seed ?? 0);
@@ -809,10 +875,27 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             runSeed = Math.floor(Math.random() * 2147483646) + 1;
           } while (runSeed === opts.prevSeed || runSeed === baseSeed);
         }
-        const res = await xcnApi.retryMessage(messageId, {
-          seed: runSeed,
-          composer_state: composerState,
-        });
+        const res = await xcnApi.retryMessageStream(
+          messageId,
+          {
+            seed: runSeed,
+            composer_state: composerState,
+            stream_token: stopCtrl.token,
+          },
+          {
+            signal: stopCtrl.signal,
+            onEvent: (ev) => {
+              if (ev.type === "ready") {
+                stopCtrl.markReady();
+                return;
+              }
+              if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+              setActiveMessages((prev) =>
+                applyStreamEventToMessages(prev, ev, tempIdByStream, nextTempIdRef, reqSid)
+              );
+            },
+          }
+        );
         if (res.lifecycle) onLifecycleUpdate?.(res.lifecycle);
         if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
         if (res.messages) setActiveMessages(res.messages);
@@ -820,16 +903,26 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         if (res.images) setSessionImages(res.images);
         setAssembled(res.assembled || null);
         await syncToNode({ assembled: res.assembled }, true);
-        showToast(opts?.freshSeed ? "已重新计算该步骤" : "步骤重试成功");
+        showToast(res.cancelled ? "已停止单步重跑" : opts?.freshSeed ? "已重新计算该步骤" : "步骤重试成功");
       } catch (err) {
         if (activeSidRef.current === reqSid && sessionGenRef.current === reqGen) {
-          showToast(err instanceof Error ? err.message : String(err), true);
+          void loadSession(reqSid);
+          if (err instanceof DOMException && err.name === "AbortError") {
+            showToast("已停止单步重跑");
+          } else {
+            showToast(err instanceof Error ? err.message : String(err), true);
+          }
         }
       } finally {
-        setIsRunning(false);
+        stopCtrl.cleanup();
+        if (activeStreamStopRef.current === stopCtrl) {
+          activeStreamStopRef.current = null;
+          setIsRunning(false);
+        }
+        sendingLockRef.current = false;
       }
     },
-    [activeSid, binding, composerState, onLifecycleUpdate, syncToNode]
+    [activeSid, binding, composerState, onLifecycleUpdate, syncToNode, loadSession]
   );
 
   const handleLockAllMessages = React.useCallback(async () => {
@@ -898,10 +991,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const handleCommitOutputs = React.useCallback(
     async (
       nextOutputs: OutputSpec[],
-      meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string }
+      meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string; isUndo?: boolean }
     ): Promise<boolean> => {
       const targetSid = activeSid;
       const reqSeq = ++loadReqSeqRef.current;
+      const prevOutputsSnapshot: OutputSpec[] = JSON.parse(JSON.stringify(sessionOutputs));
       const isDeleting = meta?.removedIndex !== undefined;
       if (isDeleting) {
         deletingPortCountRef.current += 1;
@@ -937,6 +1031,18 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         if (res.images) setSessionImages(res.images);
+        if (!meta?.isUndo) {
+          const samePortStructure =
+            prevOutputsSnapshot.length === nextOutputs.length &&
+            prevOutputsSnapshot.every(
+              (o, i) => o.id === nextOutputs[i]?.id && o.kind === nextOutputs[i]?.kind
+            );
+          if (!samePortStructure) {
+            setOutputUndoStack([]);
+          } else if (JSON.stringify(prevOutputsSnapshot) !== JSON.stringify(nextOutputs)) {
+            setOutputUndoStack((prev) => [...prev.slice(-19), prevOutputsSnapshot]);
+          }
+        }
         setAssembled(res.assembled || null);
         await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, !isDeleting);
         return true;
@@ -954,8 +1060,23 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         }
       }
     },
-    [composerState, activeSid, activeTurns, activeMessages, prompt, binding, syncToNode, loadSession]
+    [composerState, activeSid, sessionOutputs, activeTurns, activeMessages, prompt, binding, syncToNode, loadSession]
   );
+
+  const handleUndoOutputs = React.useCallback(async () => {
+    if (undoingOutputsRef.current || outputUndoStack.length === 0) return;
+    undoingOutputsRef.current = true;
+    try {
+      const previous = outputUndoStack[outputUndoStack.length - 1];
+      const ok = await handleCommitOutputs(previous, { isUndo: true });
+      if (ok) {
+        setOutputUndoStack((prev) => prev.slice(0, -1));
+        showToast("已撤销，还原上一轮输出");
+      }
+    } finally {
+      undoingOutputsRef.current = false;
+    }
+  }, [outputUndoStack, handleCommitOutputs]);
 
   const handleTogglePinToTarget = React.useCallback(
     async (msg: ChatMessage) => {
@@ -1182,10 +1303,13 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       };
       delete nextCstate.final_snapshot;
       delete nextCstate.session_snapshot;
+      setSecondaryEngines([]);
+      setPrimaryDismissed(false);
+      setEngine("direct");
       setComposerState(nextCstate);
       const nextAsm = await loadSession(sid, nextCstate, prompt);
       if (activeSidRef.current === sid && sessionGenRef.current === reqGen && nextAsm !== null) {
-        await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
+        await syncToNode({ engine: "direct", composer_state: nextCstate, assembled: nextAsm }, true);
       }
       showToast(`已新建会话: ${res.session.title}`);
     } catch (err) {
@@ -1523,6 +1647,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             onTogglePinToTarget={handleTogglePinToTarget}
             onCreateOutputFromMessage={handleCreateOutputFromMessage}
             onAddHighlightSnippet={handleAddHighlightSnippet}
+            defaultFallbackPolicy={config?.replay?.default_fallback_policy ?? "fallback_to_cache"}
             portalContainer={portalContainer}
             className="min-h-[140px]"
           />
@@ -1566,6 +1691,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             autocompleteSettings={config?.autocomplete}
             isRunning={isRunning}
             onSend={handleSendTurn}
+            onStop={handleStopGeneration}
             onSendToAssembly={handleSendDraftToAssembly}
             activeOutputName={targetStringOutput?.name || "prompt"}
             onSlashAction={handleSlashAction}
@@ -1585,6 +1711,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           activeOutputId={activeOutputId}
           onSelectOutput={setActiveOutputId}
           onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}
+          canUndoOutputs={outputUndoStack.length > 0}
+          onUndoOutputs={handleUndoOutputs}
           turns={activeTurns}
           messages={activeMessages}
           replaySummary={assembled?.replay_summary || null}

@@ -45,6 +45,7 @@ export interface ComposerStateData {
   final_snapshot?: FinalOutputSnapshot | null;
   session_snapshot?: SessionSnapshotPayload | null;
   use_context?: boolean;
+  custom_system_prompt?: string;
   context_turn_ids?: number[];
   context_message_ids?: number[];
   attachments?: AttachmentMeta[];
@@ -148,32 +149,52 @@ async function closeTopLayer(dialogEl: HTMLDialogElement | null): Promise<void> 
 function formatVramLabel(lifecycle: LifecycleStatus | null): {
   text: string;
   title: string;
-  busy: boolean;
+  tone: "idle" | "warm" | "hot" | "running";
 } {
-  if (!lifecycle) return { text: "显存检测中", title: "正在检测显存状态", busy: false };
+  if (!lifecycle) return { text: "显存检测中", title: "正在检测显存状态", tone: "idle" };
   const state = String(lifecycle.state || "idle");
-  const busy = state !== "idle";
-  const vram = (lifecycle.vram || {}) as {
-    cuda_available?: boolean;
-    free_mb?: number;
-    total_mb?: number;
-  };
-  const activeDetail = lifecycle.active_model
-    ? `当前占用：${lifecycle.active_model}`
-    : "当前空闲，无模型占用";
-  if (vram.cuda_available && typeof vram.free_mb === "number" && typeof vram.total_mb === "number") {
-    const freeGb = (vram.free_mb / 1024).toFixed(1);
-    const totalGb = (vram.total_mb / 1024).toFixed(1);
+  const tier = String(lifecycle.tier || (state === "running" ? "running" : state === "cached" ? "vram_hot" : "unloaded"));
+  const vram = lifecycle.vram || {};
+  const ram = lifecycle.ram || {};
+  const warmList = Array.isArray(lifecycle.ram_warm_models) ? lifecycle.ram_warm_models : [];
+  const idleRem = typeof lifecycle.idle_remaining_sec === "number" ? lifecycle.idle_remaining_sec : null;
+
+  const vramPart =
+    vram.cuda_available && typeof vram.free_mb === "number" && typeof vram.total_mb === "number"
+      ? `显存 ${(vram.free_mb / 1024).toFixed(1)}/${(vram.total_mb / 1024).toFixed(1)} GB`
+      : "CPU 模式";
+  const ramPart =
+    typeof ram.available_mb === "number" && typeof ram.total_mb === "number" && ram.total_mb > 0
+      ? ` · 可用运存 ${(ram.available_mb / 1024).toFixed(1)}/${(ram.total_mb / 1024).toFixed(1)} GB`
+      : "";
+  const warmPart = warmList.length > 0 ? ` · 运存已预热 ${warmList.map((m) => m.name).join(", ")}` : "";
+
+  if (tier === "running") {
     return {
-      text: busy ? `显存 ${freeGb}/${totalGb} GB · 运行中` : `显存 ${freeGb}/${totalGb} GB`,
-      title: `可用显存 ${freeGb}/${totalGb} GB · ${activeDetail}`,
-      busy,
+      text: `${vramPart} · 推理中`,
+      title: `正在运行：${lifecycle.active_model || "本地模型"}${ramPart}${warmPart}`,
+      tone: "running",
+    };
+  }
+  if (tier === "vram_hot") {
+    const ttl = idleRem !== null ? ` (${idleRem}s)` : "";
+    return {
+      text: `显存热驻留${ttl} · ${vramPart}`,
+      title: `L2 显存热驻留：${lifecycle.active_model || "本地模型"}（连聊 0ms 免重载，出图或超时自动归还显存）${ramPart}${warmPart}`,
+      tone: "hot",
+    };
+  }
+  if (tier === "ram_warm") {
+    return {
+      text: `运存已预热 · ${vramPart}`,
+      title: `L1 运存已预热（0 MB 显存占用）${warmPart}${ramPart}`,
+      tone: "warm",
     };
   }
   return {
-    text: busy ? "CPU 运行中" : "CPU 模式",
-    title: activeDetail,
-    busy,
+    text: vramPart,
+    title: `当前空闲，无显存占用${ramPart}`,
+    tone: "idle",
   };
 }
 
@@ -441,7 +462,7 @@ export const StudioDialog: React.FC<StudioDialogProps> = ({ openState, onCloseCo
               )}
             </div>
             <span className="text-[11px] text-muted-foreground">
-              XCN Every Prompt · 用完自动释放显存
+              XCN Every Prompt · 三级运存/显存智能调度 · 流式响应
             </span>
           </div>
         </div>
@@ -455,7 +476,13 @@ export const StudioDialog: React.FC<StudioDialogProps> = ({ openState, onCloseCo
             <span
               className={cn(
                 "h-1.5 w-1.5 rounded-full",
-                vramMeta.busy ? "bg-warning" : "bg-success"
+                vramMeta.tone === "running"
+                  ? "bg-warning"
+                  : vramMeta.tone === "hot"
+                  ? "bg-info"
+                  : vramMeta.tone === "warm"
+                  ? "bg-primary"
+                  : "bg-success"
               )}
               aria-hidden="true"
             />
@@ -597,6 +624,7 @@ export const StudioDialog: React.FC<StudioDialogProps> = ({ openState, onCloseCo
             portalContainer={dialogEl}
             config={config}
             onConfigSaved={refreshMeta}
+            onLifecycleUpdate={setLifecycle}
             hideSkillsSubTab={true}
           />
         </TabsContent>

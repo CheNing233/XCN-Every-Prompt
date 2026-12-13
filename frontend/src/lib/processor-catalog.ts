@@ -187,7 +187,6 @@ export function buildProcessorCatalog({
   taggerModels = [],
   taggerRoles = [],
   processors = [],
-  allowUnmanagedLocalModels = true,
   disabledFnIds = [],
 }: CatalogSources = {}): ProcessorItem[] {
   const items: ProcessorItem[] = [];
@@ -207,68 +206,41 @@ export function buildProcessorCatalog({
     return false;
   };
 
-  // Deduplicate local discovered models that are already explicitly managed by an active/configured role
   const normalizeModelPath = (value?: string | null): string =>
     String(value || "")
       .trim()
       .replace(/\\/g, "/")
       .toLowerCase();
-  const managedLlmPaths = new Set(
-    (profiles || [])
-      .filter((p) => p && p.provider !== "openai_api" && String(p.model_path || "").trim())
-      .map((p) => normalizeModelPath(p.model_path))
-  );
-  const managedTaggerNames = new Set(
-    (taggerRoles || [])
-      .map((r) => String(r?.model || "").trim().toLowerCase())
-      .filter(Boolean)
-  );
 
-  // 1) Local discovered LLM / VLM models (non-embedding) — skipped when unmanaged local models are disallowed
+  // 1) Zero-VRAM SpeakOnly / Direct Output — always pinned at the VERY TOP as session default
+  seenValues.add("direct");
+  items.push({
+    value: "direct",
+    group: "直接发言",
+    kind: "template",
+    label: "直接发言",
+    rawName: "direct",
+    caps: [
+      { key: "text", label: "文本" },
+      { key: "template", label: "直出" },
+    ],
+    quant: "",
+    format: "LOCAL",
+    size: "0 显存",
+    supportsText: true,
+    supportsImage: true,
+    supportsContext: false,
+    contextPolicy: "single_turn",
+    imageCardinality: "merge_all",
+    invocation: "active",
+    replayable: true,
+    badgeProtocol: "LOCAL",
+    isSpeakOnly: true,
+    searchText: "direct speak_only template 仅发言 直接发言 直接输出 模板 直出 动态变量 通配符 抽卡 文本",
+  });
+
+  // 2) Explicitly added LLM roles ONLY (discovered local models are metadata-only, never selectable directly)
   const chatModels = (llmModels || []).filter((m) => !m.is_embedding);
-  if (allowUnmanagedLocalModels !== false) {
-    for (const m of chatModels) {
-      if (m.path && managedLlmPaths.has(normalizeModelPath(m.path))) continue;
-      const val = `llm:file:${m.name}`;
-      if (seenValues.has(val)) continue;
-      seenValues.add(val);
-      const hasVision = Boolean(m.supports_vision || m.mmproj_path);
-      const isSingleTurn = isToriiGateName(`${m.name} ${m.path || ""}`);
-      const contextPolicy: ContextPolicy = isSingleTurn ? "single_turn" : "multi_turn";
-      const imageCardinality: ImageCardinality = isSingleTurn ? "take_first" : "merge_all";
-      const proto: BadgeProtocol =
-        String(m.format || "").toLowerCase() === "transformers" ? "LOCAL" : "GGUF";
-
-      const caps: ProcessorCap[] = [{ key: "text", label: "文本" }];
-      if (hasVision) caps.push({ key: "vision", label: "图片", icon: "👁" });
-      if (isSingleTurn) caps.push({ key: "single_turn", label: "单轮" });
-
-      items.push({
-        value: val,
-        group: "语言模型",
-        kind: "llm",
-        label: prettifyModelName(m.name),
-        rawName: m.name,
-        caps,
-        quant: m.quant || "",
-        format: proto,
-        size: formatSize(m.size_gb, null),
-        supportsText: true,
-        supportsImage: hasVision,
-        supportsContext: !isSingleTurn,
-        contextPolicy,
-        imageCardinality,
-        invocation: "active",
-        replayable: true,
-        badgeProtocol: proto,
-        searchText: `${m.name} ${m.quant || ""} ${m.format || ""} ${proto} llm 文本 ${
-          hasVision ? "图片 vision vlm " : ""
-        }${isSingleTurn ? "单轮 single_turn toriigate" : "多轮 multi_turn"}`.toLowerCase(),
-      });
-    }
-  }
-
-  // 2) Configured LLM profiles (API endpoints + managed local profiles)
   for (const p of profiles || []) {
     const val = `llm:${p.id}`;
     const serverSpec = specById.get(val);
@@ -278,21 +250,18 @@ export function buildProcessorCatalog({
     }
     if (seenValues.has(val)) continue;
     const isApi = p.provider === "openai_api";
-    if (
-      !isApi &&
-      allowUnmanagedLocalModels !== false &&
-      chatModels.length > 0 &&
-      !String(p.model_path || "").trim()
-    ) {
-      continue;
-    }
+    const matchedLocal = !isApi && p.model_path
+      ? chatModels.find((m) => normalizeModelPath(m.path) === normalizeModelPath(p.model_path))
+      : undefined;
     const hasVision = serverSpec
       ? serverSpec.image_input !== "none"
       : isApi
       ? p.supports_vision !== false
       : Boolean(
           p.mmproj_path ||
-            chatModels.some((m) => (!p.model_path || m.path === p.model_path) && m.supports_vision)
+            p.supports_vision ||
+            matchedLocal?.supports_vision ||
+            matchedLocal?.mmproj_path
         );
     const contextPolicy: ContextPolicy =
       p.context_policy ||
@@ -319,11 +288,13 @@ export function buildProcessorCatalog({
       group: "语言模型",
       kind: "llm",
       label: p.name || p.id,
-      rawName: String(p.model || p.model_name || p.id),
+      rawName: String(p.model || p.model_name || matchedLocal?.name || p.id),
       caps,
-      quant: "",
+      quant: matchedLocal?.quant || "",
       format: proto,
-      size: isApi ? String(p.model || p.model_name || "在线") : "",
+      size: isApi
+        ? String(p.model || p.model_name || "在线")
+        : formatSize(matchedLocal?.size_gb, null),
       supportsText: serverSpec ? serverSpec.text_input !== "none" : true,
       supportsImage: hasVision,
       supportsContext: contextPolicy !== "single_turn",
@@ -332,14 +303,13 @@ export function buildProcessorCatalog({
       invocation: serverSpec?.invocation || "active",
       replayable: serverSpec?.replayable ?? true,
       badgeProtocol: proto,
-      searchText: `${p.name || ""} ${p.id} ${p.provider || ""} ${p.model || ""} ${p.model_name || ""} ${proto} llm api 文本 ${
+      searchText: `${p.name || ""} ${p.id} ${p.provider || ""} ${p.model || ""} ${p.model_name || ""} ${matchedLocal?.name || ""} ${matchedLocal?.quant || ""} ${proto} llm api 文本 ${
         hasVision ? "图片 vision vlm " : ""
       }${contextPolicy === "single_turn" ? "单轮 single_turn" : "多轮 multi_turn"}`.toLowerCase(),
     });
   }
 
-  // 3) Managed Image Tagger Roles (`tagger:role:*`) + optional unmanaged WD14 models
-  let addedTaggerRoleCount = 0;
+  // 3) Explicitly added Image Tagger Roles (`tagger:role:*`) ONLY — unmanaged discovered WD14 models excluded
   for (const role of taggerRoles || []) {
     const roleId = String(role?.id || "").trim();
     if (!roleId) continue;
@@ -351,79 +321,7 @@ export function buildProcessorCatalog({
     }
     if (seenValues.has(val)) continue;
     seenValues.add(val);
-    addedTaggerRoleCount += 1;
     items.push(buildTaggerRoleItem(role, taggerModels, serverSpec));
-  }
-
-  const hasBackendTaggerRole = (processors || []).some(
-    (spec) =>
-      spec?.id?.startsWith("tagger:role:") &&
-      spec.invocation === "active" &&
-      spec.enabled !== false &&
-      !seenValues.has(spec.id)
-  );
-
-  if (allowUnmanagedLocalModels !== false) {
-    if (taggerModels?.length) {
-      for (const m of taggerModels) {
-        if (managedTaggerNames.has(String(m.name || "").trim().toLowerCase())) continue;
-        const val = `tagger:${m.name}`;
-        if (seenValues.has(val)) continue;
-        seenValues.add(val);
-        const isOnnx =
-          m.name.toLowerCase().endsWith(".onnx") ||
-          String(m.backend || "").toLowerCase() === "onnx";
-        const proto: BadgeProtocol = isOnnx ? "LOCAL" : "TORCH";
-        items.push({
-          value: val,
-          group: "图片反推",
-          kind: "tagger",
-          label: prettifyModelName(m.name),
-          rawName: m.name,
-          caps: [
-            { key: "vision", label: "图片", icon: "🖼" },
-            { key: "tag", label: "标签" },
-          ],
-          quant: "",
-          format: proto,
-          size: formatSize(null, m.size_mb),
-          supportsText: false,
-          supportsImage: true,
-          supportsContext: false,
-          contextPolicy: "single_turn",
-          imageCardinality: "merge_all",
-          invocation: "active",
-          replayable: true,
-          badgeProtocol: proto,
-          searchText: `${m.name} ${m.backend || ""} ${proto} wd14 tagger 反推 图片 tag`.toLowerCase(),
-        });
-      }
-    } else if (addedTaggerRoleCount === 0 && !hasBackendTaggerRole) {
-      seenValues.add("tagger");
-      items.push({
-        value: "tagger",
-        group: "图片反推",
-        kind: "tagger",
-        label: "图片反推",
-        rawName: "tagger",
-        caps: [
-          { key: "vision", label: "图片", icon: "🖼" },
-          { key: "tag", label: "标签" },
-        ],
-        quant: "",
-        format: "TORCH",
-        size: "",
-        supportsText: false,
-        supportsImage: true,
-        supportsContext: false,
-        contextPolicy: "single_turn",
-        imageCardinality: "merge_all",
-        invocation: "active",
-        replayable: true,
-        badgeProtocol: "TORCH",
-        searchText: "wd14 tagger torch 反推 图片 tag",
-      });
-    }
   }
 
   // 4) Pure Function IO Processors (`fn:*` — 0 ms / 0 VRAM)
@@ -460,49 +358,21 @@ export function buildProcessorCatalog({
     });
   }
 
-  // Include any extra active processors announced by backend (rule_set `fn:rule_*`, custom Python `fn:*`, `tagger:role:*`, ACP, etc.)
+  // 5) Extra active explicit processors announced by backend (rule_set `fn:rule_*`, custom Python `fn:*`, `tagger:role:*`, etc.)
+  //    Strictly ignore unmanaged discovered models (`llm:file:*`, bare `tagger`, unmanaged `tagger:<file>`).
   for (const spec of processors || []) {
     if (!spec?.id || seenValues.has(spec.id)) continue;
     if (spec.invocation !== "active") continue;
     if (spec.enabled === false) continue;
     if (spec.id === "direct" || spec.id === "template" || spec.id === "speak_only") continue;
+    if (spec.id.startsWith("llm:file:")) continue;
+    if (spec.id === "tagger") continue;
+    if (spec.id.startsWith("tagger:") && !spec.id.startsWith("tagger:role:")) continue;
     const isFn = spec.badge_protocol === "FN" || spec.id.startsWith("fn:");
     if (isFn && isFnDisabled(spec.id)) continue;
-    if (allowUnmanagedLocalModels === false) {
-      if (spec.id.startsWith("llm:file:")) continue;
-      if (spec.id === "tagger") continue;
-      if (spec.id.startsWith("tagger:") && !spec.id.startsWith("tagger:role:")) continue;
-    }
-    if (spec.id === "tagger" && items.some((it) => it.kind === "tagger")) continue;
     seenValues.add(spec.id);
     items.push(buildSpecProcessorItem(spec));
   }
-
-  // 5) Zero-VRAM SpeakOnly / Direct Output
-  items.push({
-    value: "direct",
-    group: "直接发言",
-    kind: "template",
-    label: "直接发言",
-    rawName: "direct",
-    caps: [
-      { key: "text", label: "文本" },
-      { key: "template", label: "直出" },
-    ],
-    quant: "",
-    format: "LOCAL",
-    size: "0 显存",
-    supportsText: true,
-    supportsImage: true,
-    supportsContext: false,
-    contextPolicy: "single_turn",
-    imageCardinality: "merge_all",
-    invocation: "active",
-    replayable: true,
-    badgeProtocol: "LOCAL",
-    isSpeakOnly: true,
-    searchText: "direct speak_only template 仅发言 直接输出 模板 直出 动态变量 通配符 抽卡 文本",
-  });
 
   return items;
 }
@@ -526,7 +396,7 @@ export function resolveProcessorMeta(
   const val = String(engineValue || "direct").trim();
   const catalog = buildProcessorCatalog(catalogSources);
   const directFallback =
-    catalog.find((it) => it.value === "direct") || catalog[catalog.length - 1];
+    catalog.find((it) => it.value === "direct") || catalog[0];
 
   const exact = catalog.find((it) => it.value === val);
   if (exact) return exact;
@@ -542,112 +412,6 @@ export function resolveProcessorMeta(
     return directFallback;
   }
 
-  const matchedSpec = (catalogSources.processors || []).find((s) => s?.id === val);
-  if (matchedSpec) {
-    return buildSpecProcessorItem(matchedSpec);
-  }
-
-  if (val.startsWith("fn:")) {
-    const builtinMatch = BUILTIN_FNS.find((fn) => fn.id === val);
-    let label = builtinMatch?.label || "";
-    if (!label) {
-      if (val.startsWith("fn:rule_")) {
-        label = `规则 #${val.slice("fn:rule_".length)}`;
-      } else if (val.startsWith("fn:py_")) {
-        label = prettifyModelName(val.slice("fn:py_".length)) || val.slice(3);
-      } else {
-        label = prettifyModelName(val.slice(3)) || val;
-      }
-    }
-    return {
-      value: val,
-      group: "文本工具",
-      kind: "fn",
-      label,
-      rawName: val,
-      caps: [
-        { key: "fn", label: "工具" },
-        { key: "text", label: "文本" },
-      ],
-      quant: "",
-      format: "FN",
-      size: "0 显存",
-      supportsText: true,
-      supportsImage: false,
-      supportsContext: false,
-      contextPolicy: "single_turn",
-      imageCardinality: "merge_all",
-      invocation: "active",
-      replayable: true,
-      badgeProtocol: "FN",
-      searchText: `${val} ${label} fn 纯函数`.toLowerCase(),
-    };
-  }
-
-  if (val.startsWith("tagger:role:")) {
-    const roleId = val.slice("tagger:role:".length).trim();
-    const matchedRole = (catalogSources.taggerRoles || []).find(
-      (r) => String(r?.id || "").trim() === roleId
-    );
-    if (matchedRole) {
-      return buildTaggerRoleItem(matchedRole, catalogSources.taggerModels);
-    }
-    return {
-      value: val,
-      group: "图片反推",
-      kind: "tagger",
-      label: roleId || "图片反推",
-      rawName: roleId || val,
-      caps: [
-        { key: "vision", label: "图片", icon: "🖼" },
-        { key: "tag", label: "标签" },
-      ],
-      quant: "",
-      format: "TORCH",
-      size: "",
-      supportsText: false,
-      supportsImage: true,
-      supportsContext: false,
-      contextPolicy: "single_turn",
-      imageCardinality: "merge_all",
-      invocation: "active",
-      replayable: true,
-      badgeProtocol: "TORCH",
-      searchText: `${val} ${roleId} wd14 tagger role 反推 图片 tag`.toLowerCase(),
-    };
-  }
-
-  if (val === "tagger" || val === "tagger_merge" || val.startsWith("tagger:")) {
-    const existingTagger = catalog.find((it) => it.kind === "tagger");
-    if (existingTagger) return existingTagger;
-    const rawTarget = val.startsWith("tagger:") ? val.slice("tagger:".length).trim() : "tagger";
-    return {
-      value: val,
-      group: "图片反推",
-      kind: "tagger",
-      label: rawTarget && rawTarget !== "tagger" ? prettifyModelName(rawTarget) : "图片反推",
-      rawName: rawTarget || "tagger",
-      caps: [
-        { key: "vision", label: "图片", icon: "🖼" },
-        { key: "tag", label: "标签" },
-      ],
-      quant: "",
-      format: "TORCH",
-      size: "",
-      supportsText: false,
-      supportsImage: true,
-      supportsContext: false,
-      contextPolicy: "single_turn",
-      imageCardinality: "merge_all",
-      invocation: "active",
-      replayable: true,
-      badgeProtocol: "TORCH",
-      searchText: `${val} wd14 tagger torch 反推 图片 tag`.toLowerCase(),
-    };
-  }
-
-  if (val === "llm" || val.startsWith("llm:")) {
-    return catalog.find((it) => it.kind === "llm") || directFallback;
-  }
+  // Any unmanaged / deleted / disabled role gracefully falls back to session default ("直接发言")
   return directFallback;
 }

@@ -46,6 +46,7 @@ function SkillBadge({ item }: { item: SkillItem }) {
 
 export function SkillsSubTab({ active = true, onConfigSaved }: SkillsSubTabProps) {
   const [items, setItems] = useState<SkillItem[]>([]);
+  const [skillsDir, setSkillsDir] = useState("resources/skills/");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [edits, setEdits] = useState<SkillDraft | null>(null);
   const [loading, setLoading] = useState(true);
@@ -64,7 +65,10 @@ export function SkillsSubTab({ active = true, onConfigSaved }: SkillsSubTabProps
     setLoadError("");
     void xcnApi.listSkills()
       .then((response) => {
-        if (loadVersion.current === version) setItems(response.items);
+        if (loadVersion.current === version) {
+          setItems(response.items);
+          if (response.skills_dir) setSkillsDir(response.skills_dir);
+        }
       })
       .catch((error: unknown) => {
         if (loadVersion.current === version) setLoadError(error instanceof Error ? error.message : String(error));
@@ -151,7 +155,14 @@ export function SkillsSubTab({ active = true, onConfigSaved }: SkillsSubTabProps
   }
 
   return (
-    <div className="grid min-w-0 items-start gap-3 md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[288px_minmax(0,1fr)]">
+    <div className="grid min-w-0 gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
+        <p className="m-0 min-w-0">
+          本地指令目录 <code className="break-all font-mono text-foreground">{skillsDir}</code>
+        </p>
+        <span>支持直接在目录内编辑 <code>.md</code> / <code>.json</code> / <code>.txt</code> 文件</span>
+      </div>
+      <div className="grid min-w-0 items-start gap-3 md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[288px_minmax(0,1fr)]">
       <aside className="flex min-w-0 flex-col rounded-xl border border-border bg-card" aria-label="指令模板列表">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2.5">
           <h2 className="m-0 text-sm font-semibold">指令模板</h2>
@@ -278,6 +289,7 @@ export function SkillsSubTab({ active = true, onConfigSaved }: SkillsSubTabProps
       {!draft && notice && (
         <p role={notice.failed ? "alert" : "status"} className={cn("p-3 text-xs", notice.failed ? "text-destructive" : "text-muted-foreground")}>{notice.text}</p>
       )}
+      </div>
     </div>
   );
 }

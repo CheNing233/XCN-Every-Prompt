@@ -18,6 +18,7 @@ import {
   Send,
   Slash,
   Sparkles,
+  Square,
   Tag,
   X,
 } from "lucide-react";
@@ -82,6 +83,7 @@ export interface PromptComposerProps extends CatalogSources {
   autocompleteSettings?: Partial<XcnConfig["autocomplete"]>;
   isRunning?: boolean;
   onSend: (overrideText?: string) => Promise<void> | void;
+  onStop?: () => void;
   onSendToAssembly?: (text: string) => Promise<boolean | void> | boolean | void;
   activeOutputName?: string;
   onSlashAction?: (command: string) => Promise<void> | void;
@@ -266,6 +268,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   autocompleteSettings,
   isRunning = false,
   onSend,
+  onStop,
   onSendToAssembly,
   activeOutputName,
   onSlashAction,
@@ -1100,7 +1103,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
             )}
           </div>
 
-          {/* Right: Direct-to-Assembly Anonymous Capsule + Primary Send CTA */}
+          {/* Right: Direct-to-Assembly Anonymous Capsule + Primary Send / Stop CTA */}
           <div className="flex items-center gap-1.5">
             {onSendToAssembly && anySupportsText && (
               <Button
@@ -1123,7 +1126,19 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                 <span>{compact ? "发送到拼接" : "发送到拼接"}</span>
               </Button>
             )}
-            {anySupportsText && hasText ? (
+            {isRunning && onStop ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={onStop}
+                title="停止当前流式生成（已输出的部分内容将保留）"
+                className={compact ? "h-7 px-2.5" : "h-7.5 px-3"}
+              >
+                <Square aria-hidden="true" className="h-3 w-3 fill-current" />
+                <span>停止</span>
+              </Button>
+            ) : anySupportsText && hasText ? (
               <ComposerPrimitive.Send
                 disabled={isRunning}
                 onClick={() => closePicker()}

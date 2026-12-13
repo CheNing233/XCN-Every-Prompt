@@ -68,6 +68,7 @@ export function LibraryTab({ active, portalContainer, onInsertToComposer, onImpo
   const [search, setSearch] = useState("");
   const [revision, setRevision] = useState(0);
   const [items, setItems] = useState<PromptLibraryItem[]>([]);
+  const [promptsDir, setPromptsDir] = useState("resources/prompts/");
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -91,8 +92,11 @@ export function LibraryTab({ active, portalContainer, onInsertToComposer, onImpo
     setLoading(true);
     setListError("");
     void xcnApi.listLibrary({ q: search, kind, favorite, limit: 300 })
-      .then(({ items }) => {
-        if (!ignore) setItems(items ?? []);
+      .then(({ items, prompts_dir }) => {
+        if (!ignore) {
+          setItems(items ?? []);
+          if (prompts_dir) setPromptsDir(prompts_dir);
+        }
       })
       .catch((error: unknown) => {
         if (!ignore) setListError(error instanceof Error ? error.message : String(error));
@@ -236,6 +240,12 @@ export function LibraryTab({ active, portalContainer, onInsertToComposer, onImpo
 
   return (
     <div className="flex min-w-0 flex-col gap-4 text-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
+        <p className="m-0 min-w-0">
+          本地提示词目录 <code className="break-all font-mono text-foreground">{promptsDir}</code>
+        </p>
+        <span>按文件夹自动同步为 <code>.md</code> 预设文件（SQLite FTS5 提供全文检索）</span>
+      </div>
       <form ref={formRef} onSubmit={savePrompt} className="grid gap-4 rounded-xl border border-border bg-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold">{editingId === null ? "新建提示词条目" : "编辑条目 #" + editingId}</h2>

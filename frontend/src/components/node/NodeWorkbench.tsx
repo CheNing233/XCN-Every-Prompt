@@ -33,6 +33,12 @@ import {
 } from "@/lib/assembly";
 import { buildMsgToken } from "@/lib/jinja-tokens";
 import { resolveProcessorMeta, type ProcessorItem } from "@/lib/processor-catalog";
+import {
+  applyStreamEventToMessages,
+  createStreamStopController,
+  formatStreamCompletionStatus,
+  type StreamStopController,
+} from "@/lib/stream-chat";
 import { cn, getSharedPortalRoot } from "@/lib/utils";
 import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useXcnAssistantRuntime";
 import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
@@ -170,6 +176,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const [highlightedMessageId, setHighlightedMessageId] = React.useState<number | null>(null);
   const [secondaryEngines, setSecondaryEngines] = React.useState<string[]>([]);
   const [primaryDismissed, setPrimaryDismissed] = React.useState<boolean>(false);
+  const [outputUndoStack, setOutputUndoStack] = React.useState<OutputSpec[][]>([]);
 
   const [isRunning, setIsRunning] = React.useState(false);
   const [statusMsg, setStatusMsg] = React.useState("已锁定 · 直接输出当前结果");
@@ -180,8 +187,23 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const sessionReqSeqRef = React.useRef<number>(0);
   const sessionGenRef = React.useRef<number>(0);
   const sendingLockRef = React.useRef<boolean>(false);
+  const undoingOutputsRef = React.useRef<boolean>(false);
+  const activeStreamStopRef = React.useRef<StreamStopController | null>(null);
+  const nextTempIdRef = React.useRef<number>(0);
   const deletingPortCountRef = React.useRef<number>(0);
   const deferredReloadRef = React.useRef<string | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      activeStreamStopRef.current?.stop();
+      activeStreamStopRef.current?.cleanup();
+    };
+  }, []);
+
+  const handleStopGeneration = React.useCallback(() => {
+    activeStreamStopRef.current?.stop();
+    setStatus("正在停止生成...");
+  }, []);
 
   const activeSessionIdRef = React.useRef<string>(
     String(snap.composer_state?.session_id || "default")
@@ -544,6 +566,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   );
   const activeSid = String(composerState.session_id || activeSession.id || "default");
 
+  React.useEffect(() => {
+    setOutputUndoStack([]);
+  }, [activeSid]);
+
   const handlePromptChange = React.useCallback(
     (nextPrompt: string) => {
       bridge.setSnapshot({ prompt: nextPrompt });
@@ -649,14 +675,23 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       const cstate = curSnap.composer_state || {};
       const primaryEng = String(curSnap.engine || "direct").trim();
       const primaryCap = resolveProcessorMeta(primaryEng, catalogSources);
+      const resolvedPrimaryEng = primaryCap.value;
+      const validSecondary = Array.from(
+        new Set(
+          secondaryEngines
+            .map((e) => resolveProcessorMeta(e, catalogSources))
+            .filter((cap) => !cap.isSpeakOnly)
+            .map((cap) => cap.value)
+        )
+      );
 
       let dispatchedEngines: string[];
-      if (primaryDismissed && secondaryEngines.length > 0) {
-        dispatchedEngines = [...secondaryEngines];
-      } else if (primaryCap.isSpeakOnly && secondaryEngines.length > 0) {
-        dispatchedEngines = [...secondaryEngines];
+      if (primaryDismissed && validSecondary.length > 0) {
+        dispatchedEngines = [...validSecondary];
+      } else if (primaryCap.isSpeakOnly && validSecondary.length > 0) {
+        dispatchedEngines = [...validSecondary];
       } else {
-        dispatchedEngines = [primaryEng, ...secondaryEngines];
+        dispatchedEngines = [resolvedPrimaryEng, ...validSecondary];
       }
       dispatchedEngines = Array.from(new Set(dispatchedEngines.filter(Boolean)));
       const dispatchedCaps = dispatchedEngines.map((e) => resolveProcessorMeta(e, catalogSources));
@@ -667,6 +702,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       let atts = Array.isArray(cstate.attachments) ? [...cstate.attachments] : [];
 
       const roleSummary = dispatchedCaps.map((c) => c.label).join(" + ");
+      const stopCtrl = createStreamStopController();
+      activeStreamStopRef.current = stopCtrl;
+      const tempIdByStream = new Map<string, number>();
       setIsRunning(true);
       setStatus(`执行中（${roleSummary}）...`);
 
@@ -690,17 +728,44 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             ? cstate.context_turn_ids
             : [];
 
-        const res = await xcnApi.sendMessages(reqSid, {
-          engines: dispatchedEngines,
-          engine: dispatchedEngines[0] || primaryEng,
-          text: anySupportsText ? rawText : "",
-          attachments: atts,
-          llm_task: curSnap.llm_task || "auto",
-          use_context: cstate.use_context !== false,
-          ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
-          seed: Number(curSnap.seed || 0),
-          composer_state: cstate,
-        });
+        const res = await xcnApi.sendMessagesStream(
+          reqSid,
+          {
+            engines: dispatchedEngines,
+            engine: dispatchedEngines[0] || primaryEng,
+            text: anySupportsText ? rawText : "",
+            attachments: atts,
+            llm_task: curSnap.llm_task || "auto",
+            use_context: cstate.use_context !== false,
+            ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
+            seed: Number(curSnap.seed || 0),
+            composer_state: cstate,
+            stream_token: stopCtrl.token,
+          },
+          {
+            signal: stopCtrl.signal,
+            onEvent: (ev) => {
+              if (ev.type === "ready") {
+                stopCtrl.markReady();
+                return;
+              }
+              if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+              setActiveMessages((prev) =>
+                applyStreamEventToMessages(prev, ev, tempIdByStream, nextTempIdRef, reqSid)
+              );
+              if (ev.type === "agent_stage") {
+                const labelMap: Record<string, string> = {
+                  loading_ram: "预热运存…",
+                  loading_vram: "载入显存…",
+                  prefill: "处理输入…",
+                  thinking: "思考中…",
+                  generating: "流式生成中…",
+                };
+                setStatus(`${roleSummary} · ${labelMap[ev.stage] || "执行中…"}`);
+              }
+            },
+          }
+        );
 
         const listRes = await xcnApi.listSessions().catch(() => null);
         if (listRes?.items) setSessionsList(listRes.items);
@@ -748,29 +813,33 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           },
         });
 
-        const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
-        const notice = typeof res.notice === "string" ? res.notice : "";
-        if (errCount > 0) {
-          const msg = `部分角色失败（${errCount} 个），其余结果已保留`;
-          showToast(msg, true);
-          setStatus(msg, "error");
-        } else if (notice) {
-          showToast(notice);
-          setStatus(`已完成（${roleSummary}）· ${notice}`, "ok");
-        } else {
-          const vBadge = res.used_vision ? " · 已识图" : "";
-          setStatus(`已完成（${roleSummary}）${vBadge} · 已释放显存`, "ok");
+        const completion = formatStreamCompletionStatus(roleSummary, res);
+        setStatus(completion.text, completion.tone);
+        if (completion.tone === "error") {
+          showToast(completion.text, true);
+        } else if (typeof res.notice === "string" && res.notice) {
+          showToast(res.notice);
         }
       } catch (err) {
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        setStatus(msg, "error");
-        showToast(msg, true);
+        if (err instanceof DOMException && err.name === "AbortError") {
+          void loadSessionData(reqSid);
+          setStatus("已停止生成", "ok");
+        } else {
+          setActiveMessages((prev) => prev.filter((m) => m.id > 0));
+          const msg = err instanceof Error ? err.message : String(err);
+          setStatus(msg, "error");
+          showToast(msg, true);
+        }
       } finally {
+        stopCtrl.cleanup();
+        if (activeStreamStopRef.current === stopCtrl) {
+          activeStreamStopRef.current = null;
+          setIsRunning(false);
+        }
         sendingLockRef.current = false;
-        setIsRunning(false);
       }
     },
     [
@@ -785,6 +854,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       setStatus,
       updateOutputPreview,
       refreshCachedSessionSnapshot,
+      loadSessionData,
     ]
   );
 
@@ -871,6 +941,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
   const handleRetryMessage = React.useCallback(
     async (messageId: number, opts?: RetryMessageOptions) => {
+      if (sendingLockRef.current) return;
+      sendingLockRef.current = true;
       const reqSid = activeSid;
       const reqGen = sessionGenRef.current;
       const cur = bridge.getSnapshot();
@@ -881,6 +953,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           runSeed = Math.floor(Math.random() * 2147483646) + 1;
         } while (runSeed === opts.prevSeed || runSeed === baseSeed);
       }
+      const stopCtrl = createStreamStopController();
+      activeStreamStopRef.current = stopCtrl;
+      const tempIdByStream = new Map<string, number>();
       setIsRunning(true);
       setStatus(
         opts?.kind === "user"
@@ -890,10 +965,27 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           : "正在重试失败步骤..."
       );
       try {
-        const res = await xcnApi.retryMessage(messageId, {
-          seed: runSeed,
-          composer_state: cur.composer_state,
-        });
+        const res = await xcnApi.retryMessageStream(
+          messageId,
+          {
+            seed: runSeed,
+            composer_state: cur.composer_state,
+            stream_token: stopCtrl.token,
+          },
+          {
+            signal: stopCtrl.signal,
+            onEvent: (ev) => {
+              if (ev.type === "ready") {
+                stopCtrl.markReady();
+                return;
+              }
+              if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+              setActiveMessages((prev) =>
+                applyStreamEventToMessages(prev, ev, tempIdByStream, nextTempIdRef, reqSid)
+              );
+            },
+          }
+        );
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return;
         }
@@ -903,7 +995,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         updateOutputPreview(res.assembled, reqSid);
         void refreshCachedSessionSnapshot(reqSid);
         setStatus(
-          opts?.kind === "user"
+          res.cancelled
+            ? "已停止单步重跑"
+            : opts?.kind === "user"
             ? "已按新种子重新展开该输入"
             : opts?.freshSeed
             ? "已完成单步重跑"
@@ -914,14 +1008,25 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast(msg, true);
-        setStatus(msg, "error");
+        if (err instanceof DOMException && err.name === "AbortError") {
+          void loadSessionData(reqSid);
+          setStatus("已停止单步重跑", "ok");
+        } else {
+          void loadSessionData(reqSid);
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast(msg, true);
+          setStatus(msg, "error");
+        }
       } finally {
-        setIsRunning(false);
+        stopCtrl.cleanup();
+        if (activeStreamStopRef.current === stopCtrl) {
+          activeStreamStopRef.current = null;
+          setIsRunning(false);
+        }
+        sendingLockRef.current = false;
       }
     },
-    [bridge, activeSid, updateOutputPreview, refreshCachedSessionSnapshot, setStatus]
+    [bridge, activeSid, updateOutputPreview, refreshCachedSessionSnapshot, loadSessionData, setStatus]
   );
 
   const handleLockAllMessages = React.useCallback(async () => {
@@ -1019,10 +1124,11 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const handleCommitOutputs = React.useCallback(
     async (
       nextOutputs: OutputSpec[],
-      meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string }
+      meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string; isUndo?: boolean }
     ): Promise<boolean> => {
       const targetSid = activeSid;
       const reqSeq = ++sessionReqSeqRef.current;
+      const prevOutputsSnapshot: OutputSpec[] = JSON.parse(JSON.stringify(sessionOutputs));
       const isDeletingPort = meta?.removedIndex !== undefined;
       if (isDeletingPort) {
         deletingPortCountRef.current += 1;
@@ -1060,6 +1166,19 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         if (res.images) setSessionImages(res.images);
+        if (!meta?.isUndo) {
+          const samePortStructure =
+            prevOutputsSnapshot.length === nextOutputs.length &&
+            prevOutputsSnapshot.every(
+              (o, i) => o.id === nextOutputs[i]?.id && o.kind === nextOutputs[i]?.kind
+            );
+          if (!samePortStructure) {
+            // Port add/delete/reorder shifts LiteGraph slots; clear undo stack to prevent miswiring downstream links.
+            setOutputUndoStack([]);
+          } else if (JSON.stringify(prevOutputsSnapshot) !== JSON.stringify(nextOutputs)) {
+            setOutputUndoStack((prev) => [...prev.slice(-19), prevOutputsSnapshot]);
+          }
+        }
         updateOutputPreview(res.assembled, targetSid);
         void refreshCachedSessionSnapshot(targetSid);
         return true;
@@ -1080,6 +1199,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     [
       bridge,
       activeSid,
+      sessionOutputs,
       activeTurns,
       activeMessages,
       syncCanvasOutputPorts,
@@ -1088,6 +1208,21 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       loadSessionData,
     ]
   );
+
+  const handleUndoOutputs = React.useCallback(async () => {
+    if (undoingOutputsRef.current || outputUndoStack.length === 0) return;
+    undoingOutputsRef.current = true;
+    try {
+      const previous = outputUndoStack[outputUndoStack.length - 1];
+      const ok = await handleCommitOutputs(previous, { isUndo: true });
+      if (ok) {
+        setOutputUndoStack((prev) => prev.slice(0, -1));
+        showToast("已撤销，还原上一轮输出");
+      }
+    } finally {
+      undoingOutputsRef.current = false;
+    }
+  }, [outputUndoStack, handleCommitOutputs]);
 
   const handleTogglePinToTarget = React.useCallback(
     async (msg: ChatMessage) => {
@@ -1296,7 +1431,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       };
       delete nextState.final_snapshot;
       delete nextState.session_snapshot;
-      bridge.setSnapshot({ composer_state: nextState });
+      setSecondaryEngines([]);
+      setPrimaryDismissed(false);
+      bridge.setSnapshot({ engine: "direct", composer_state: nextState });
       await loadSessionData(sid);
       showToast(`已新建会话: ${res.session.title}`);
     } catch (err) {
@@ -1338,7 +1475,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (res.snapshot) {
           bridge.setCachedSessionSnapshot?.(res.snapshot);
         }
-        bridge.setSnapshot({ composer_state: nextState });
+        bridge.setSnapshot({ engine: "direct", composer_state: nextState });
 
         const listRes = await xcnApi.listSessions();
         setSessionsList(listRes.items || []);
@@ -1595,6 +1732,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             activeOutputId={activeOutputId}
             onSelectOutput={setActiveOutputId}
             onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}
+            canUndoOutputs={outputUndoStack.length > 0}
+            onUndoOutputs={handleUndoOutputs}
             turns={activeTurns}
             messages={activeMessages}
             replaySummary={assembled?.replay_summary || null}
@@ -1636,6 +1775,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               onTogglePinToTarget={handleTogglePinToTarget}
               onCreateOutputFromMessage={handleCreateOutputFromMessage}
               onAddHighlightSnippet={handleAddHighlightSnippet}
+              defaultFallbackPolicy={cachedConfig?.replay?.default_fallback_policy ?? "fallback_to_cache"}
               portalContainer={portalContainer}
               className="min-h-[120px] flex-1"
             />
@@ -1680,6 +1820,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               autocompleteSettings={cachedConfig?.autocomplete}
               isRunning={isRunning}
               onSend={handleSendTurn}
+              onStop={handleStopGeneration}
               onSendToAssembly={handleSendDraftToAssembly}
               activeOutputName={targetStringOutput?.name || "prompt"}
               onSlashAction={handleSlashAction}

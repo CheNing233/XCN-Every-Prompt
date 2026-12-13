@@ -310,3 +310,53 @@ dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing]))::backdrop {
   border-color: rgba(248, 113, 113, 0.6);
   color: #fecaca;
 }
+
+/* Native <details> collapsible reasoning drawer (modern-web-guidance: accordion) */
+.xcn-scope details.xcn-thinking-details > summary.xcn-thinking-summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.xcn-scope details.xcn-thinking-details > summary.xcn-thinking-summary::-webkit-details-marker {
+  display: none;
+}
+
+.xcn-scope details.xcn-thinking-details > summary.xcn-thinking-summary .xcn-thinking-chevron {
+  transform: rotate(0deg);
+}
+
+.xcn-scope details.xcn-thinking-details[open] > summary.xcn-thinking-summary .xcn-thinking-chevron {
+  transform: rotate(90deg);
+}
+
+.xcn-scope details.xcn-thinking-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.xcn-scope details.xcn-thinking-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .xcn-scope details.xcn-thinking-details > summary.xcn-thinking-summary .xcn-thinking-chevron {
+    transition: transform 160ms var(--desk-ease-out);
+  }
+
+  .xcn-scope details.xcn-thinking-details::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 180ms;
+    transition-timing-function: var(--desk-ease-out);
+    transition-behavior: allow-discrete;
+  }
+
+  @keyframes xcn-caret-blink {
+    0%, 49% { opacity: 1; }
+    50%, 100% { opacity: 0.15; }
+  }
+
+  .xcn-scope .xcn-stream-caret {
+    animation: xcn-caret-blink 1s steps(1, end) infinite;
+  }
+}

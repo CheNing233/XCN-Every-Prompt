@@ -215,11 +215,24 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           {grouped.length === 0 ? (
             <div className="py-6 text-center text-xs text-muted-foreground">没有匹配的角色</div>
           ) : (
-            grouped.map((section) => (
-              <div key={section.group} className="space-y-0.5">
-                <div className="px-2 pt-1.5 pb-0.5 text-[11px] font-medium text-muted-foreground">
-                  {section.group}
-                </div>
+            grouped.map((section, sectionIdx) => {
+              const isDirectTop =
+                section.group === "直接发言" &&
+                section.items.length === 1 &&
+                section.items[0].item.value === "direct";
+              return (
+              <div
+                key={section.group}
+                className={cn(
+                  "space-y-0.5",
+                  isDirectTop && sectionIdx < grouped.length - 1 && "border-b border-border/70 pb-1.5 mb-1"
+                )}
+              >
+                {!isDirectTop && (
+                  <div className="px-2 pt-1.5 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                    {section.group}
+                  </div>
+                )}
                 {section.items.map(({ item, flatIndex }) => {
                   const isCurrent = item.value === resolvedCurrent.value;
                   const isFocused = flatIndex === activeIdx;
@@ -273,13 +286,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                   );
                 })}
               </div>
-            ))
+              );
+            })
           )}
         </div>
 
         {/* Footer */}
         <div className="border-t border-border bg-background px-2.5 py-1.5 text-[10.5px] text-muted-foreground">
-          仅支持「文本」的模型在附带图片时会自动忽略图片并提示 · 运行完自动释放显存
+          仅列出已添加的角色（可在「角色设置」中添加模型）· 仅支持文本的角色发送时自动忽略附图
         </div>
       </PopoverContent>
     </Popover>

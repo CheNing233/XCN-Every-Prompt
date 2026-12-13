@@ -16,6 +16,7 @@ import {
   Pencil,
   Plug,
   Plus,
+  RotateCcw,
   Scissors,
   Trash2,
   Type,
@@ -70,8 +71,10 @@ export interface OutputPatchbayProps {
   onSelectOutput: (id: string) => void;
   onChangeOutputs: (
     nextOutputs: OutputSpec[],
-    meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string }
-  ) => void;
+    meta?: { removedIndex?: number; removedPortId?: string; nextActiveId?: string; isUndo?: boolean }
+  ) => Promise<boolean> | boolean | void;
+  canUndoOutputs?: boolean;
+  onUndoOutputs?: () => Promise<void> | void;
   turns?: ChatTurn[];
   messages?: ChatMessage[];
   replaySummary?: ReplaySummary | null;
@@ -154,6 +157,8 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
   activeOutputId,
   onSelectOutput,
   onChangeOutputs,
+  canUndoOutputs = false,
+  onUndoOutputs,
   turns = [],
   messages = [],
   replaySummary = null,
@@ -188,6 +193,10 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
   // Wired-port delete confirmation popover
   const [confirmDeleteIdx, setConfirmDeleteIdx] = React.useState<number | null>(null);
   const deleteAnchorRef = React.useRef<HTMLElement | null>(null);
+
+  // Clear-output confirmation popover
+  const [confirmClearId, setConfirmClearId] = React.useState<string | null>(null);
+  const clearAnchorRef = React.useRef<HTMLElement | null>(null);
 
   // Tab strip horizontal scroll controls (hidden native scrollbar + <> arrows)
   const tabStripRef = React.useRef<HTMLDivElement | null>(null);
@@ -590,7 +599,21 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
     const next = safeOutputs.map((o) =>
       o.id === outputId && o.kind === "string" ? { ...o, items: [] } : o
     );
-    onChangeOutputs(next);
+    return onChangeOutputs(next);
+  };
+
+  const requestClearOutputItems = (outputId: string, anchorEl?: HTMLElement | null) => {
+    clearAnchorRef.current = anchorEl || tabBtnRefs.current.get(outputId) || null;
+    setConfirmClearId(outputId);
+  };
+
+  const executeClearOutputItems = async (outputId: string) => {
+    const target = safeOutputs.find((o) => o.id === outputId);
+    setConfirmClearId(null);
+    const committed = await handleClearOutputItems(outputId);
+    if (target && committed !== false) {
+      showToast(`已清空端口「${target.name}」的输出胶囊，可点击「撤销」还原`);
+    }
   };
 
   const handleClearImageForOutput = (outputId: string) => {
@@ -939,21 +962,90 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
           >
             , 逗号
           </Button>
-          {hasItems && (
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => updateActiveStringItems([])}
-              title={
-                isActivePrimaryString
-                  ? "清空胶囊，恢复自动输出最新结果"
-                  : "清空当前端口的全部胶囊"
-              }
-              className="ml-auto h-6 px-1.5 text-[10.5px] text-muted-foreground hover:text-destructive"
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {onUndoOutputs && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={!canUndoOutputs}
+                onClick={() => void onUndoOutputs()}
+                title={
+                  canUndoOutputs
+                    ? "撤销上一轮输出变更（可还原清空或调整前的输出内容）"
+                    : "暂无可撤销的上一轮输出变更"
+                }
+                className="h-6 px-1.5 text-[10.5px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                <RotateCcw aria-hidden="true" className="h-2.5 w-2.5" />
+                撤销
+              </Button>
+            )}
+            <Popover
+              open={confirmClearId === activeOutput.id && (layout !== "inline" || drawerOpen)}
+              onOpenChange={(open) => {
+                if (open) {
+                  setConfirmClearId(activeOutput.id);
+                } else if (confirmClearId === activeOutput.id) {
+                  setConfirmClearId(null);
+                }
+              }}
             >
-              清空
-            </Button>
-          )}
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={!hasItems}
+                  title={
+                    hasItems
+                      ? isActivePrimaryString
+                        ? "清空输出胶囊（需二次确认），恢复自动输出最新结果"
+                        : "清空当前端口的全部输出胶囊（需二次确认）"
+                      : "当前端口暂无可清空的输出胶囊"
+                  }
+                  className="h-6 px-1.5 text-[10.5px] text-muted-foreground hover:text-destructive disabled:opacity-40"
+                >
+                  清空输出
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                container={portalContainer}
+                align="end"
+                side="bottom"
+                sideOffset={6}
+                className="w-64 space-y-2 p-2.5"
+                onPointerDown={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start gap-1.5 text-[11.5px] text-foreground">
+                  <AlertTriangle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+                  <span>
+                    确认清空端口「{activeOutput.name}」的 {activeStringItems.length} 个输出胶囊？清空后可点击旁边的「撤销」还原上一轮。
+                  </span>
+                </div>
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    autoFocus
+                    onClick={() => setConfirmClearId(null)}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="destructive"
+                    onClick={() => executeClearOutputItems(activeOutput.id)}
+                  >
+                    确认清空
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
         </div>
 
         {/* Unified Capsule Sequence Strip (1 capsule = direct output, N capsules = assembly) */}
@@ -1280,6 +1372,20 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
                   )}
                   连线图
                 </Button>
+                {onUndoOutputs && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={!canUndoOutputs}
+                    onClick={() => void onUndoOutputs()}
+                    title={canUndoOutputs ? "撤销上一轮输出变更" : "暂无可撤销的上一轮输出变更"}
+                    className="h-6 px-1 text-[10.5px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+                  >
+                    <RotateCcw aria-hidden="true" className="h-2.5 w-2.5" />
+                    撤销
+                  </Button>
+                )}
                 {imgOutput.source !== "unbound" && (
                   <Button
                     size="xs"
@@ -1389,15 +1495,29 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
             >
               {metaDesc}
             </span>
-            {imgOutput.source !== "unbound" && (
-              <button
-                type="button"
-                onClick={handleClearImageBinding}
-                className="shrink-0 text-[10px] text-muted-foreground hover:text-destructive"
-              >
-                解绑
-              </button>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onUndoOutputs && (
+                <button
+                  type="button"
+                  disabled={!canUndoOutputs}
+                  onClick={() => void onUndoOutputs()}
+                  title={canUndoOutputs ? "撤销上一轮输出变更" : "暂无可撤销的上一轮输出变更"}
+                  className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+                >
+                  <RotateCcw aria-hidden="true" className="h-2.5 w-2.5" />
+                  撤销
+                </button>
+              )}
+              {imgOutput.source !== "unbound" && (
+                <button
+                  type="button"
+                  onClick={handleClearImageBinding}
+                  className="shrink-0 text-[10px] text-muted-foreground hover:text-destructive"
+                >
+                  解绑
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -2087,6 +2207,62 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
         </PopoverContent>
       </Popover>
 
+      {/* Clear-Output Confirmation Popover (for right-clicking an inactive port tab or collapsed drawer) */}
+      <Popover
+        open={
+          confirmClearId !== null &&
+          (confirmClearId !== activeOutput.id || (layout === "inline" && !drawerOpen))
+        }
+        onOpenChange={(open) => {
+          if (!open) setConfirmClearId(null);
+        }}
+      >
+        <PopoverAnchor virtualRef={clearAnchorRef} />
+        <PopoverContent
+          container={portalContainer}
+          align="start"
+          side="bottom"
+          sideOffset={6}
+          className="w-64 space-y-2 p-2.5"
+          onPointerDown={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
+          {(() => {
+            const target = confirmClearId ? safeOutputs.find((o) => o.id === confirmClearId) : null;
+            if (!target || target.kind !== "string") return null;
+            return (
+              <>
+                <div className="flex items-start gap-1.5 text-[11.5px] text-foreground">
+                  <AlertTriangle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+                  <span>
+                    确认清空端口「{target.name}」的 {(target.items || []).length} 个输出胶囊？清空后可点击「撤销」还原上一轮。
+                  </span>
+                </div>
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    autoFocus
+                    onClick={() => setConfirmClearId(null)}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="destructive"
+                    onClick={() => executeClearOutputItems(target.id)}
+                  >
+                    确认清空
+                  </Button>
+                </div>
+              </>
+            );
+          })()}
+        </PopoverContent>
+      </Popover>
+
       {/* Right-Click Context Menu for Output Port Tabs */}
       {portContextMenu &&
         contextTarget &&
@@ -2174,8 +2350,10 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
                   type="button"
                   role="menuitem"
                   onClick={() => {
+                    const targetId = contextTarget.out.id;
+                    const anchor = tabBtnRefs.current.get(targetId) || null;
                     setPortContextMenu(null);
-                    handleClearOutputItems(contextTarget.out.id);
+                    requestClearOutputItems(targetId, anchor);
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
                 >

@@ -5,9 +5,11 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Check,
+  ChevronRight,
   Copy,
   CornerUpLeft,
   ImagePlus,
+  Loader2,
   Lock,
   MessageSquareQuote,
   Pencil,
@@ -87,6 +89,7 @@ export interface ChatTimelineProps {
   onCreateOutputFromMessage?: (message: ChatMessage) => Promise<void> | void;
   onAddHighlightSnippet?: (payload: HighlightSnippetPayload) => Promise<void> | void;
   onCopyMessage?: (message: ChatMessage) => void;
+  defaultFallbackPolicy?: "fail_fast" | "fallback_to_cache";
   compact?: boolean;
   className?: string;
   portalContainer?: HTMLElement | null;
@@ -118,6 +121,7 @@ interface TimelineContextValue {
   onTogglePinToTarget?: ChatTimelineProps["onTogglePinToTarget"];
   onCreateOutputFromMessage?: ChatTimelineProps["onCreateOutputFromMessage"];
   onCopyMessage?: ChatTimelineProps["onCopyMessage"];
+  defaultFallbackPolicy: "fail_fast" | "fallback_to_cache";
   compact: boolean;
   portalContainer?: HTMLElement | null;
 }
@@ -173,18 +177,44 @@ function formatSpeakerParts(msg: ChatMessage): { seq: string; name: string; prot
   return { seq: `#${msg.seq}`, name, proto };
 }
 
+function formatStreamStageLabel(stage?: string): string {
+  switch (stage) {
+    case "loading_ram":
+      return "预热运存…";
+    case "loading_vram":
+      return "载入显存…";
+    case "prefill":
+      return "处理输入…";
+    case "thinking":
+      return "思考中…";
+    case "generating":
+      return "生成中…";
+    default:
+      return "准备中…";
+  }
+}
+
 function formatMetaSummary(msg: ChatMessage): string {
   const meta = msg.meta || {};
+  if (meta.streaming) return "";
   const parts: string[] = [];
   if (meta.elapsed_ms !== undefined && meta.elapsed_ms !== null) {
     parts.push(`${meta.elapsed_ms}ms`);
   }
+  if (meta.cached_in_vram) {
+    parts.push("显存热复用");
+  } else if (typeof meta.load_ms === "number" && meta.load_ms > 0) {
+    parts.push(`加载 ${meta.load_ms}ms`);
+  }
   if (meta.used_vision) {
     parts.push("识图");
   }
+  if (meta.stopped) {
+    parts.push("已停止");
+  }
   if (typeof meta.vram_mb === "number" && meta.vram_mb > 0) {
     parts.push(`显存 ${Math.round(meta.vram_mb)}MB`);
-  } else if (meta.vram_released) {
+  } else if (meta.vram_released && !meta.cached_in_vram) {
     parts.push("已释放显存");
   }
   if (meta.edited) {
@@ -195,6 +225,55 @@ function formatMetaSummary(msg: ChatMessage): string {
   }
   return parts.join(" · ");
 }
+
+const ThinkingDisclosure: React.FC<{
+  reasoning: string;
+  isStreaming: boolean;
+  isThinkingStage: boolean;
+}> = ({ reasoning, isStreaming, isThinkingStage }) => {
+  const detailsRef = React.useRef<HTMLDetailsElement | null>(null);
+  const userInteractedRef = React.useRef(false);
+
+  React.useEffect(() => {
+    const el = detailsRef.current;
+    if (!el || userInteractedRef.current) return;
+    if (isStreaming && isThinkingStage) {
+      el.open = true;
+    } else if (isStreaming && !isThinkingStage) {
+      el.open = false;
+    }
+  }, [isStreaming, isThinkingStage]);
+
+  return (
+    <details
+      ref={detailsRef}
+      className="xcn-thinking-details mb-1.5 rounded-md border border-border/70 bg-secondary/35"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <summary
+        onClick={() => {
+          userInteractedRef.current = true;
+        }}
+        className="xcn-thinking-summary flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-foreground select-none hover:text-foreground"
+      >
+        <ChevronRight aria-hidden="true" className="xcn-thinking-chevron h-3 w-3 shrink-0" />
+        <span>{isStreaming && isThinkingStage ? "正在思考…" : "思考过程"}</span>
+        <span className="font-mono text-[10px] opacity-75 tabular-nums">
+          ({reasoning.length} 字)
+        </span>
+      </summary>
+      <div
+        onWheel={(e) => {
+          const el = e.currentTarget;
+          if (el.scrollHeight > el.clientHeight + 2) e.stopPropagation();
+        }}
+        className="max-h-40 overflow-y-auto border-t border-border/60 px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-words text-muted-foreground select-text"
+      >
+        {reasoning}
+      </div>
+    </details>
+  );
+};
 
 function computeLocalDependencyNotice(
   msg: ChatMessage,
@@ -323,6 +402,7 @@ const StepConfigPopover: React.FC<{
   msg: ChatMessage;
   priorMessages: ChatMessage[];
   busy: boolean;
+  defaultFallbackPolicy: "fail_fast" | "fallback_to_cache";
   portalContainer?: HTMLElement | null;
   onSave: (patch: {
     input_binding?: InputBinding | null;
@@ -330,7 +410,7 @@ const StepConfigPopover: React.FC<{
     max_retries?: number;
     muted_from_ctx?: boolean;
   }) => Promise<void> | void;
-}> = ({ msg, priorMessages, busy, portalContainer, onSave }) => {
+}> = ({ msg, priorMessages, busy, defaultFallbackPolicy, portalContainer, onSave }) => {
   const [open, setOpen] = React.useState(false);
   const [textSourceKey, setTextSourceKey] = React.useState<string>("auto");
   const [selectedImageKeys, setSelectedImageKeys] = React.useState<Set<string>>(new Set());
@@ -338,7 +418,7 @@ const StepConfigPopover: React.FC<{
     "merge_all" | "take_first" | "take_last" | "strict_one"
   >("merge_all");
   const [fallbackPolicy, setFallbackPolicy] = React.useState<"fail_fast" | "fallback_to_cache">(
-    "fail_fast"
+    defaultFallbackPolicy
   );
   const [maxRetries, setMaxRetries] = React.useState<number>(0);
   const [muted, setMuted] = React.useState<boolean>(false);
@@ -371,11 +451,15 @@ const StepConfigPopover: React.FC<{
     setSelectedImageKeys(keys);
     setCardinality(ib.image_cardinality || "merge_all");
     setFallbackPolicy(
-      msg.meta?.fallback_policy === "fallback_to_cache" ? "fallback_to_cache" : "fail_fast"
+      msg.meta?.fallback_policy === "fail_fast"
+        ? "fail_fast"
+        : msg.meta?.fallback_policy === "fallback_to_cache"
+        ? "fallback_to_cache"
+        : defaultFallbackPolicy
     );
     setMaxRetries(typeof msg.meta?.max_retries === "number" ? msg.meta.max_retries : 0);
     setMuted(Boolean(msg.muted_from_ctx));
-  }, [open, msg, priorMessages]);
+  }, [open, msg, priorMessages, defaultFallbackPolicy]);
 
   const imageProducingPrior = React.useMemo(
     () => priorMessages.filter((m) => Array.isArray(m.attachments) && m.attachments.length > 0),
@@ -556,8 +640,8 @@ const StepConfigPopover: React.FC<{
               }
               className="h-7 w-full rounded-md border border-input bg-background px-2 text-[11px] text-foreground"
             >
-              <option value="fail_fast">立即中止</option>
               <option value="fallback_to_cache">使用上次缓存</option>
+              <option value="fail_fast">立即中止</option>
             </select>
           </div>
           {isApiStep && (
@@ -888,8 +972,11 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
   if (!ctx) return null;
 
   const meta = msg.meta || {};
-  const isError = meta.status === "error";
+  const isStreaming = Boolean(meta.streaming);
+  const isError = !isStreaming && meta.status === "error";
   const isFallback = Boolean(meta.fallback_used || meta.status === "fallback");
+  const reasoningText = typeof meta.reasoning === "string" ? meta.reasoning : "";
+  const isThinkingStage = meta.stream_stage === "thinking";
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
   const isEditing = ctx.editingMessageId === msg.id;
   const isHighlighted = ctx.highlightedMessageId === msg.id;
@@ -1029,11 +1116,18 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 · {String(meta.notice)}
               </span>
             )}
+            {isStreaming && (
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-info">
+                <Loader2 aria-hidden="true" className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                <span>{formatStreamStageLabel(meta.stream_stage)}</span>
+              </span>
+            )}
             {metaSummary && (
               <span className="text-[10.5px] font-mono text-muted-foreground tabular-nums">{metaSummary}</span>
             )}
           </div>
 
+          {!isStreaming && (
           <div className="flex flex-wrap items-center gap-1">
             <StepLockButton
               msg={msg}
@@ -1053,6 +1147,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               msg={msg}
               priorMessages={priorMessages}
               busy={isBusy}
+              defaultFallbackPolicy={ctx.defaultFallbackPolicy}
               portalContainer={ctx.portalContainer}
               onSave={async (patch) => {
                 ctx.setBusyMessageId(msg.id);
@@ -1064,6 +1159,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               }}
             />
           </div>
+          )}
         </div>
 
         {/* Output Images produced by this agent step */}
@@ -1112,7 +1208,16 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
           </div>
         )}
 
-        {/* Error Body OR Inline Edit OR Regular Text Body */}
+        {/* Collapsible <think> reasoning disclosure (live during thinking & inspectable after completion) */}
+        {!isError && reasoningText && (
+          <ThinkingDisclosure
+            reasoning={reasoningText}
+            isStreaming={isStreaming}
+            isThinkingStage={isThinkingStage}
+          />
+        )}
+
+        {/* Error Body OR Inline Edit OR Regular / Streaming Text Body */}
         {isError ? (
           <div className="space-y-2 rounded-md border border-destructive/35 bg-background px-2.5 py-2 text-xs">
             <div className="flex items-start gap-1.5 text-foreground">
@@ -1207,12 +1312,28 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               ctx.compact ? "text-[11px]" : "text-[11.5px]"
             )}
           >
-            {msg.text || "(空)"}
+            {isStreaming ? (
+              msg.text ? (
+                <>
+                  {msg.text}
+                  <span
+                    aria-hidden="true"
+                    className="xcn-stream-caret ml-0.5 inline-block h-3.5 w-1.5 align-text-bottom rounded-[1px] bg-primary"
+                  />
+                </>
+              ) : (
+                <span className="text-muted-foreground">
+                  {formatStreamStageLabel(meta.stream_stage)}
+                </span>
+              )
+            ) : (
+              msg.text || "(空)"
+            )}
           </div>
         )}
 
-        {/* Action Bar (for normal non-error agent bubbles) */}
-        {!isError && (
+        {/* Action Bar (for normal non-error, non-streaming agent bubbles) */}
+        {!isError && !isStreaming && (
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex flex-wrap items-center gap-1">
               <Button
@@ -1380,6 +1501,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
   onCreateOutputFromMessage,
   onAddHighlightSnippet,
   onCopyMessage,
+  defaultFallbackPolicy = "fallback_to_cache",
   compact = false,
   className,
   portalContainer,
@@ -1527,6 +1649,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       onTogglePinToTarget,
       onCreateOutputFromMessage,
       onCopyMessage,
+      defaultFallbackPolicy,
       compact,
       portalContainer,
     }),
@@ -1553,6 +1676,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       onTogglePinToTarget,
       onCreateOutputFromMessage,
       onCopyMessage,
+      defaultFallbackPolicy,
       compact,
       portalContainer,
     ]

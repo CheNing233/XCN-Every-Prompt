@@ -48,8 +48,12 @@ export function convertChatMessageToThreadMessage(msg: ChatMessage): ThreadMessa
     ],
     createdAt: msg.created_at ? new Date(msg.created_at * 1000) : undefined,
     status: !isUser
-      ? msg.meta?.status === "error"
+      ? msg.meta?.streaming
+        ? { type: "running" }
+        : msg.meta?.status === "error"
         ? { type: "incomplete", reason: "error", error: msg.meta.error_message }
+        : msg.meta?.stopped
+        ? { type: "incomplete", reason: "cancelled" }
         : { type: "complete", reason: "stop" }
       : undefined,
     metadata: {

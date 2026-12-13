@@ -156,7 +156,7 @@ export function WildcardsSubTab({ active, portalContainer, config, onConfigSaved
   const isNew = selection === "";
   const editable = isNew || (file?.editable === true && file.writable && !file.truncated);
   const busy = pending !== null;
-  const localDir = catalog.localDir || "data/wildcards/";
+  const localDir = catalog.localDir || "resources/wildcards/";
 
   function openEditor(name: string | null, reveal = false) {
     setSelection(name);
