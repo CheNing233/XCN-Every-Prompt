@@ -11,7 +11,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import ConfigManager, DATA_DIR, get_config_manager, resolve_skill_entry
 from .database import MessageUpdateConflict, PromptDatabase, get_database
@@ -153,7 +153,7 @@ class AttachmentStore:
     """Safe local storage for image attachments pasted/dropped into the Composer node."""
 
     def __init__(self, base_dir: Optional[Path] = None) -> None:
-        self.base_dir = Path(base_dir) if base_dir else (DATA_DIR / "attachments")
+        self.base_dir = Path(base_dir) if base_dir else get_config_manager().attachments_dir
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def resolve_safe(self, filename: str) -> Optional[Path]:
@@ -364,7 +364,7 @@ class PromptPipeline:
         self.wildcards = wildcards or get_wildcard_engine()
         self.wd14 = wd14 or get_wd14_engine()
         self.llm = llm or get_llm_engine()
-        self.attachments = attachments or AttachmentStore(self.config_manager.data_dir / "attachments")
+        self.attachments = attachments or AttachmentStore(self.config_manager.attachments_dir)
         self._local_exec_lock = threading.Lock()
         self._diag_lock = threading.Lock()
         self._last_diagnostics: Dict[str, Dict[str, Any]] = {}
@@ -1515,8 +1515,19 @@ class PromptPipeline:
         pin_immediately: bool = False,
         raise_on_error: bool = False,
         actor: Optional[Dict[str, Any]] = None,
+        on_stream: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        evict_after: bool = False,
     ) -> Dict[str, Any]:
         """Execute single Render + single/multi-role Fan-out Process, writing QAAAAAA atomic messages."""
+        def _emit(payload: Dict[str, Any]) -> None:
+            if on_stream is None:
+                return
+            try:
+                on_stream(payload)
+            except Exception:
+                pass
+
         state = parse_composer_state(composer_state)
         sid = (session_id or state.get("session_id") or "default").strip() or "default"
         raw_engines = [str(e).strip() for e in (engines or []) if str(e).strip()]
@@ -1718,6 +1729,8 @@ class PromptPipeline:
                     meta=user_meta,
                     pin_immediately=(pin_immediately and is_speak_only),
                 )
+                if user_msg is not None:
+                    _emit({"type": "user_message", "message": user_msg})
 
             if is_speak_only:
                 assembled = self.assemble_session_output(
@@ -1757,8 +1770,9 @@ class PromptPipeline:
                 }
 
             # --- Stage 3: Process Fan-out (shared R and S_before) ---
-            def _run_one_processor(eng_id: str, proc: BaseProcessor) -> Dict[str, Any]:
+            def _run_one_processor(idx: int, eng_id: str, proc: BaseProcessor) -> Dict[str, Any]:
                 pt0 = time.perf_counter()
+                stream_id = f"s_{idx}_{uuid.uuid4().hex[:8]}"
                 step_binding = self._build_input_binding_for_send(
                     explicit_binding=input_binding,
                     pub_atts=pub_atts,
@@ -1776,6 +1790,49 @@ class PromptPipeline:
                     messages_override=messages_before,
                     context_policy=proc.spec.context_policy,
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    return {
+                        "ok": False,
+                        "cancelled_empty": True,
+                        "stream_id": stream_id,
+                        "index": idx,
+                        "engine": eng_id,
+                        "proc": proc,
+                        "step_binding": step_binding,
+                        "ctx_seqs": ctx_seqs,
+                        "elapsed_ms": 0,
+                    }
+
+                _emit({
+                    "type": "agent_start",
+                    "stream_id": stream_id,
+                    "index": idx,
+                    "engine": eng_id,
+                    "actor": proc.to_actor_dict(),
+                    "reply_to": user_msg["id"] if user_msg else None,
+                })
+
+                def _step_stream(ev: Dict[str, Any]) -> None:
+                    etype = ev.get("type")
+                    if etype == "stage":
+                        _emit({
+                            "type": "agent_stage",
+                            "stream_id": stream_id,
+                            "index": idx,
+                            "engine": eng_id,
+                            "stage": str(ev.get("stage") or "generating"),
+                            **{k: v for k, v in ev.items() if k not in ("type", "stage")},
+                        })
+                    elif etype == "delta":
+                        _emit({
+                            "type": "agent_delta",
+                            "stream_id": stream_id,
+                            "index": idx,
+                            "engine": eng_id,
+                            "content": str(ev.get("content") or ""),
+                            "reasoning": str(ev.get("reasoning") or ""),
+                        })
+
                 try:
                     if proc.spec.text_input == "required" and not (eff_rendered_body or eff_rendered_full).strip():
                         raise ReplayContractError({
@@ -1827,6 +1884,9 @@ class PromptPipeline:
                         input_binding=step_binding,
                         extra_notice=card_notice,
                         llm_task=llm_task,
+                        on_stream=_step_stream if on_stream is not None else None,
+                        cancel_event=cancel_event,
+                        evict_after=evict_after,
                     )
 
                     if proc.is_local_heavy():
@@ -1835,13 +1895,37 @@ class PromptPipeline:
                     else:
                         out = proc.run(inp)
 
-                    self._check_output_guard(
-                        proc.spec,
-                        out,
-                        max_images=max_images,
-                        cardinality=eff_cardinality,
-                    )
                     elapsed_ms = round((time.perf_counter() - pt0) * 1000)
+                    is_cancelled = bool((out.meta or {}).get("cancelled")) or (
+                        cancel_event is not None and cancel_event.is_set()
+                    )
+                    if is_cancelled:
+                        if not str(out.text or "").strip() and not (out.attachments or []):
+                            _emit({
+                                "type": "agent_cancelled",
+                                "stream_id": stream_id,
+                                "index": idx,
+                                "engine": eng_id,
+                                "has_partial": False,
+                            })
+                            return {
+                                "ok": False,
+                                "cancelled_empty": True,
+                                "stream_id": stream_id,
+                                "index": idx,
+                                "engine": eng_id,
+                                "proc": proc,
+                                "step_binding": step_binding,
+                                "ctx_seqs": ctx_seqs,
+                                "elapsed_ms": elapsed_ms,
+                            }
+                    else:
+                        self._check_output_guard(
+                            proc.spec,
+                            out,
+                            max_images=max_images,
+                            cardinality=eff_cardinality,
+                        )
 
                     # Compute params_summary matching existing conventions
                     if eng_id in ("tagger", "tagger_merge") or eng_id.startswith("tagger:"):
@@ -1855,9 +1939,12 @@ class PromptPipeline:
 
                     return {
                         "ok": True,
+                        "stream_id": stream_id,
+                        "index": idx,
                         "engine": eng_id,
                         "proc": proc,
                         "output": out,
+                        "stopped": is_cancelled,
                         "step_binding": step_binding,
                         "ctx_seqs": ctx_seqs,
                         "params_summary": psummary,
@@ -1869,6 +1956,8 @@ class PromptPipeline:
                     err_code = (diag or {}).get("code") or ("MISSING_IMAGE" if "MISSING_IMAGE" in str(exc) else "EXECUTION_ERROR")
                     return {
                         "ok": False,
+                        "stream_id": stream_id,
+                        "index": idx,
                         "engine": eng_id,
                         "proc": proc,
                         "error": exc,
@@ -1892,16 +1981,21 @@ class PromptPipeline:
 
             if concurrent_tasks:
                 with ThreadPoolExecutor(max_workers=min(4, len(concurrent_tasks))) as pool:
-                    fut_map = {pool.submit(_run_one_processor, eid, proc): idx for idx, eid, proc in concurrent_tasks}
+                    fut_map = {pool.submit(_run_one_processor, idx, eid, proc): idx for idx, eid, proc in concurrent_tasks}
                     for fut, idx in fut_map.items():
                         results_by_idx[idx] = fut.result()
 
             for idx, eid, proc in serial_tasks:
-                results_by_idx[idx] = _run_one_processor(eid, proc)
+                results_by_idx[idx] = _run_one_processor(idx, eid, proc)
 
             ordered_results = [results_by_idx[i] for i in range(len(active_procs))]
 
-            if raise_on_error and len(ordered_results) == 1 and not ordered_results[0]["ok"]:
+            if (
+                raise_on_error
+                and len(ordered_results) == 1
+                and not ordered_results[0]["ok"]
+                and not ordered_results[0].get("cancelled_empty")
+            ):
                 # Clean up user message if legacy single-turn execute_chat_turn failed
                 if user_msg is not None:
                     self.db.delete_message(user_msg["id"])
@@ -1917,10 +2011,13 @@ class PromptPipeline:
                 history_llm_mode = "+".join(s["id"] for s in resolved_skills)
 
             for r in ordered_results:
+                if r.get("cancelled_empty"):
+                    continue
                 proc = r["proc"]
                 eng_id = r["engine"]
                 if r["ok"]:
                     out: ProcessOutput = r["output"]
+                    out_meta = out.meta or {}
                     if not first_notice and out.notice:
                         first_notice = out.notice
                     if out.used_vision:
@@ -1932,12 +2029,17 @@ class PromptPipeline:
                         and len(context_message_ids) == 0
                         and not context_turn_ids
                     )
-                    agent_meta = {
+                    vram_released_flag = (
+                        bool(out_meta["vram_released"])
+                        if "vram_released" in out_meta
+                        else True
+                    )
+                    agent_meta: Dict[str, Any] = {
                         "engine": eng_id,
                         "model_used": out.model_used,
                         "elapsed_ms": r["elapsed_ms"],
                         "used_vision": out.used_vision,
-                        "vram_released": True,
+                        "vram_released": vram_released_flag,
                         "replayable": proc.spec.replayable,
                         "status": "ok",
                         "skills": [{"id": s["id"], "label": s["label"]} for s in resolved_skills],
@@ -1952,6 +2054,17 @@ class PromptPipeline:
                         "last_good_cache": {"text": out.text, "attachments": out.attachments},
                         **({"notice": out.notice} if out.notice else {}),
                     }
+                    if out_meta.get("reasoning"):
+                        agent_meta["reasoning"] = str(out_meta["reasoning"])
+                    if out_meta.get("load_ms") is not None:
+                        agent_meta["load_ms"] = int(out_meta["load_ms"])
+                    if out_meta.get("gen_ms") is not None:
+                        agent_meta["gen_ms"] = int(out_meta["gen_ms"])
+                    if out_meta.get("cached_in_vram"):
+                        agent_meta["cached_in_vram"] = True
+                    if r.get("stopped") or out_meta.get("cancelled"):
+                        agent_meta["stopped"] = True
+
                     a_msg = self.db.add_message(
                         session_id=sid,
                         kind="agent",
@@ -1967,6 +2080,13 @@ class PromptPipeline:
                         pin_immediately=pin_immediately and (len(ordered_results) == 1 or len(agent_msgs) == 0),
                     )
                     agent_msgs.append(a_msg)
+                    _emit({
+                        "type": "agent_done",
+                        "stream_id": r["stream_id"],
+                        "index": r["index"],
+                        "engine": eng_id,
+                        "message": a_msg,
+                    })
                 else:
                     explicit_ctx_ids = context_message_ids or context_turn_ids
                     err_meta = {
@@ -2010,6 +2130,29 @@ class PromptPipeline:
                         "message": r["error_message"],
                         "diagnostic": r["diagnostic"],
                     })
+                    _emit({
+                        "type": "agent_error",
+                        "stream_id": r["stream_id"],
+                        "index": r["index"],
+                        "engine": eng_id,
+                        "message": err_msg,
+                        "code": r["error_code"],
+                        "error": r["error_message"],
+                    })
+
+            all_cancelled_empty = bool(ordered_results) and all(r.get("cancelled_empty") for r in ordered_results)
+            any_cancelled = all_cancelled_empty or any(
+                bool(r.get("stopped")) or bool(r.get("cancelled_empty"))
+                for r in ordered_results
+            )
+            # If every processor was cancelled before producing any body/attachment, remove the orphaned
+            # user prompt bubble so `project_turns_from_messages()` / `auto_latest` never exposes raw input as output.
+            if all_cancelled_empty and user_msg is not None and not agent_msgs:
+                try:
+                    self.db.delete_message(user_msg["id"])
+                except Exception:
+                    pass
+                user_msg = None
 
             assembled = self.assemble_session_output(
                 sid,
@@ -2020,7 +2163,7 @@ class PromptPipeline:
             )
 
             history_entry = None
-            if auto_archive and assembled["prompt"]:
+            if auto_archive and assembled["prompt"] and not all_cancelled_empty:
                 history_entry = self.db.record_history(
                     final_prompt=assembled["prompt"],
                     negative_prompt=assembled["negative"],
@@ -2052,6 +2195,7 @@ class PromptPipeline:
                 "model_used": first_model_used,
                 "used_vision": any_vision,
                 "notice": first_notice,
+                "cancelled": any_cancelled,
                 "errors": errors,
                 "history_id": history_entry["id"] if history_entry else None,
             }
@@ -2266,7 +2410,7 @@ class PromptPipeline:
             fallback_policy_default
             or sess_rcfg.get("default_fallback_policy")
             or cfg_replay.get("default_fallback_policy")
-            or "fail_fast"
+            or "fallback_to_cache"
         )
         max_images = int(
             max_images_override
@@ -2467,9 +2611,28 @@ class PromptPipeline:
 
                 # Unlocked & replayable step
                 sub_seed = derive_seed(seed, mseq)
-                step_policy = str(meta.get("fallback_policy") or default_fallback)
+                proc: Optional[BaseProcessor] = None
+                step_cardinality = str(ib.get("image_cardinality") or "merge_all")
+                role_cfg: Dict[str, Any] = {}
+                if msg["kind"] == "agent":
+                    eng_hint = str(meta.get("engine") or actor.get("id") or "")
+                    if eng_hint.startswith("llm:"):
+                        pid_hint = eng_hint.split(":", 1)[1].strip()
+                        if pid_hint and pid_hint != "default" and not pid_hint.startswith("file:"):
+                            profiles = self.config_manager.get().get("llm", {}).get("profiles", [])
+                            role_cfg = next((p for p in profiles if isinstance(p, dict) and p.get("id") == pid_hint), {}) or {}
+                    elif eng_hint.startswith("tagger:role:"):
+                        rid_hint = eng_hint.split(":", 2)[2].strip()
+                        troles = self.config_manager.get().get("tagger", {}).get("roles", [])
+                        role_cfg = next((r for r in troles if isinstance(r, dict) and r.get("id") == rid_hint), {}) or {}
+
+                step_policy = str(
+                    meta.get("fallback_policy")
+                    or role_cfg.get("fallback_policy")
+                    or default_fallback
+                )
                 if step_policy not in ("fail_fast", "fallback_to_cache"):
-                    step_policy = "fail_fast"
+                    step_policy = "fallback_to_cache"
 
                 try:
                     if msg["kind"] == "user":
@@ -2613,8 +2776,13 @@ class PromptPipeline:
                     )
 
                     is_api_proc = isinstance(proc, OpenAIAPIProcessor) or proc.spec.badge_protocol == "API"
+                    raw_max_ret = (
+                        meta.get("max_retries")
+                        if meta.get("max_retries") is not None
+                        else role_cfg.get("max_retries", default_max_retries)
+                    )
                     max_ret = (
-                        max(0, min(2, int(meta.get("max_retries", default_max_retries))))
+                        max(0, min(2, int(raw_max_ret)))
                         if is_api_proc
                         else 0
                     )
@@ -2650,6 +2818,7 @@ class PromptPipeline:
                         cardinality=eff_out_card,
                     )
 
+                    out_res_meta = out_res.meta or {}
                     meta["model_used"] = out_res.model_used or meta.get("model_used", "")
                     meta["used_vision"] = out_res.used_vision
                     meta["elapsed_ms"] = round((time.perf_counter() - pt_start) * 1000)
@@ -2658,10 +2827,26 @@ class PromptPipeline:
                     meta["retry_count"] = retry_count
                     meta["status"] = "ok"
                     meta["fallback_used"] = False
+                    clear_keys = ["error_code", "error_message", "fanout_error", "stopped"]
+                    if out_res_meta.get("reasoning"):
+                        meta["reasoning"] = str(out_res_meta["reasoning"])
+                    else:
+                        meta.pop("reasoning", None)
+                        clear_keys.append("reasoning")
+                    if out_res_meta.get("load_ms") is not None:
+                        meta["load_ms"] = int(out_res_meta["load_ms"])
+                    if out_res_meta.get("gen_ms") is not None:
+                        meta["gen_ms"] = int(out_res_meta["gen_ms"])
+                    if out_res_meta.get("cached_in_vram"):
+                        meta["cached_in_vram"] = True
+                    else:
+                        meta.pop("cached_in_vram", None)
+                        clear_keys.append("cached_in_vram")
                     if out_res.notice:
                         meta["notice"] = out_res.notice
                     else:
                         meta.pop("notice", None)
+                        clear_keys.append("notice")
                     meta.pop("error_code", None)
                     meta.pop("error_message", None)
                     meta["last_good_cache"] = {
@@ -2669,9 +2854,6 @@ class PromptPipeline:
                         "attachments": list(out_res.attachments or []),
                     }
 
-                    clear_keys = ["error_code", "error_message", "fanout_error"]
-                    if not out_res.notice:
-                        clear_keys.append("notice")
                     agent_patch = {
                         "rendered_text": user_body,
                         "text": out_res.text,
@@ -2713,7 +2895,23 @@ class PromptPipeline:
                             valid_cached_atts.append(ca)
                         if atts_ok and (bool(cached_text.strip()) or bool(valid_cached_atts)):
                             try:
-                                fb_spec = SpeakOnlyProcessor().spec if msg["kind"] == "user" else proc.spec
+                                if msg["kind"] == "user":
+                                    fb_spec = SpeakOnlyProcessor().spec
+                                elif proc is not None:
+                                    fb_spec = proc.spec
+                                else:
+                                    fb_spec = ProcessorSpec(
+                                        id=str(meta.get("engine") or actor.get("id") or "agent"),
+                                        display_name=str(actor.get("name") or "Agent"),
+                                        badge_protocol="LOCAL",
+                                        text_input="optional",
+                                        image_input="optional",
+                                        image_cardinality="merge_all",
+                                        context_policy="multi_turn",
+                                        invocation="active",
+                                        replayable=True,
+                                        output_modalities=("text", "image") if valid_cached_atts else ("text",),
+                                    )
                                 fb_card = (
                                     "strict_one"
                                     if downstream_img_constraints.get(mid, {}).get("strict_one")

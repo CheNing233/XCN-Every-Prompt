@@ -30,6 +30,134 @@ def strip_thinking_tags(text: str) -> str:
     return stripped
 
 
+class ThinkingStreamParser:
+    """Incremental parser separating `<think>/<thought>/<reasoning>` blocks from visible output during streaming."""
+
+    _OPEN_TAGS = ("<think>", "<thought>", "<reasoning>")
+    _CLOSE_TAGS = ("</think>", "</thought>", "</reasoning>")
+    _MAX_OPEN_LEN = max(len(t) for t in _OPEN_TAGS)
+    _MAX_CLOSE_LEN = max(len(t) for t in _CLOSE_TAGS)
+
+    def __init__(self, *, strip_thinking: bool = True) -> None:
+        self.strip_thinking = bool(strip_thinking)
+        self._in_think = False
+        self._close_tag = ""
+        self._buf = ""
+        self._trim_leading_after_think = False
+        self.content_parts: List[str] = []
+        self.reasoning_parts: List[str] = []
+
+    @staticmethod
+    def _trailing_prefix_len(text_low: str, candidates: Tuple[str, ...]) -> int:
+        best = 0
+        for tag in candidates:
+            max_check = min(len(text_low), len(tag) - 1)
+            for k in range(max_check, 0, -1):
+                if text_low.endswith(tag[:k]):
+                    if k > best:
+                        best = k
+                    break
+        return best
+
+    def feed_reasoning(self, chunk: str) -> List[Tuple[str, str]]:
+        """Accept explicit out-of-band reasoning deltas (e.g. OpenAI `reasoning_content`)."""
+        if not chunk:
+            return []
+        self.reasoning_parts.append(chunk)
+        return [("reasoning", chunk)]
+
+    def feed_content(self, chunk: str) -> List[Tuple[str, str]]:
+        """Accept content deltas and yield classified `('content' | 'reasoning', text)` pairs."""
+        if not chunk:
+            return []
+        if not self.strip_thinking:
+            self.content_parts.append(chunk)
+            return [("content", chunk)]
+
+        events: List[Tuple[str, str]] = []
+        self._buf += chunk
+
+        while self._buf:
+            low = self._buf.lower()
+            if not self._in_think:
+                if self._trim_leading_after_think:
+                    stripped = self._buf.lstrip(" \t\r\n")
+                    if not stripped:
+                        self._buf = ""
+                        break
+                    self._buf = stripped
+                    low = self._buf.lower()
+                    self._trim_leading_after_think = False
+
+                hit_idx = -1
+                hit_tag = ""
+                for tag in self._OPEN_TAGS:
+                    idx = low.find(tag)
+                    if idx != -1 and (hit_idx == -1 or idx < hit_idx):
+                        hit_idx = idx
+                        hit_tag = tag
+
+                if hit_idx != -1:
+                    if hit_idx > 0:
+                        before = self._buf[:hit_idx]
+                        self.content_parts.append(before)
+                        events.append(("content", before))
+                    self._buf = self._buf[hit_idx + len(hit_tag) :]
+                    self._in_think = True
+                    self._close_tag = "</" + hit_tag[1:]
+                    continue
+
+                hold = self._trailing_prefix_len(low, self._OPEN_TAGS)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    safe = self._buf[:emit_len]
+                    self._buf = self._buf[emit_len:]
+                    self.content_parts.append(safe)
+                    events.append(("content", safe))
+                break
+            else:
+                close_idx = low.find(self._close_tag)
+                if close_idx != -1:
+                    if close_idx > 0:
+                        reason_part = self._buf[:close_idx]
+                        self.reasoning_parts.append(reason_part)
+                        events.append(("reasoning", reason_part))
+                    self._buf = self._buf[close_idx + len(self._close_tag) :]
+                    self._in_think = False
+                    self._close_tag = ""
+                    self._trim_leading_after_think = True
+                    continue
+
+                hold = self._trailing_prefix_len(low, (self._close_tag,))
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    safe = self._buf[:emit_len]
+                    self._buf = self._buf[emit_len:]
+                    self.reasoning_parts.append(safe)
+                    events.append(("reasoning", safe))
+                break
+
+        return events
+
+    def finalize(self) -> Tuple[List[Tuple[str, str]], str, str]:
+        """Flush buffered tail and return `(tail_events, final_content, final_reasoning)`."""
+        events: List[Tuple[str, str]] = []
+        if self._buf:
+            if self._in_think:
+                self.reasoning_parts.append(self._buf)
+                events.append(("reasoning", self._buf))
+            else:
+                tail = self._buf.lstrip(" \t\r\n") if self._trim_leading_after_think else self._buf
+                if tail:
+                    self.content_parts.append(tail)
+                    events.append(("content", tail))
+            self._buf = ""
+        raw_content = "".join(self.content_parts)
+        final_content = strip_thinking_tags(raw_content) if self.strip_thinking else raw_content
+        final_reasoning = "".join(self.reasoning_parts).strip()
+        return events, final_content, final_reasoning
+
+
 def split_top_level_tags(line: str) -> List[str]:
     """Split a comma-separated line into tags while respecting (), [], and escaped characters."""
     tokens: List[str] = []

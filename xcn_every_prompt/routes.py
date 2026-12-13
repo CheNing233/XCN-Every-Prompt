@@ -9,10 +9,11 @@ import hmac
 import io
 import json
 import logging
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .config import get_config_manager
@@ -129,7 +130,15 @@ def _redact_config_for_response(cfg: Dict[str, Any], *, is_loopback: bool, is_au
                 ext["mcp_roles"] = _redact_mcp_roles(ext["mcp_roles"], is_loopback=False)
         paths_cfg = out.get("paths")
         if isinstance(paths_cfg, dict):
-            for key in ("extra_llm_dirs", "extra_tagger_dirs", "extra_wildcard_dirs", "extra_tag_csv_dirs"):
+            for key in (
+                "extra_llm_dirs",
+                "extra_tagger_dirs",
+                "extra_wildcard_dirs",
+                "extra_tag_csv_dirs",
+                "extra_skill_dirs",
+                "extra_rule_dirs",
+                "extra_prompt_dirs",
+            ):
                 if key in paths_cfg:
                     paths_cfg[key] = []
         llm_cfg = out.get("llm")
@@ -170,8 +179,23 @@ def _redact_profiles_for_response(profiles: List[Dict[str, Any]], *, is_loopback
     return copied
 
 
-def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+def _rerun_single_message(
+    pipeline: Any,
+    message_id: int,
+    body: Dict[str, Any],
+    *,
+    on_stream: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[Dict[str, Any], int]:
     """Rerun a single replayable `user` (Q Render) or `agent` (A Processor) message in-place."""
+    def _emit(payload: Dict[str, Any]) -> None:
+        if on_stream is None:
+            return
+        try:
+            on_stream(payload)
+        except Exception:
+            pass
+
     db = pipeline.db
     msg = db.get_message(message_id)
     if not msg:
@@ -284,6 +308,7 @@ def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) 
         assembled = pipeline.assemble_session_output(sid, composer_state=state, seed=seed, external_text=external_text)
         return {
             "ok": True,
+            "cancelled": bool(patch and (patch.get("meta") or {}).get("stopped")),
             "session_id": sid,
             "message": updated,
             "messages": db.list_messages(sid),
@@ -347,6 +372,38 @@ def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) 
 
         failure = None
         patch: Optional[Dict[str, Any]] = None
+        cancelled_empty = False
+        stream_id = f"retry_{message_id}_{uuid.uuid4().hex[:6]}"
+        _emit({
+            "type": "agent_start",
+            "stream_id": stream_id,
+            "message_id": message_id,
+            "seq": mseq,
+            "engine": eng_str,
+            "actor": proc.to_actor_dict(),
+        })
+
+        def _step_stream(ev: Dict[str, Any]) -> None:
+            etype = ev.get("type")
+            if etype == "stage":
+                _emit({
+                    "type": "agent_stage",
+                    "stream_id": stream_id,
+                    "message_id": message_id,
+                    "engine": eng_str,
+                    "stage": str(ev.get("stage") or "generating"),
+                    **{k: v for k, v in ev.items() if k not in ("type", "stage")},
+                })
+            elif etype == "delta":
+                _emit({
+                    "type": "agent_delta",
+                    "stream_id": stream_id,
+                    "message_id": message_id,
+                    "engine": eng_str,
+                    "content": str(ev.get("content") or ""),
+                    "reasoning": str(ev.get("reasoning") or ""),
+                })
+
         try:
             adapted_paths, adapted_atts, card_notice = pipeline._adapt_images_for_processor(
                 cand_paths,
@@ -381,6 +438,8 @@ def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) 
                 input_binding=ib or None,
                 extra_notice=card_notice,
                 llm_task=str(meta.get("task") or "auto"),
+                on_stream=_step_stream if on_stream is not None else None,
+                cancel_event=cancel_event,
             )
             if proc.is_local_heavy():
                 with pipeline._local_exec_lock:
@@ -388,40 +447,74 @@ def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) 
             else:
                 out_res = proc.run(inp)
 
-            pipeline._check_output_guard(
-                proc.spec,
-                out_res,
-                max_images=max_images,
-                cardinality=step_cardinality,
+            out_res_meta = out_res.meta or {}
+            is_cancelled = bool(out_res_meta.get("cancelled")) or (
+                cancel_event is not None and cancel_event.is_set()
             )
-
-            meta["model_used"] = out_res.model_used or meta.get("model_used", "")
-            meta["used_vision"] = out_res.used_vision
-            meta["elapsed_ms"] = round((time.perf_counter() - pt_start) * 1000)
-            meta["seed"] = sub_seed
-            meta["context_seqs"] = ctx_seqs
-            meta["status"] = "ok"
-            meta["fallback_used"] = False
-            meta["edited"] = orig_edited
-            meta.pop("error_code", None)
-            meta.pop("error_message", None)
-            if out_res.notice:
-                meta["notice"] = out_res.notice
+            if is_cancelled and not str(out_res.text or "").strip() and not (out_res.attachments or []):
+                cancelled_empty = True
+                _emit({
+                    "type": "agent_cancelled",
+                    "stream_id": stream_id,
+                    "message_id": message_id,
+                    "engine": eng_str,
+                    "has_partial": False,
+                })
             else:
-                meta.pop("notice", None)
-            meta["last_good_cache"] = {"text": out_res.text, "attachments": list(out_res.attachments or [])}
+                if not is_cancelled:
+                    pipeline._check_output_guard(
+                        proc.spec,
+                        out_res,
+                        max_images=max_images,
+                        cardinality=step_cardinality,
+                    )
 
-            clear_keys = ["error_code", "error_message", "fanout_error"]
-            if not out_res.notice:
-                clear_keys.append("notice")
-            patch = {
-                "locked": True if was_error else bool(msg.get("locked", True)),
-                "rendered_text": user_body,
-                "text": out_res.text,
-                "attachments": list(out_res.attachments or []),
-                "meta": meta,
-                "clear_meta_keys": clear_keys,
-            }
+                meta["model_used"] = out_res.model_used or meta.get("model_used", "")
+                meta["used_vision"] = out_res.used_vision
+                meta["elapsed_ms"] = round((time.perf_counter() - pt_start) * 1000)
+                meta["seed"] = sub_seed
+                meta["context_seqs"] = ctx_seqs
+                meta["status"] = "ok"
+                meta["fallback_used"] = False
+                meta["edited"] = orig_edited
+                meta.pop("error_code", None)
+                meta.pop("error_message", None)
+                clear_keys = ["error_code", "error_message", "fanout_error"]
+                if out_res_meta.get("reasoning"):
+                    meta["reasoning"] = str(out_res_meta["reasoning"])
+                else:
+                    meta.pop("reasoning", None)
+                    clear_keys.append("reasoning")
+                if out_res_meta.get("load_ms") is not None:
+                    meta["load_ms"] = int(out_res_meta["load_ms"])
+                if out_res_meta.get("gen_ms") is not None:
+                    meta["gen_ms"] = int(out_res_meta["gen_ms"])
+                if out_res_meta.get("cached_in_vram"):
+                    meta["cached_in_vram"] = True
+                else:
+                    meta.pop("cached_in_vram", None)
+                    clear_keys.append("cached_in_vram")
+                if is_cancelled:
+                    meta["stopped"] = True
+                else:
+                    meta.pop("stopped", None)
+                    clear_keys.append("stopped")
+                if out_res.notice:
+                    meta["notice"] = out_res.notice
+                else:
+                    meta.pop("notice", None)
+                    clear_keys.append("notice")
+                if not is_cancelled:
+                    meta["last_good_cache"] = {"text": out_res.text, "attachments": list(out_res.attachments or [])}
+
+                patch = {
+                    "locked": True if was_error else bool(msg.get("locked", True)),
+                    "rendered_text": user_body,
+                    "text": out_res.text,
+                    "attachments": list(out_res.attachments or []),
+                    "meta": meta,
+                    "clear_meta_keys": clear_keys,
+                }
         except ReplayContractError as exc:
             failure = dict(exc.diagnostic)
             if was_error:
@@ -439,6 +532,19 @@ def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) 
                 meta["edited"] = orig_edited
                 patch = {"locked": False, "meta": meta}
             failure = {"ok": False, "code": err_code, "error": str(exc)}
+
+        if cancelled_empty:
+            assembled = pipeline.assemble_session_output(sid, composer_state=state, seed=seed, external_text=external_text)
+            return {
+                "ok": True,
+                "cancelled": True,
+                "session_id": sid,
+                "message": msg,
+                "messages": db.list_messages(sid),
+                "turns": db.list_turns(sid),
+                "images": db.list_session_images(sid),
+                "assembled": assembled,
+            }, 200
 
         if failure is not None and patch is None:
             return {
@@ -474,9 +580,17 @@ def _rerun_single_message(pipeline: Any, message_id: int, body: Dict[str, Any]) 
                 "failed_message_id": message_id,
                 "messages": db.list_messages(sid),
             }, 422
+        _emit({
+            "type": "agent_done",
+            "stream_id": stream_id,
+            "message_id": message_id,
+            "engine": eng_str,
+            "message": updated,
+        })
         assembled = pipeline.assemble_session_output(sid, composer_state=state, seed=seed, external_text=external_text)
         return {
             "ok": True,
+            "cancelled": bool(patch and (patch.get("meta") or {}).get("stopped")),
             "session_id": sid,
             "message": updated,
             "messages": db.list_messages(sid),
@@ -521,6 +635,7 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         main_loop_ref["loop"] = None
 
     sse_clients: Dict[asyncio.Queue, Tuple[bool, bool]] = {}
+    active_streams: Dict[str, threading.Event] = {}
     ws_focus_sessions: Dict[str, Dict[str, Any]] = {}
     _focused_tab_by_session: Dict[str, str] = {}
 
@@ -958,6 +1073,18 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         resolved = resolve_remote_run(run_id, body)
         return web.json_response({"ok": True, "resolved": resolved, "run_id": run_id})
 
+    def _redact_lifecycle_for_client(status: Dict[str, Any], *, is_local: bool) -> Dict[str, Any]:
+        if is_local or not isinstance(status, dict):
+            return status
+        out = dict(status)
+        warm = out.get("ram_warm_models")
+        if isinstance(warm, list):
+            out["ram_warm_models"] = [
+                {k: v for k, v in item.items() if k != "path"} if isinstance(item, dict) else item
+                for item in warm
+            ]
+        return out
+
     # --- System Status & VRAM Lifecycle ---
 
     @routes.get("/xcn_every_prompt/status")
@@ -970,15 +1097,25 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         is_local = _is_local_host_client(request)
 
         def _collect():
+            db_stats = db.stats()
+            tag_stats = td.stats()
+            if not is_local:
+                db_stats = {
+                    k: v for k, v in db_stats.items() if k not in ("db_path", "rules_dir", "prompts_dir")
+                }
+                tag_stats = {
+                    k: v for k, v in tag_stats.items() if k not in ("db_path", "tags_dir", "custom_tags_file", "sources")
+                }
             return {
                 "ok": True,
-                "lifecycle": lc.status(),
-                "db": db.stats(),
-                "tags": td.stats(),
+                "lifecycle": _redact_lifecycle_for_client(lc.status(), is_local=is_local),
+                "db": db_stats,
+                "tags": tag_stats,
                 "wildcards_count": len(wc.scan()),
                 "tagger_models_count": len(cfg_mgr.discover_tagger_models()),
                 "llm_models_count": len(cfg_mgr.discover_llm_models()),
                 "comfy_root": str(cfg_mgr.comfy_root) if (is_local and cfg_mgr.comfy_root) else "",
+                "directories": cfg_mgr.get_directories_summary() if is_local else {},
                 "active_frontends": _active_frontend_count(),
             }
 
@@ -991,8 +1128,121 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return denied
         body = await _read_json(request)
         include_comfy = bool(body.get("include_comfy", True))
-        status = await asyncio.to_thread(get_lifecycle_manager().unload_all, include_comfy=include_comfy)
+        clear_ram = bool(body.get("clear_ram", False))
+        status = await asyncio.to_thread(
+            get_lifecycle_manager().unload_all,
+            include_comfy=include_comfy,
+            clear_ram=clear_ram,
+        )
         return web.json_response({"ok": True, "lifecycle": status})
+
+    async def _run_sse_stream(
+        request: web.Request,
+        *,
+        stream_token: str,
+        worker_fn: Callable[[Callable[[Dict[str, Any]], None], threading.Event], Tuple[str, Dict[str, Any]]],
+    ) -> web.StreamResponse:
+        if stream_token in active_streams:
+            return web.json_response(
+                {"ok": False, "code": "STREAM_TOKEN_IN_USE", "error": "stream_token is already active"},
+                status=409,
+            )
+        resp = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        cancel_event = threading.Event()
+        active_streams[stream_token] = cancel_event
+
+        def _push(kind: str, payload: Dict[str, Any]) -> None:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(q.put_nowait, (kind, payload))
+                except RuntimeError:
+                    pass
+
+        def _on_stream(ev: Dict[str, Any]) -> None:
+            _push("event", ev)
+
+        def _worker() -> None:
+            try:
+                final_kind, final_payload = worker_fn(_on_stream, cancel_event)
+                _push(final_kind, final_payload)
+            except ReplayContractError as e:
+                _push("error", {"status": 422, **e.diagnostic})
+            except Exception as e:
+                logger.exception("SSE streaming worker failed")
+                _push("error", {
+                    "ok": False,
+                    "error": str(e),
+                    "status": 400 if isinstance(e, ValueError) else 500,
+                })
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_worker))
+        last_write = time.monotonic()
+        try:
+            ready_frame = f"event: ready\ndata: {json.dumps({'stream_token': stream_token}, ensure_ascii=False)}\n\n".encode("utf-8")
+            await resp.write(ready_frame)
+            last_write = time.monotonic()
+            while True:
+                try:
+                    kind, payload = await asyncio.wait_for(q.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    transport = getattr(request, "transport", None)
+                    if transport is not None and transport.is_closing():
+                        cancel_event.set()
+                        break
+                    if time.monotonic() - last_write >= 15.0:
+                        await resp.write(b": keepalive\n\n")
+                        last_write = time.monotonic()
+                    continue
+                if kind == "event":
+                    ev_name = str(payload.get("type") or "message")
+                    frame = f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                    await resp.write(frame)
+                    last_write = time.monotonic()
+                else:
+                    frame = f"event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                    await resp.write(frame)
+                    break
+        except (asyncio.CancelledError, ConnectionResetError, Exception):
+            cancel_event.set()
+        finally:
+            if active_streams.get(stream_token) is cancel_event:
+                active_streams.pop(stream_token, None)
+            if not worker_task.done():
+                cancel_event.set()
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker_task), timeout=5.0)
+                except Exception:
+                    pass
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
+        return resp
+
+    @routes.post("/xcn_every_prompt/stream/cancel")
+    async def ep_stream_cancel(request):
+        denied = _check_remote_capability(request, "allow_run")
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        token = str(body.get("stream_token") or "").strip()
+        ev = active_streams.get(token) if token else None
+        if ev is not None:
+            ev.set()
+            return web.json_response({"ok": True, "cancelled": True})
+        return web.json_response({"ok": True, "cancelled": False})
 
     # --- Config & Model Discovery ---
 
@@ -1000,7 +1250,12 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         return web.json_response({
             "ok": True,
             "config": _redact_config_for_response(cfg, is_loopback=is_loopback, is_authenticated=True),
-            "skills": cfg_mgr.list_skills(),
+            "directories": cfg_mgr.get_directories_summary() if is_loopback else {},
+            "skills": _redact_local_items(
+                cfg_mgr.list_skills(),
+                is_loopback=is_loopback,
+                path_keys=("file_path",),
+            ),
             "processors": list_active_processors(cfg_mgr, db=get_database()),
             "mcp_roles": _redact_mcp_roles(cfg_mgr.list_mcp_roles(), is_loopback=is_loopback),
             "custom_python_processors": _redact_local_items(
@@ -1031,7 +1286,12 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             lambda: {
                 "ok": True,
                 "config": _redact_config_for_response(cfg_mgr.get(), is_loopback=is_lb, is_authenticated=True),
-                "skills": cfg_mgr.list_skills(),
+                "directories": cfg_mgr.get_directories_summary() if is_lb else {},
+                "skills": _redact_local_items(
+                    cfg_mgr.list_skills(),
+                    is_loopback=is_lb,
+                    path_keys=("file_path",),
+                ),
                 "processors": list_active_processors(cfg_mgr, db=get_database()),
                 "mcp_roles": _redact_mcp_roles(cfg_mgr.list_mcp_roles(), is_loopback=is_lb),
                 "custom_python_processors": _redact_local_items(
@@ -1158,9 +1418,11 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         if denied is not None:
             return denied
         cfg_mgr = get_config_manager()
+        is_lb = _is_local_host_client(request)
         return web.json_response({
             "ok": True,
-            "items": cfg_mgr.list_skills(),
+            "items": _redact_local_items(cfg_mgr.list_skills(), is_loopback=is_lb, path_keys=("file_path",)),
+            "skills_dir": str(cfg_mgr.skills_dir) if is_lb else "",
         })
 
     @routes.post("/xcn_every_prompt/skills")
@@ -1678,6 +1940,81 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             logger.exception("Chat messages execution failed")
             return _json_err(str(e), status=400 if isinstance(e, ValueError) else 500)
 
+    @routes.post("/xcn_every_prompt/sessions/{session_id}/messages/stream")
+    async def ep_session_messages_create_stream(request):
+        sid = _resolve_sid(request.match_info["session_id"])
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        priv = _check_remote_privacy(request, sid)
+        if priv is not None:
+            return priv
+        db = get_database()
+        body = await _read_json(request)
+        pin_immediately = bool(body.get("pin_immediately", False))
+        if pin_immediately:
+            denied = _check_remote_capability(request, "allow_map")
+            if denied is not None:
+                return denied
+        state = parse_composer_state(body.get("composer_state"))
+        binding = body.get("input_binding")
+        raw_engines = body.get("engines")
+        engines = [str(e) for e in raw_engines] if isinstance(raw_engines, list) else None
+        req_engines = [str(e).strip() for e in (engines or []) if str(e).strip()] or [
+            str(body.get("engine") or "direct").strip() or "direct"
+        ]
+        _SPEAK_ONLY_ENGINES = {"direct", "template", "external", "random_wildcard", "random_library"}
+        if any(e not in _SPEAK_ONLY_ENGINES for e in req_engines):
+            run_denied = _check_remote_capability(request, "allow_run")
+            if run_denied is not None:
+                return run_denied
+        priv = _check_attachment_privacy(
+            request, sid, body.get("attachments"), state.get("attachments"), input_binding=binding,
+        )
+        if priv is not None:
+            return priv
+
+        stream_token = str(body.get("stream_token") or "").strip()[:64] or uuid.uuid4().hex
+        req_actor = _request_actor(request)
+        is_local = _is_local_host_client(request)
+
+        def _worker(on_stream: Callable[[Dict[str, Any]], None], cancel_event: threading.Event) -> Tuple[str, Dict[str, Any]]:
+            try:
+                res = get_pipeline().execute_chat_messages(
+                    session_id=sid,
+                    engines=engines,
+                    engine=str(body.get("engine") or "direct"),
+                    text=str(body.get("text") or ""),
+                    attachments=body.get("attachments"),
+                    llm_task=str(body.get("llm_task") or "auto"),
+                    use_context=bool(body.get("use_context", True)),
+                    context_turn_ids=body.get("context_turn_ids"),
+                    context_message_ids=body.get("context_message_ids"),
+                    input_binding=binding if isinstance(binding, dict) else None,
+                    seed=int(body.get("seed") or 0),
+                    composer_state=state,
+                    external_text=body.get("external_text"),
+                    auto_archive=False,
+                    pin_immediately=pin_immediately,
+                    raise_on_error=bool(body.get("raise_on_error", False)),
+                    actor=req_actor,
+                    on_stream=on_stream,
+                    cancel_event=cancel_event,
+                )
+                broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "add_messages"})
+                return "complete", {
+                    "ok": True,
+                    **res,
+                    "turns": db.list_turns(sid),
+                    "images": db.list_session_images(sid),
+                    "lifecycle": _redact_lifecycle_for_client(get_lifecycle_manager().status(), is_local=is_local),
+                }
+            except ReplayContractError as e:
+                broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "add_messages_error"})
+                return "error", {"status": 422, **e.diagnostic}
+
+        return await _run_sse_stream(request, stream_token=stream_token, worker_fn=_worker)
+
     @routes.post("/xcn_every_prompt/sessions/{session_id}/lock_all")
     async def ep_session_lock_all(request):
         sid = _resolve_sid(request.match_info["session_id"])
@@ -1920,6 +2257,45 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         if status == 200:
             res["lifecycle"] = get_lifecycle_manager().status()
         return web.json_response(res, status=status)
+
+    @routes.post("/xcn_every_prompt/messages/{message_id}/retry/stream")
+    async def ep_message_retry_stream(request):
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        run_denied = _check_remote_capability(request, "allow_run")
+        if run_denied is not None:
+            return run_denied
+        try:
+            mid = int(request.match_info["message_id"])
+        except ValueError:
+            return _json_err("Invalid message id")
+        msg = get_database().get_message(mid)
+        if msg:
+            priv = _check_remote_privacy(request, msg["session_id"])
+            if priv is not None:
+                return priv
+        body = await _read_json(request)
+        stream_token = str(body.get("stream_token") or "").strip()[:64] or uuid.uuid4().hex
+        is_local = _is_local_host_client(request)
+
+        def _worker(on_stream: Callable[[Dict[str, Any]], None], cancel_event: threading.Event) -> Tuple[str, Dict[str, Any]]:
+            res, status = _rerun_single_message(
+                get_pipeline(),
+                mid,
+                body,
+                on_stream=on_stream,
+                cancel_event=cancel_event,
+            )
+            sid = res.get("session_id")
+            if sid:
+                broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "retry_message", "message_id": mid})
+            if status == 200:
+                res["lifecycle"] = _redact_lifecycle_for_client(get_lifecycle_manager().status(), is_local=is_local)
+                return "complete", res
+            return "error", {"status": status, **res}
+
+        return await _run_sse_stream(request, stream_token=stream_token, worker_fn=_worker)
 
     @routes.get("/xcn_every_prompt/sessions/{session_id}")
     async def ep_session_get(request):
@@ -2402,7 +2778,13 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         db = get_database()
         items = db.search_prompts(query=q, kind=kind, folder=folder, favorite_only=fav, limit=limit, offset=offset)
         folders = db.list_folders(kind=kind or None)
-        return web.json_response({"ok": True, "items": items, "folders": folders})
+        is_lb = _is_local_host_client(request)
+        return web.json_response({
+            "ok": True,
+            "items": items,
+            "folders": folders,
+            "prompts_dir": str(db.prompts_dir) if is_lb else "",
+        })
 
     @routes.post("/xcn_every_prompt/library")
     async def ep_library_create(request):
@@ -2818,7 +3200,13 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         denied = _check_remote_capability(request, "allow_read_post")
         if denied is not None:
             return denied
-        return web.json_response({"ok": True, "items": get_database().list_rule_sets()})
+        db = get_database()
+        is_lb = _is_local_host_client(request)
+        return web.json_response({
+            "ok": True,
+            "items": db.list_rule_sets(),
+            "rules_dir": str(db.rules_dir) if is_lb else "",
+        })
 
     @routes.post("/xcn_every_prompt/rules")
     async def ep_rules_upsert(request):
@@ -2914,6 +3302,33 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return web.json_response(res)
         except Exception as e:
             return _json_err(str(e))
+
+    @routes.post("/xcn_every_prompt/llm/preload")
+    async def ep_llm_preload(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        profile_id = str(body.get("profile_id") or "").strip() or None
+        profile_override = body.get("profile") if isinstance(body.get("profile"), dict) else None
+        target = str(body.get("target") or "ram").strip().lower()
+        if target not in ("ram", "vram"):
+            return _json_err("target must be 'ram' or 'vram'", status=400)
+        try:
+            llm_eng = get_llm_engine()
+            preload_fn = getattr(llm_eng, "preload_profile", None)
+            if not callable(preload_fn):
+                return _json_err("Current LLM engine does not support preloading", status=400)
+            res = await asyncio.to_thread(
+                preload_fn,
+                profile_id=profile_id,
+                profile_override=profile_override,
+                target=target,
+            )
+            return web.json_response(res, status=200 if res.get("ok") else 400)
+        except Exception as e:
+            logger.exception("LLM preload failed")
+            return _json_err(str(e), status=400 if isinstance(e, ValueError) else 500)
 
     @routes.post("/xcn_every_prompt/tagger/tag")
     async def ep_tagger_tag(request):

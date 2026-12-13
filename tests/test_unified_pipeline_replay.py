@@ -1010,6 +1010,7 @@ def test_consecutive_replays_seed_64bit_msg_remap_legacy_delete_and_strict_one_c
             "engine": "llm:openai-compatible",
             "replayable": True,
             "status": "ok",
+            "fallback_policy": "fail_fast",
             "last_good_cache": {"text": "good single image", "attachments": [att_one]},
         },
     )

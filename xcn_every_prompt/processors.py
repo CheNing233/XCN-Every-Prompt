@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import re
 import sys
 import threading
@@ -93,7 +94,7 @@ def _get_custom_processors_dir(cfg_mgr: ConfigManager) -> Path:
     getter = getattr(cfg_mgr, "get_custom_processors_dir", None)
     if callable(getter):
         return Path(getter())
-    return Path(cfg_mgr.data_dir) / "processors"
+    return Path(cfg_mgr.resources_dir) / "processors"
 
 
 def _get_disabled_fn_ids(cfg_mgr: ConfigManager) -> Set[str]:
@@ -141,6 +142,9 @@ class ProcessInput:
     input_binding: Optional[Dict[str, Any]] = None
     extra_notice: str = ""
     llm_task: str = "auto"
+    on_stream: Optional[Callable[[Dict[str, Any]], None]] = None
+    cancel_event: Optional[threading.Event] = None
+    evict_after: bool = False
 
 
 @dataclass
@@ -610,7 +614,7 @@ def _load_custom_python_processor_file(
 
 
 def scan_custom_python_processors(config_manager: Optional[ConfigManager] = None) -> List[Dict[str, Any]]:
-    """Read-only scan & cached load of local `data/processors/*.py` custom pure-function scripts."""
+    """Read-only scan & cached load of local `resources/processors/*.py` custom pure-function scripts."""
     cfg_mgr = config_manager or get_config_manager()
     proc_dir = _get_custom_processors_dir(cfg_mgr)
     if not proc_dir.is_dir():
@@ -797,11 +801,13 @@ class _BaseLLMProcessor(BaseProcessor):
         resolved_user = (inp.rendered_text or "").strip()
         state = inp.composer_state or {}
         node_custom = str(state.get("custom_system_prompt") or "").strip()
+        profile_sys = str(self.profile.get("system_prompt") or "").strip()
         skill_inst = (inp.skill_instruction or "").strip()
-        if skill_inst and node_custom:
-            custom_sys = f"{skill_inst}\n\n{node_custom}"
+        base_sys = node_custom if node_custom else profile_sys
+        if skill_inst and base_sys:
+            custom_sys = f"{skill_inst}\n\n{base_sys}"
         else:
-            custom_sys = skill_inst or node_custom
+            custom_sys = skill_inst or base_sys
 
         supports_vision = self.spec.image_input != "none"
         llm_image_args: List[str] = []
@@ -833,17 +839,45 @@ class _BaseLLMProcessor(BaseProcessor):
         if self.profile_override:
             llm_kwargs["profile_override"] = self.profile_override
 
+        try:
+            sig = inspect.signature(self.llm.generate)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if inp.on_stream is not None and (has_var_kw or "on_stream" in sig.parameters):
+                llm_kwargs["on_stream"] = inp.on_stream
+            if inp.cancel_event is not None and (has_var_kw or "cancel_event" in sig.parameters):
+                llm_kwargs["cancel_event"] = inp.cancel_event
+            if inp.evict_after and (has_var_kw or "evict_after" in sig.parameters):
+                llm_kwargs["evict_after"] = True
+        except (TypeError, ValueError):
+            pass
+
         llm_res = self.llm.generate(**llm_kwargs)
         resp_atts = [a for a in (llm_res.get("attachments") or []) if isinstance(a, dict)]
         used_vision = bool(llm_res.get("used_vision", used_vision))
         model_used = f"{llm_res.get('provider', 'llm')}:{llm_res.get('model', self.profile_id)}"
+        if llm_res.get("cancelled"):
+            notice_parts.append("已手动停止生成")
+        out_meta: Dict[str, Any] = {
+            "provider": llm_res.get("provider", ""),
+            "task": llm_res.get("task", inp.llm_task),
+        }
+        for key in ("load_ms", "gen_ms"):
+            if key in llm_res and llm_res[key] is not None:
+                out_meta[key] = llm_res[key]
+        for key in ("cached_in_vram", "cancelled"):
+            if bool(llm_res.get(key)):
+                out_meta[key] = True
+        if "vram_released" in llm_res:
+            out_meta["vram_released"] = bool(llm_res["vram_released"])
+        if llm_res.get("reasoning"):
+            out_meta["reasoning"] = str(llm_res["reasoning"])
         return ProcessOutput(
             text=str(llm_res.get("text") or ""),
             attachments=resp_atts,
             model_used=model_used,
             used_vision=used_vision,
             notice="；".join(p for p in notice_parts if p),
-            meta={"provider": llm_res.get("provider", ""), "task": llm_res.get("task", inp.llm_task)},
+            meta=out_meta,
         )
 
 
@@ -1245,8 +1279,7 @@ def list_active_processors(
             )
         )
 
-    # 5) Default WD14 tagger + managed WD14 tagger roles
-    items.append(_entry(WD14TaggerProcessor("tagger", wd14=None, config_manager=cfg_mgr), "tagger", source="builtin"))
+    # 5) Explicitly added managed WD14 tagger roles (legacy `tagger` engine still works via resolve_processor)
     for role in (cfg.get("tagger") or {}).get("roles") or []:
         if not isinstance(role, dict):
             continue

@@ -476,11 +476,57 @@ def test_processor_catalog_active_mention_and_bundle_event_markers(tmp_path):
         {"profiles": cfg.get()["llm"]["profiles"], "processors": backend_procs_with_passive},
     )
     assert "direct" in ts_res["ids"]
+    assert ts_res["ids"][0] == "direct"
     assert "fn:tag_cleanup" in ts_res["ids"]
     assert "fn:extract_tags" in ts_res["ids"]
     assert "mcp:antigravity" not in ts_res["ids"]
     assert all(item["invocation"] == "active" for item in ts_res["active"])
 
+    # Discovered models must NEVER appear in the session dropdown unless explicitly added as roles
+    strict_res = _run_node(
+        cat_cjs,
+        """
+        const discoveredOnly = mod.buildProcessorCatalog({
+          profiles: [],
+          taggerRoles: [],
+          llmModels: [{ name: "Qwen3-8B-Q8_0.gguf", path: "/models/Qwen3-8B-Q8_0.gguf", format: "gguf", size_gb: 8.5 }],
+          taggerModels: [{ name: "wd-eva02.onnx", backend: "onnx", size_mb: 350 }],
+          processors: [
+            { id: "direct", display_name: "直接发言", badge_protocol: "LOCAL", text_input: "optional", image_input: "optional", image_cardinality: "merge_all", context_policy: "single_turn", invocation: "active", replayable: true, output_modalities: ["text"] },
+            { id: "tagger", display_name: "WD14", badge_protocol: "TORCH", text_input: "none", image_input: "required", image_cardinality: "merge_all", context_policy: "single_turn", invocation: "active", replayable: true, output_modalities: ["text"] },
+          ],
+          allowUnmanagedLocalModels: true,
+        });
+        const withRole = mod.buildProcessorCatalog({
+          profiles: [{ id: "qwen-role", name: "Qwen 角色", provider: "llama_cpp_subprocess", model_path: "/models/Qwen3-8B-Q8_0.gguf", enabled: true }],
+          taggerRoles: [{ id: "wd-role", name: "反推角色", model: "wd-eva02.onnx", enabled: true }],
+          llmModels: [{ name: "Qwen3-8B-Q8_0.gguf", path: "/models/Qwen3-8B-Q8_0.gguf", format: "gguf", size_gb: 8.5 }, { name: "Other-Model.gguf", path: "/models/Other-Model.gguf", format: "gguf", size_gb: 4.2 }],
+          taggerModels: [{ name: "wd-eva02.onnx", backend: "onnx", size_mb: 350 }, { name: "unadded-wd.onnx", backend: "onnx", size_mb: 200 }],
+        });
+        const fallbackStale = mod.resolveProcessorMeta("llm:file:Other-Model.gguf", {
+          profiles: [],
+          llmModels: [{ name: "Other-Model.gguf", path: "/models/Other-Model.gguf", format: "gguf" }],
+        });
+        console.log(JSON.stringify({
+          discoveredIds: discoveredOnly.map(x => x.value),
+          withRoleIds: withRole.map(x => x.value),
+          fallbackValue: fallbackStale.value,
+        }));
+        """,
+        {},
+    )
+    assert strict_res["discoveredIds"][0] == "direct"
+    assert not any(i.startswith("llm:") for i in strict_res["discoveredIds"])
+    assert not any(i.startswith("tagger") for i in strict_res["discoveredIds"])
+    assert strict_res["withRoleIds"][0] == "direct"
+    assert "llm:qwen-role" in strict_res["withRoleIds"]
+    assert "tagger:role:wd-role" in strict_res["withRoleIds"]
+    assert "llm:file:Other-Model.gguf" not in strict_res["withRoleIds"]
+    assert "tagger:unadded-wd.onnx" not in strict_res["withRoleIds"]
+    assert strict_res["fallbackValue"] == "direct"
+
     js = (REPO_ROOT / "web" / "xcn_every_prompt.js").read_text(encoding="utf-8")
-    for marker in ("xcn.session_updated", "xcn.remote_run", "fn:tag_cleanup", "fn:extract_tags"):
+    for marker in ("xcn.session_updated", "xcn.remote_run", "fn:tag_cleanup", "fn:extract_tags", "清空输出", "确认清空", "撤销"):
         assert marker in js
+    for removed_marker in ("会话系统提示词覆写", "设为默认", "允许直接选用未添加的本地模型", "默认图片反推"):
+        assert removed_marker not in js

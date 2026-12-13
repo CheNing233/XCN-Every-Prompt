@@ -10,6 +10,7 @@ from typing import Any, List, Optional
 from .config import get_config_manager
 from .database import get_database
 from .handoff import build_session_snapshot
+from .lifecycle import get_lifecycle_manager
 from .pipeline import PromptPipeline, ReplayContractError, get_pipeline, parse_composer_state
 from .processors import resolve_processor
 from .template_engine import template_uses_external, template_uses_skill
@@ -481,6 +482,18 @@ class XCN_EveryPrompt:
         except ReplayContractError as err:
             self.pipeline.set_last_diagnostic(sid, err.diagnostic)
             raise
+        finally:
+            try:
+                vram_cfg = self.pipeline.config_manager.get().get("vram", {})
+                if bool(vram_cfg.get("unload_before_comfy_queue", True)):
+                    pipe_lc = getattr(getattr(self.pipeline, "llm", None), "lifecycle", None)
+                    if pipe_lc is not None and hasattr(pipe_lc, "evict_vram_for_comfy"):
+                        pipe_lc.evict_vram_for_comfy()
+                    global_lc = get_lifecycle_manager()
+                    if global_lc is not pipe_lc:
+                        global_lc.evict_vram_for_comfy()
+            except Exception:
+                pass
         final_prompt = result["prompt"]
         negative_prompt = result["negative"]
         raw_prompt = result["raw_prompt"]

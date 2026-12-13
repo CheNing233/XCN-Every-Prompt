@@ -44,6 +44,22 @@ def seed_test_llm_profiles(cfg: Any) -> None:
             "post_unload_hook": "lms_unload_all",
             "timeout_sec": 120,
         },
+        {
+            "id": "openai-compatible",
+            "name": "OpenAI / Remote API",
+            "provider": "openai_api",
+            "enabled": True,
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "",
+            "model": "gpt-4o-mini",
+            "system_prompt": "",
+            "temperature": 0.75,
+            "top_p": 0.90,
+            "max_tokens": 512,
+            "strip_thinking": True,
+            "post_unload_hook": "none",
+            "timeout_sec": 90,
+        },
     ]
     merged = [p for p in extras if p["id"] not in by_id] + existing
     cfg.update({"llm": {"default_profile": "local-gguf-default", "profiles": merged}})
