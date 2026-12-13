@@ -59,11 +59,11 @@ Q (原始请求) → Render (确定文本 R) → Process (统一处理) → A (�
 | 处理器 | 能力 | 显存行为 |
 | :--- | :--- | :--- |
 | 直接发言 | 展开动态变量与引用并直接输出结果 | 不加载模型，0 显存占用 |
-| 语言模型 | 合并纯文本与识图模型，支持本地 GGUF / HF 与外部 OpenAI 兼容 API；支持「带上下文 / 单轮」控制 | 本地模型用完立刻卸载，远程 API 不占用显存锁；纯文本模型收到图片时自动忽略并提示 |
+| 语言模型 | 合并纯文本与识图模型，支持本地 GGUF / HF 与外部 OpenAI 兼容 API；支持「带上下文 / 单轮」与流式输出控制 | 本地模型采用 L0/L1 运存预热/L2 显存热驻留三层调度，支持空闲 TTL 回收与 ComfyUI 出图前自动换出（0 MB 残留）；远程 API 不占用显存锁 |
 | 图片反推 | 本地 WD14（`.safetensors` / `.onnx`）单次识图反推标签 | 反推完成后立刻卸载，释放全部显存 |
 | 文本工具（FN） | 整词清洗规则集与自定义 Python 处理器（支持试运行） | 纯 CPU 执行，0 显存占用 |
 
-本地 GGUF 模型默认通过短生命周期子进程执行，支持响应 ComfyUI 队列中断并在推理结束后由操作系统回收全部 CUDA 显存。
+本地 GGUF 模型默认通过常驻 NDJSON 子进程执行：连续对话可 0 ms 复用显存热模型，支持实时流式输出与中断，空闲超时或 ComfyUI 加载生图模型前自动退出子进程由操作系统回收全部 CUDA 显存。
 
 加载本地模型前自动释放 ComfyUI 缓存，并与 ComfyUI 顶部显存释放按钮保持联动清理。
 
@@ -134,14 +134,20 @@ python -m pytest tests -v
 
 ## 4. 独立前端 Dev HMR 调试沙盒
 
-沙盒首次运行会自动在 `dev/.venv/` 创建隔离虚拟环境并安装轻量纯 CPU 依赖（`dev/requirements-dev.txt`），无需外部 ComfyUI 或 CUDA 环境即可预览节点与工作台交互：
+`dev/start_dev.ps1` 默认以**真实节点与真实模型运行模式**启动，自动探测本机 ComfyUI Python 环境（CUDA / `llama_cpp` / WD14）与 `ComfyUI` 根目录，使用隔离的 `dev/.dev_data/{resources,runtime}/` 数据目录（不污染正式 `resources/` 与 `runtime/`）：
 
-1. 默认以毫秒级 Mock 引擎启动，支持在左下角一键切换为真实本地模型推理（传 `-Real -Python <ComfyUI-python>` 可切入 CUDA 环境）。
-2. 内置演示画布与一键导入演示词库，监听 `web/` 与 Python 后端文件变更自动刷新。
+1. 默认运行真实 `XCN_EveryPrompt` 节点与真实本地/API 模型；如需纯离线快速 Mock，可传 `-Mock` 或在左下角 Dev 栏实时切换。
+2. 监听 `web/` 与 Python 后端文件变更自动热更新；支持传 `-CleanData` 或在左下角点击「清空测试库」重置 `dev/.dev_data`。
 
 ```powershell
-# 一键自动创建隔离 dev/.venv 并启动（默认 http://127.0.0.1:8300）
+# 默认真实模式启动（自动探测本机 ComfyUI Python，默认 http://127.0.0.1:8300）
 .\dev\start_dev.ps1
+
+# 清空 dev 测试库并启动
+.\dev\start_dev.ps1 -CleanData
+
+# 显式指定离线 Mock 模式（使用隔离 dev/.venv）
+.\dev\start_dev.ps1 -Mock
 
 # 或双击运行 dev\start_dev.bat
 ```
@@ -159,7 +165,7 @@ python -m pytest tests -v
 
 ## 6. 开源许可与上游致谢
 
-本项目采用 [MIT License](LICENSE) 开源。预构建前端包（`web/`）及上游原样词表仓库（`data/tags/repos/`）的来源与完整许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [data/tags/README.md](data/tags/README.md)：
+本项目采用 [MIT License](LICENSE) 开源。预构建前端包（`web/`）及上游原样词表仓库（`resources/tags/repos/`）的来源与完整许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [resources/tags/README.md](resources/tags/README.md)：
 
 - **全 5 类中文译名、俗称别名与中文说明**：原样接入 [amenorira/danbooru-tags-data-zh](https://github.com/amenorira/danbooru-tags-data-zh)（MIT，Git Submodule）。
 - **Danbooru Wiki 释义与多语别称**：原样接入 [CheNing233/datasets_danbooru_tag_wiki](https://github.com/CheNing233/datasets_danbooru_tag_wiki)（Git Submodule）。

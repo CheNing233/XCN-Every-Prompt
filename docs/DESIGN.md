@@ -13,7 +13,7 @@
 | 1 | 提示词与素材用完即丢 | 画布散落大量临时文本框与参考图，修改即覆盖 | SQLite 会话时间线 + 正式出图去重存档，支持一键收藏入库、工作流快照与交接包迁移 |
 | 2 | 反推、润色与手写反复拆线 | 反推节点、大模型节点与文本框来回改线或切换 Bypass | 内置反推、大模型与懒加载 `image` 端口，在同一会话中随时切换处理器并按需映射输出 |
 | 3 | 单一文本口无法满足多模态工作流 | 图生图、ControlNet、双编码器常需多段文本与多张控制图 | 收敛为 `STRING` 与单图 `IMAGE` 双原语动态原生端口，主节点直接按需导出多路输出 |
-| 4 | 缺少本地大模型辅助且易爆显存 | 9B 量化模型无法与生图模型同时常驻 16 GB 显存 | 统一串行模型生命周期管理，GGUF 默认走短生命周期子进程，推理结束即 0 MB 显存残留 |
+| 4 | 缺少本地大模型辅助且易爆显存 | 9B 量化模型无法与生图模型同时常驻 16 GB 显存 | 统一串行 L0/L1/L2 三层生命周期管理，常驻 GGUF 子进程支持连续对话热复用，并在空闲超时或 ComfyUI 出图前自动退出实现 0 MB 显存残留 |
 | 5 | 忘词查表、随机抽词与清洗繁琐 | 标签词典未联动，大词表连线繁琐，普通替换易误伤子串 | SQLite 词典索引被动补全、O(1) 字节行偏移词表引擎、Render 统一按种子展开与整词清洗 |
 
 ## 2. 核心管线与 ComfyUI 节点接口
@@ -79,17 +79,17 @@ ComfyUI 队列执行或会话发送
   ├─ 2. 若需本地模型推理（WD14 或 LLM）
   │     ├─ 获取串行执行锁 → 卸载其他已加载槽位 → 调用 ComfyUI unload_all_models()
   │     ├─ WD14：加载 .onnx 或 timm .safetensors 反推 → finally 删除对象并清空 CUDA 缓存
-  │     ├─ LLM (llama_cpp_subprocess，默认)：独立子进程加载 GGUF → 推理 → 子进程退出，OS 级回收显存
-  │     ├─ LLM (llama_cpp_inprocess / transformers_local)：推理 → finally 释放并清空 CUDA 缓存
-  │     ├─ LLM (openai_api)：调用 LM Studio / Ollama / OpenAI 兼容端点，可选触发自动卸载钩子
-  │     └─ 自动剥离思考标签（<think>...</think>），适配推理型模型
+  │     ├─ LLM (llama_cpp_subprocess，默认)：常驻 NDJSON 子进程支持 L1 运存预热 / L2 显存热驻留与端到端流式输出，空闲 TTL 到期或 ComfyUI 加载前退出回收全部显存
+  │     ├─ LLM (llama_cpp_inprocess / transformers_local)：支持运存↔显存换入换出与流式输出，回收时清空 CUDA 缓存
+  │     ├─ LLM (openai_api)：调用 LM Studio / Ollama / OpenAI 兼容端点，支持 SSE 流式与可选卸载钩子
+  │     └─ 自动剥离思考标签（<think>...</think>）并独立折叠展示推理过程
   │
   ├─ 3. 写入 chat_turns（正式出图时写入 history），按 outputs 映射表计算多路 STRING / IMAGE 结果
   │
   └─ 4. 以干净满额显存交还 ComfyUI 执行下游生图节点
 ```
 
-插件同时对 `comfy.model_management.unload_all_models` 挂载幂等清理钩子，确保 ComfyUI 顶部手动释放显存时同步释放本插件模型缓存。
+插件同时对 `comfy.model_management.unload_all_models` 与 `load_models_gpu` 挂载幂等清理钩子，确保 ComfyUI 顶部手动释放显存及队列加载生图模型前同步释放本插件 L2 显存缓存。
 
 ## 4. 前端架构与静态构建
 
@@ -110,7 +110,7 @@ ComfyUI 队列执行或会话发送
 - `web/xcn_every_prompt.js`：单文件 ESM 入口（保留对 ComfyUI `../../scripts/app.js` 的外部导入）
 - `web/css/studio.css`：作用域隔离样式表
 
-开发期可通过 `dev/dev_server.py` 启动本地 Dev HMR 沙盒（默认端口 `8199`），直接挂载 `comfyui_frontend_package==1.43.0`，支持默认 Mock 推理与一键切真机模型。
+开发期可通过 `dev/dev_server.py` 启动本地 Dev HMR 沙盒（默认端口 `8300`，数据隔离于 `dev/.dev_data/`），直接挂载 `comfyui_frontend_package==1.43.0`，默认启用真实节点/模型运行并支持一键切回 Mock。
 
 ## 5. 模型与数据目录自动发现策略
 
@@ -118,22 +118,36 @@ ComfyUI 队列执行或会话发送
 
 | 资源类型 | 自动扫描优先级 |
 | :--- | :--- |
-| 图片反推模型（WD14） | `xcn-every-prompt/models/tagger` → `<ComfyUI>/custom_nodes/wd14_batch_tagger/models` → `<ComfyUI>/custom_nodes/comfyui-wd14-tagger/models` |
-| 本地大语言模型 | `xcn-every-prompt/models/llm` → `<ComfyUI>/models/LLM` → `~/.lmstudio/models`（自动识别同目录 `mmproj` 识图权重并过滤 embedding 模型） |
-| 词典 CSV（英 / 中） | `xcn-every-prompt/data/tags` → `comfy-ex-tagcomplete/tags` → `weilin-comfyui-prompt-all-in-one` → `ComfyUI_Mira` / `wd14_batch_tagger` |
-| 随机词表（Wildcards） | `xcn-every-prompt/data/wildcards` → `<ComfyUI>/wildcards` → `comfyui-impact-pack/wildcards` → `comfyui_prompt_wildcards/wildcards` |
+| 指令模板（Skills） | `xcn-every-prompt/resources/skills` → 额外配置目录（`extra_skill_dirs`） |
+| 图片反推模型（WD14） | `xcn-every-prompt/resources/models/tagger` →（旧路径 `models/tagger` 兼容）→ `<ComfyUI>/custom_nodes/wd14_batch_tagger/models` → `<ComfyUI>/custom_nodes/comfyui-wd14-tagger/models` |
+| 本地大语言模型 | `xcn-every-prompt/resources/models/llm` →（旧路径 `models/llm` 兼容）→ `<ComfyUI>/models/LLM` → `~/.lmstudio/models`（自动识别同目录 `mmproj` 识图权重并过滤 embedding 模型） |
+| 词典 CSV（英 / 中）与自定义标签 | `xcn-every-prompt/resources/tags`（含 `repos/` 与 `custom_tags.csv`）→ `comfy-ex-tagcomplete/tags` → `weilin-comfyui-prompt-all-in-one` → `ComfyUI_Mira` / `wd14_batch_tagger` |
+| 随机词表（Wildcards） | `xcn-every-prompt/resources/wildcards` → `<ComfyUI>/wildcards` → `comfyui-impact-pack/wildcards` → `comfyui_prompt_wildcards/wildcards` |
+| 自定义文本工具（Python FN） | `xcn-every-prompt/resources/processors`（只读本地扫描加载） |
+| 清洗规则集（Rules） | `xcn-every-prompt/resources/rules`（`*.json` 文件主存储，与 SQLite 实时双向同步） |
+| 提示词库（Prompts） | `xcn-every-prompt/resources/prompts`（`*.md`/`*.json`/`*.txt` 文件主存储，SQLite FTS5 提供全文检索） |
 
 ## 6. 存储结构与核心模块
 
-### 6.1 本地数据文件与多路输出扩展字段
+### 6.1 统一目录布局（`resources/` + `runtime/`）
 
-| 路径 | 用途 |
-| :--- | :--- |
-| `data/every_prompt.db` | SQLite (WAL) 主库，包含 `prompts`、`prompts_fts`（FTS5 全文索引）、`history`、`rule_sets`、`chat_sessions`、`chat_turns` |
-| `data/tag_index.db` | 多源中英标签词典、中文释义与 Wiki 索引（含 FTS5 Trigram），按源文件签名自动增量重建 |
-| `data/config.json` | 路径设置、模型配置档、反推阈值、自动补全与快捷指令模板 |
-| `data/attachments/` | 粘贴、上传、连线导入与轮次产出的图片附件目录 |
-| `data/cache/wildcard_idx/` | 超大词表 64 位字节行偏移索引缓存（`.lineidx`），实现 O(1) 抽样 |
+插件加载时自动初始化全部 `resources/` 可配置资源目录与 `runtime/` 运行时目录，并自动无损迁移旧版 `data/` 资产：
+
+| 路径 | 归属 | 用途 |
+| :--- | :--- | :--- |
+| `resources/skills/` | 可配置资源 | 指令模板（`*.md`/`*.json`/`*.txt`），首次初始化自动生成内置模板 |
+| `resources/wildcards/` | 可配置资源 | 本地可写随机词表（`*.txt`） |
+| `resources/tags/` | 可配置资源 | 标签词典 CSV、`custom_tags.csv`（自定义补充标签）与 `repos/` 上游词库仓 |
+| `resources/models/llm/` | 可配置资源 | 本地大语言模型（GGUF / HF Transformers） |
+| `resources/models/tagger/` | 可配置资源 | 本地 WD14 图片反推模型（`.onnx` / `.safetensors` + `.csv`） |
+| `resources/processors/` | 可配置资源 | 自定义只读 Python 纯函数处理器（`*.py`） |
+| `resources/rules/` | 可配置资源 | 清洗规则集（`*.json`），与 SQLite 双向同步 |
+| `resources/prompts/` | 可配置资源 | 提示词库与预设（按文件夹组织的 `*.md`/`*.json`/`*.txt`），与 SQLite FTS5 双向同步 |
+| `runtime/config.json` | 运行时状态 | 路径设置、模型配置档、显存策略与外部 MCP 凭证 |
+| `runtime/db/every_prompt.db` | 运行时状态 | SQLite (WAL) 主库，持久化 `chat_sessions`、`chat_messages`、`history`、`run_snapshots` 以及 `prompts_fts`/`rule_sets` 查询镜像 |
+| `runtime/attachments/` | 运行时状态 | 粘贴、上传、连线导入与轮次产出的图片附件 |
+| `runtime/cache/tag_index.db` | 运行时缓存 | 可随时删除重建的多源标签词典 + `custom_tags.csv` FTS5 索引缓存 |
+| `runtime/cache/wildcard_idx/` | 运行时缓存 | 可随时删除重建的超大词表 64 位字节行偏移索引缓存（`.lineidx`） |
 
 多路输出升级对应的持久层约定：
 
