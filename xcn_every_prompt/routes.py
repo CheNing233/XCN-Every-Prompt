@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from .config import get_config_manager
 from .database import MessageUpdateConflict, get_database
+from .echo import record_echo_message
 from .engines.llm_engine import get_llm_engine
 from .engines.wd14_engine import get_wd14_engine
 from .handoff import (
@@ -57,6 +58,18 @@ from .workflow_importer import extract_prompts_from_workflow
 logger = logging.getLogger("xcn_every_prompt.routes")
 
 _ROUTES_REGISTERED = False
+_realtime_broadcaster: Optional[Callable[..., None]] = None
+_WEBAPP_DIR = Path(__file__).resolve().parent.parent / "webapp"
+
+
+def emit_realtime_event(event_name: str, payload: Dict[str, Any], *, private_session: bool = False) -> None:
+    """Broadcast a real-time event via the active PromptServer/SSE broadcaster if routes are registered."""
+    fn = _realtime_broadcaster
+    if callable(fn):
+        try:
+            fn(event_name, payload, private_session=private_session)
+        except Exception as exc:
+            logger.debug("emit_realtime_event(%s) failed: %s", event_name, exc)
 _LOOPBACK_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 _LOOPBACK_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _PROXY_FORWARDING_HEADERS = (
@@ -611,7 +624,7 @@ _retry_failed_agent_message = _rerun_single_message
 
 def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> bool:
     """Register all `/xcn_every_prompt/*` endpoints on ComfyUI's PromptServer."""
-    global _ROUTES_REGISTERED
+    global _ROUTES_REGISTERED, _realtime_broadcaster
     if _ROUTES_REGISTERED:
         return True
     injected_input_dirs: List[Path] = [Path(d) for d in (extra_comfy_input_dirs or [])]
@@ -903,6 +916,8 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
                     loop.call_soon_threadsafe(_push)
                 except RuntimeError:
                     pass
+
+    _realtime_broadcaster = broadcast_event
 
     class _GuardedRoutes:
         def __init__(self, target):
@@ -3356,6 +3371,135 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             logger.exception("WD14 tagging failed")
             return _json_err(str(e), status=500)
 
+    # --- Standalone WebUI & Session Echo Endpoints ---
+
+    def _render_webapp_html() -> str:
+        js_path = _WEBAPP_DIR / "xcn_webapp.js"
+        css_path = _WEBAPP_DIR / "webapp.css"
+        v = int(js_path.stat().st_mtime) if js_path.is_file() else int(time.time())
+        css_link = (
+            f'<link rel="stylesheet" href="/xcn_every_prompt/webapp/webapp.css?v={v}" />'
+            if css_path.is_file()
+            else '<link rel="stylesheet" href="/extensions/xcn-every-prompt/css/studio.css" />'
+        )
+        return (
+            "<!doctype html>\n"
+            '<html lang="zh-CN" class="dark">\n'
+            "<head>\n"
+            '  <meta charset="utf-8" />\n'
+            '  <meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+            "  <title>XCN Every Prompt · 独立工作台</title>\n"
+            f"  {css_link}\n"
+            "  <style>html,body,#xcn-webapp-root{margin:0;padding:0;height:100%;width:100%;background:#09090b;color:#fafafa;overflow:hidden;}</style>\n"
+            "</head>\n"
+            "<body>\n"
+            '  <div id="xcn-webapp-root" class="xcn-scope"></div>\n'
+            f'  <script type="module" src="/xcn_every_prompt/webapp/xcn_webapp.js?v={v}"></script>\n'
+            "</body>\n"
+            "</html>\n"
+        )
+
+    @routes.get("/xcn")
+    @routes.get("/xcn/")
+    @routes.get("/xcn_every_prompt/app")
+    async def ep_webapp_index(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        if not (_WEBAPP_DIR / "xcn_webapp.js").is_file():
+            return web.Response(
+                text="XCN WebApp bundle not built yet. Run `npm run build` in frontend/.",
+                status=503,
+                content_type="text/plain",
+                charset="utf-8",
+            )
+        return web.Response(
+            text=_render_webapp_html(),
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    @routes.get("/xcn_every_prompt/webapp/{tail:.*}")
+    async def ep_webapp_asset(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        raw_tail = str(request.match_info.get("tail") or "").strip().lstrip("/")
+        if not raw_tail or ".." in Path(raw_tail).parts:
+            return web.Response(status=404, text="Not found")
+        try:
+            root_resolved = _WEBAPP_DIR.resolve()
+            target = (root_resolved / raw_tail).resolve()
+            target.relative_to(root_resolved)
+        except (ValueError, OSError):
+            return web.Response(status=404, text="Not found")
+        if not target.is_file():
+            return web.Response(status=404, text="Not found")
+        return web.FileResponse(
+            str(target),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    @routes.post("/xcn_every_prompt/sessions/{id_or_alias}/echo")
+    async def ep_session_echo(request):
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        sid = _resolve_sid(request.match_info.get("id_or_alias", ""))
+        priv = _check_remote_privacy(request, sid)
+        if priv is not None:
+            return priv
+        body = await _read_json(request)
+        role_name = str(body.get("role_name") or "工作流回流").strip() or "工作流回流"
+        caption = str(body.get("caption") or "").strip()
+        raw_atts = body.get("attachments")
+        if not isinstance(raw_atts, list):
+            raw_atts = []
+        safe_atts: List[Dict[str, Any]] = []
+        for item in raw_atts:
+            if isinstance(item, dict) and str(item.get("filename") or "").strip():
+                safe_atts.append({
+                    "filename": str(item.get("filename") or "").strip(),
+                    "subfolder": str(item.get("subfolder") or "").strip(),
+                    "type": str(item.get("type") or item.get("comfy_type") or "output").strip(),
+                    "name": str(item.get("name") or item.get("filename") or "").strip(),
+                    "media_type": str(item.get("media_type") or "").strip(),
+                    "mime": str(item.get("mime") or "").strip(),
+                    "url": str(item.get("url") or "").strip(),
+                })
+        if not safe_atts and not caption:
+            return _json_err("Echo requires at least one attachment or non-empty caption", status=400)
+        try:
+            res = await asyncio.to_thread(
+                record_echo_message,
+                session_id=sid,
+                role_name=role_name,
+                attachments=safe_atts,
+                caption=caption,
+                node_id=str(body.get("node_id") or ""),
+                prompt_id=str(body.get("prompt_id") or ""),
+                pipeline=get_pipeline(),
+                emit_event=True,
+            )
+            db = get_database()
+            pipe = get_pipeline()
+            actual_sid = res["session_id"]
+            assembled = pipe.assemble_session_output(actual_sid)
+            return web.json_response({
+                "ok": True,
+                "session_id": actual_sid,
+                "message": res["message"],
+                "actor": res["actor"],
+                "messages": db.list_messages(actual_sid),
+                "turns": db.list_turns(actual_sid),
+                "images": db.list_session_images(actual_sid),
+                "assembled": assembled,
+            })
+        except Exception as e:
+            logger.exception("Session echo failed")
+            return _json_err(str(e), status=500)
+
     _ROUTES_REGISTERED = True
-    logger.info("[XCN Every Prompt] Registered REST/MCP/SSE endpoints under /xcn_every_prompt/*")
+    logger.info("[XCN Every Prompt] Registered REST/MCP/SSE/WebApp endpoints under /xcn_every_prompt/* and /xcn")
     return True

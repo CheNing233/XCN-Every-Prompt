@@ -9,6 +9,7 @@ from typing import Any, List, Optional
 
 from .config import get_config_manager
 from .database import get_database
+from .echo import is_echo_actor, record_echo_message, resolve_echo_session_id
 from .handoff import build_session_snapshot
 from .lifecycle import get_lifecycle_manager
 from .pipeline import PromptPipeline, ReplayContractError, get_pipeline, parse_composer_state
@@ -178,8 +179,8 @@ class XCN_EveryPrompt:
                 (m.get("meta") or {}).get("status") == "error"
                 and (m.get("meta") or {}).get("fanout_error")
             )
-            and (m.get("actor") or {}).get("origin") != "mcp"
-            and (m.get("actor") or {}).get("protocol") != "MCP"
+            and (m.get("actor") or {}).get("origin") not in ("mcp", "echo")
+            and (m.get("actor") or {}).get("protocol") not in ("MCP", "ECHO")
         ]
         has_unlocked = len(unlocked_replayable) > 0
         msgs_by_id = {int(m["id"]): m for m in messages_list}
@@ -375,8 +376,11 @@ class XCN_EveryPrompt:
                 for m in messages:
                     mmeta = m.get("meta") or {}
                     actor = m.get("actor") or {}
+                    if is_echo_actor(actor):
+                        continue
                     is_rep = mmeta.get("replayable", True) is not False and (
-                        actor.get("origin") != "mcp" and actor.get("protocol") != "MCP"
+                        actor.get("origin") not in ("mcp", "echo")
+                        and actor.get("protocol") not in ("MCP", "ECHO")
                     )
                     if not m.get("locked", True) and is_rep and not mmeta.get("edited"):
                         has_unlocked_replayable = True
@@ -408,9 +412,9 @@ class XCN_EveryPrompt:
                 outputs_sig = json.dumps(outputs, ensure_ascii=False, sort_keys=True)
                 rcfg_sig = json.dumps(sess.get("replay_config") or {}, ensure_ascii=False, sort_keys=True)
                 sess_sig = (
-                    f"{sess['updated_at']}:{sess.get('alias', '')}:{rcfg_sig}:"
+                    f"{sess.get('alias', '')}:{rcfg_sig}:"
                     f"{sess['join_mode']}:{sess['append_latest']}:{len(outputs)}:{outputs_sig}:"
-                    f"{','.join(img_sig_parts)}:{len(messages)}:{'|'.join(msg_sig_parts)}"
+                    f"{','.join(img_sig_parts)}:{len(msg_sig_parts)}:{'|'.join(msg_sig_parts)}"
                 )
             except Exception:
                 pass
@@ -668,10 +672,150 @@ class XCN_EveryPrompt:
         }
 
 
+class _AnyType(str):
+    """Wildcard ComfyUI slot type accepting VIDEO, VHS_FILENAMES, STRING paths, etc."""
+
+    def __ne__(self, _other: object) -> bool:
+        return False
+
+
+_ANY_TYPE = _AnyType("*")
+
+
+class XCN_Echo:
+    """Workflow output echo node: feeds generated images/videos back into a chat session as an ECHO Role."""
+
+    CATEGORY = "XCN/Prompt"
+    RETURN_TYPES = ()
+    RETURN_NAMES = ()
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    def __init__(self, pipeline: Optional[PromptPipeline] = None) -> None:
+        self._pipeline = pipeline
+
+    @property
+    def pipeline(self) -> PromptPipeline:
+        return self._pipeline if self._pipeline is not None else get_pipeline()
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "role_name": (
+                    "STRING",
+                    {
+                        "default": "工作流回流",
+                        "multiline": False,
+                        "tooltip": "产物回流到会话中时显示的角色名称（例如：出图 / 高清放大 / 视频生成）",
+                    },
+                ),
+                "session_id": (
+                    "STRING",
+                    {
+                        "default": "auto",
+                        "multiline": False,
+                        "tooltip": "目标会话 ID 或别名；auto 会自动匹配同工作流内的 XCN Every Prompt 会话",
+                    },
+                ),
+                "save_to_output": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "同时保存一份到 ComfyUI output 目录，便于原生历史与预览查看",
+                    },
+                ),
+            },
+            "optional": {
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": "可选：回流生成的图片张量（单张或批次）",
+                    },
+                ),
+                "video": (
+                    _ANY_TYPE,
+                    {
+                        "tooltip": "可选：回流视频（支持原生 VIDEO / VHS_FILENAMES / 视频文件路径）",
+                    },
+                ),
+                "caption": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "可选附言；留空则仅以媒体卡片呈现，且不会覆盖主提示词自动输出",
+                    },
+                ),
+                "filename_prefix": (
+                    "STRING",
+                    {
+                        "default": "XCN_Echo",
+                        "multiline": False,
+                    },
+                ),
+            },
+            "hidden": {
+                "_xcn_prompt_graph": "PROMPT",
+                "_xcn_extra_pnginfo": "EXTRA_PNGINFO",
+                "_xcn_unique_id": "UNIQUE_ID",
+            },
+        }
+
+    def execute(
+        self,
+        role_name: str = "工作流回流",
+        session_id: str = "auto",
+        save_to_output: bool = True,
+        images: Any = None,
+        video: Any = None,
+        caption: str = "",
+        filename_prefix: str = "XCN_Echo",
+        _xcn_prompt_graph: Any = None,
+        _xcn_extra_pnginfo: Any = None,
+        _xcn_unique_id: Any = None,
+    ) -> dict:
+        target_sid = resolve_echo_session_id(
+            session_id,
+            prompt_graph=_xcn_prompt_graph,
+            extra_pnginfo=_xcn_extra_pnginfo,
+            db=self.pipeline.db,
+        )
+        res = record_echo_message(
+            session_id=target_sid,
+            role_name=role_name,
+            images=images,
+            video=video,
+            caption=caption,
+            filename_prefix=filename_prefix,
+            save_to_output=bool(save_to_output),
+            node_id=str(_xcn_unique_id or ""),
+            pipeline=self.pipeline,
+            emit_event=True,
+        )
+        ui_payload: Dict[str, Any] = {
+            "xcn_echo": [
+                {
+                    "session_id": res["session_id"],
+                    "message_id": res["message"]["id"],
+                    "actor": res["actor"],
+                    "count": len(res["attachments"]),
+                }
+            ]
+        }
+        if res["ui_images"]:
+            ui_payload["images"] = res["ui_images"]
+        if res["ui_videos"]:
+            ui_payload["videos"] = res["ui_videos"]
+        return {"ui": ui_payload, "result": ()}
+
+
 NODE_CLASS_MAPPINGS = {
     "XCN_EveryPrompt": XCN_EveryPrompt,
+    "XCN_Echo": XCN_Echo,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "XCN_EveryPrompt": "XCN Every Prompt (All-in-One)",
+    "XCN_Echo": "XCN Echo (回流到会话)",
 }

@@ -2810,7 +2810,8 @@ class PromptDatabase:
         clean_atts = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
         clean_meta = dict(meta or {})
         is_replayable = clean_meta.get("replayable", True) is not False and (
-            (actor or {}).get("origin") != "mcp" and (actor or {}).get("protocol") != "MCP"
+            (actor or {}).get("origin") not in ("mcp", "echo")
+            and (actor or {}).get("protocol") not in ("MCP", "ECHO")
         )
         eff_locked = True if not is_replayable else bool(locked)
 
@@ -2994,7 +2995,8 @@ class PromptDatabase:
                 meta["max_retries"] = max(0, min(2, mr))
 
             is_replayable = meta.get("replayable", True) is not False and (
-                actor.get("origin") != "mcp" and actor.get("protocol") != "MCP"
+                actor.get("origin") not in ("mcp", "echo")
+                and actor.get("protocol") not in ("MCP", "ECHO")
             )
             is_edited = bool(meta.get("edited", False))
 
@@ -3289,8 +3291,11 @@ class PromptDatabase:
                 uid = int(m["reply_to"])
                 u = msgs_by_id.get(uid)
                 actor = m.get("actor") or {}
-                is_mcp = actor.get("origin") == "mcp" or actor.get("protocol") == "MCP"
-                if u is not None and u["kind"] == "user" and not is_mcp and uid not in paired_user_to_agent:
+                is_passive = (
+                    actor.get("origin") in ("mcp", "echo")
+                    or actor.get("protocol") in ("MCP", "ECHO")
+                )
+                if u is not None and u["kind"] == "user" and not is_passive and uid not in paired_user_to_agent:
                     paired_user_to_agent[uid] = int(m["id"])
                     paired_agent_to_user[int(m["id"])] = u
 
@@ -3405,6 +3410,8 @@ class PromptDatabase:
                         "fallback_used",
                     )
                 }
+                if actor.get("origin") == "echo" or actor.get("protocol") == "ECHO":
+                    resp_meta["is_echo"] = True
                 if m.get("attachments"):
                     resp_meta["attachments"] = list(m["attachments"])
                 turns.append({
@@ -3758,6 +3765,12 @@ class PromptDatabase:
             fname = str(att.get("filename") or "")
             if not fname or fname in seen or att.get("missing"):
                 return
+            if (
+                str(att.get("media_type") or "").strip().lower() == "video"
+                or str(att.get("mime") or "").strip().lower().startswith("video/")
+                or Path(fname).suffix.lower() in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
+            ):
+                return
             seen.add(fname)
             entry: Dict[str, Any] = {
                 "filename": fname,
@@ -3936,7 +3949,11 @@ class PromptDatabase:
         messages_by_id = {int(m["id"]): m for m in messages}
         turns = self.project_turns_from_messages(messages)
         turns_by_id = {int(t["id"]): t for t in turns}
-        non_empty = [t for t in turns if t["response_text"].strip()]
+        non_empty = [
+            t
+            for t in turns
+            if t["response_text"].strip() and not (t.get("response_meta") or {}).get("is_echo")
+        ]
         latest = non_empty[-1] if non_empty else None
         assembly_items = self.get_effective_assembly_items(session_id, turns=turns, messages=messages)
         has_content_items = any(i["type"] != "separator" for i in assembly_items)

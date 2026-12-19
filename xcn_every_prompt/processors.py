@@ -22,12 +22,12 @@ from .prompt_ops import (
     strip_thinking_tags,
 )
 
-BadgeProtocol = Literal["LOCAL", "GGUF", "TORCH", "API", "FN", "ACP", "MCP"]
+BadgeProtocol = Literal["LOCAL", "GGUF", "TORCH", "API", "FN", "ACP", "MCP", "ECHO"]
 InputRequirement = Literal["required", "optional", "none"]
 ImageCardinality = Literal["merge_all", "take_first", "take_last", "strict_one"]
 ContextPolicy = Literal["multi_turn", "single_turn", "optional"]
 InvocationMode = Literal["active", "passive"]
-OutputModality = Literal["text", "image"]
+OutputModality = Literal["text", "image", "video"]
 
 _LABEL_PREFIX_RE = re.compile(
     r"^(?:tags?|prompts?|output|result|caption|danbooru(?:\s+tags?)?)\s*[:：]\s*",
@@ -39,12 +39,12 @@ _PROSE_LEAD_RE = re.compile(
 )
 _RULE_FN_RE = re.compile(r"^fn:rule_(\d+)$")
 
-_VALID_BADGE_PROTOCOLS = ("LOCAL", "GGUF", "TORCH", "API", "FN", "ACP", "MCP")
+_VALID_BADGE_PROTOCOLS = ("LOCAL", "GGUF", "TORCH", "API", "FN", "ACP", "MCP", "ECHO")
 _VALID_INPUT_REQUIREMENTS = ("required", "optional", "none")
 _VALID_IMAGE_CARDINALITIES = ("merge_all", "take_first", "take_last", "strict_one")
 _VALID_CONTEXT_POLICIES = ("multi_turn", "single_turn", "optional")
 _VALID_INVOCATION_MODES = ("active", "passive")
-_VALID_OUTPUT_MODALITIES = ("text", "image")
+_VALID_OUTPUT_MODALITIES = ("text", "image", "video")
 
 _WD14_ROLE_OVERRIDE_KEYS = (
     "model",

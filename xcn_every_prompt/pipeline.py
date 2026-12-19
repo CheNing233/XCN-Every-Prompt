@@ -220,7 +220,7 @@ def compute_port_determinism(
         if meta.get("replayable") is False or meta.get("edited"):
             return False
         actor = m.get("actor") or {}
-        if actor.get("origin") == "mcp" or actor.get("protocol") == "MCP":
+        if actor.get("origin") in ("mcp", "echo") or actor.get("protocol") in ("MCP", "ECHO"):
             return False
         return not bool(m.get("locked", True))
 
@@ -1218,6 +1218,7 @@ class PromptPipeline:
             for t in turns
             if str(t.get("response_text") or "").strip()
             and (t.get("response_meta") or {}).get("status") != "error"
+            and not (t.get("response_meta") or {}).get("is_echo")
         ]
         latest = non_empty_turns[-1] if non_empty_turns else None
         effective_outputs = self.db.get_effective_outputs(session_id, turns=turns, messages=messages)
@@ -1359,8 +1360,8 @@ class PromptPipeline:
             if not m.get("locked", True)
             and (m.get("meta") or {}).get("replayable", True) is not False
             and not (m.get("meta") or {}).get("edited")
-            and (m.get("actor") or {}).get("origin") != "mcp"
-            and (m.get("actor") or {}).get("protocol") != "MCP"
+            and (m.get("actor") or {}).get("origin") not in ("mcp", "echo")
+            and (m.get("actor") or {}).get("protocol") not in ("MCP", "ECHO")
         ]
 
         return {
@@ -2309,6 +2310,12 @@ class PromptPipeline:
                         if not isinstance(att, dict):
                             continue
                         fn = str(att.get("filename") or "")
+                        if (
+                            str(att.get("media_type") or "").strip().lower() == "video"
+                            or str(att.get("mime") or "").strip().lower().startswith("video/")
+                            or Path(fn).suffix.lower() in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
+                        ):
+                            continue
                         if wanted_fn and Path(fn).name != wanted_fn:
                             continue
                         p = self.attachments.resolve_safe(fn)
@@ -2573,7 +2580,8 @@ class PromptPipeline:
                     continue
 
                 is_replayable = meta.get("replayable", True) is not False and (
-                    actor.get("origin") != "mcp" and actor.get("protocol") != "MCP"
+                    actor.get("origin") not in ("mcp", "echo")
+                    and actor.get("protocol") not in ("MCP", "ECHO")
                 )
                 is_edited = bool(meta.get("edited", False))
                 is_locked = bool(msg.get("locked", True)) or (not is_replayable) or is_edited
@@ -3060,8 +3068,8 @@ class PromptPipeline:
             and (m.get("meta") or {}).get("replayable", True) is not False
             and not (m.get("meta") or {}).get("edited")
             and not ((m.get("meta") or {}).get("status") == "error" and (m.get("meta") or {}).get("fanout_error"))
-            and (m.get("actor") or {}).get("origin") != "mcp"
-            and (m.get("actor") or {}).get("protocol") != "MCP"
+            and (m.get("actor") or {}).get("origin") not in ("mcp", "echo")
+            and (m.get("actor") or {}).get("protocol") not in ("MCP", "ECHO")
             for m in messages
         )
         if has_unlocked_replayable:
