@@ -2216,12 +2216,19 @@ class PromptDatabase:
                     ).fetchall()]
                 ))
                 return self._row_to_session(row, turn_count=turns_cnt, message_count=mcnt)
+            final_title = (title or "").strip()
+            if not final_title or (sid != "default" and final_title == "默认会话"):
+                if sid == "default":
+                    final_title = "默认会话"
+                else:
+                    cnt = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
+                    final_title = f"会话 #{cnt + 1}"
             conn.execute(
                 """
                 INSERT INTO chat_sessions(id, title, join_mode, append_latest, created_at, updated_at)
                 VALUES (?, ?, 'newline', 0, ?, ?)
                 """,
-                (sid, title or "默认会话", now, now),
+                (sid, final_title, now, now),
             )
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
             return self._row_to_session(row, turn_count=0, message_count=0)
@@ -2618,7 +2625,9 @@ class PromptDatabase:
 
     def delete_session(self, session_id: str) -> bool:
         with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM chat_turns WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM run_snapshots WHERE session_id = ?", (session_id,))
             cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
             return cur.rowcount > 0
 

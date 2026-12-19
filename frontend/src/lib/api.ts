@@ -1344,8 +1344,10 @@ export const xcnApi = {
       method: "POST",
       body: JSON.stringify({ title }),
     }),
-  getSession: (sessionId: string) =>
-    request<SessionDetailResponse>(`/sessions/${encodeURIComponent(sessionId)}`),
+  getSession: (sessionId: string, opts?: { create?: boolean }) => {
+    const qs = opts?.create === false ? "?create=0" : "";
+    return request<SessionDetailResponse>(`/sessions/${encodeURIComponent(sessionId)}${qs}`);
+  },
   updateSession: (
     sessionId: string,
     patch: Partial<ChatSession> & {
@@ -1516,9 +1518,12 @@ export const xcnApi = {
     return token ? `${BASE}/events?token=${encodeURIComponent(token)}` : `${BASE}/events`;
   },
   deleteSession: (sessionId: string) =>
-    request<{ ok: boolean; deleted: boolean }>(`/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-    }),
+    request<{ ok: boolean; deleted: boolean; next_session_id?: string; items?: ChatSession[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "DELETE",
+      }
+    ),
 
   getSessionSnapshot: (sessionId: string, maxTurns?: number) => {
     const qs = maxTurns && maxTurns > 0 ? `?max_turns=${encodeURIComponent(String(maxTurns))}` : "";

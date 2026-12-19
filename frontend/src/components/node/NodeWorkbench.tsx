@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Copy, Download, ExternalLink, Lock, Plus, SlidersHorizontal, Upload } from "lucide-react";
+import { Copy, Download, ExternalLink, Lock, Plus, SlidersHorizontal, Trash2, Upload } from "lucide-react";
 import {
   XCN_TAB_ID,
   showToast,
@@ -47,6 +47,7 @@ import { PromptComposer, type StudioTabId } from "@/components/composer/PromptCo
 import { OutputPatchbay } from "@/components/assembly/OutputPatchbay";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -193,6 +194,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const nextTempIdRef = React.useRef<number>(0);
   const deletingPortCountRef = React.useRef<number>(0);
   const deferredReloadRef = React.useRef<string | null>(null);
+  const deletedSessionIdsRef = React.useRef<Set<string>>(new Set());
+  const deletingSessionRef = React.useRef<boolean>(false);
+  const [deleteSessionOpen, setDeleteSessionOpen] = React.useState(false);
+  const [deletingSession, setDeletingSession] = React.useState(false);
 
   React.useEffect(() => {
     return () => {
@@ -350,16 +355,46 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   );
 
   const loadSessionData = React.useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, opts?: { allowCreate?: boolean }) => {
       const targetSid = sessionId || "default";
+      if (deletedSessionIdsRef.current.has(targetSid)) return;
       const reqSeq = ++sessionReqSeqRef.current;
       try {
-        const [listRes, sessRes] = await Promise.all([
-          xcnApi.listSessions(),
-          xcnApi.getSession(targetSid),
-        ]);
+        const listRes = await xcnApi.listSessions();
+        const list = (listRes.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id));
+        let sessRes;
+        try {
+          sessRes = await xcnApi.getSession(targetSid, { create: opts?.allowCreate === true });
+        } catch {
+          const fallbackSid =
+            list.find((s) => s.id !== targetSid)?.id || (targetSid !== "default" ? "default" : "");
+          if (fallbackSid && fallbackSid !== targetSid && reqSeq === sessionReqSeqRef.current) {
+            activeSessionIdRef.current = fallbackSid;
+            bridge.setCachedSessionSnapshot?.(null);
+            const cur = bridge.getSnapshot().composer_state || {};
+            const nextState: ComposerStateData = {
+              ...cur,
+              session_id: fallbackSid,
+              context_turn_ids: [],
+              context_message_ids: [],
+              cached_output_snapshot: null,
+            };
+            delete nextState.final_snapshot;
+            delete nextState.session_snapshot;
+            bridge.setSnapshot({ composer_state: nextState });
+            await loadSessionData(fallbackSid, {
+              allowCreate: fallbackSid === "default" && list.length === 0,
+            });
+            return;
+          }
+          sessRes = await xcnApi.getSession(targetSid, { create: true });
+        }
         if (reqSeq !== sessionReqSeqRef.current || activeSessionIdRef.current !== targetSid) return;
-        setSessionsList(listRes.items || []);
+        setSessionsList(
+          sessRes.session && !list.some((s) => s.id === sessRes.session.id)
+            ? [sessRes.session, ...list]
+            : list
+        );
         if (sessRes.session) {
           setActiveSession(sessRes.session);
           const srvPrivacy =
@@ -516,6 +551,45 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     const handleConfigSaved = (event: Event) => {
       void refreshConfig((event as ConfigSavedEvent).detail).catch(() => undefined);
     };
+    const handleSessionsChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ deletedSessionId?: string; nextSessionId?: string }>).detail;
+      const deletedSid = detail?.deletedSessionId;
+      if (deletedSid) {
+        deletedSessionIdsRef.current.add(deletedSid);
+      }
+      if (deletingSessionRef.current) return;
+      void xcnApi
+        .listSessions()
+        .then((r) => {
+          if (cancelled) return;
+          const surviving = (r.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id));
+          setSessionsList(surviving);
+          if (deletedSid && activeSessionIdRef.current === deletedSid) {
+            const nextSid =
+              (detail?.nextSessionId && detail.nextSessionId !== deletedSid
+                ? detail.nextSessionId
+                : "") ||
+              surviving[0]?.id ||
+              "default";
+            activeSessionIdRef.current = nextSid;
+            bridge.setCachedSessionSnapshot?.(null);
+            const cur = bridge.getSnapshot().composer_state || {};
+            const nextState: ComposerStateData = {
+              ...cur,
+              session_id: nextSid,
+              context_turn_ids: [],
+              context_message_ids: [],
+              cached_output_snapshot: null,
+            };
+            delete nextState.final_snapshot;
+            delete nextState.session_snapshot;
+            bridge.setSnapshot({ composer_state: nextState });
+            void loadSessionData(nextSid, { allowCreate: nextSid === "default" && surviving.length === 0 });
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("xcn:sessions-changed", handleSessionsChanged);
     window.addEventListener(XCN_CONFIG_SAVED_EVENT, handleConfigSaved);
     void refreshConfig()
       .then(async () => {
@@ -535,7 +609,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             return;
           }
           const sid = String(cstate.session_id || "default");
-          await loadSessionData(sid);
+          await loadSessionData(sid, { allowCreate: true });
         }
       })
       .catch(() => {
@@ -546,6 +620,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("xcn:sessions-changed", handleSessionsChanged);
       window.removeEventListener(XCN_CONFIG_SAVED_EVENT, handleConfigSaved);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1417,6 +1492,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     try {
       const res = await xcnApi.createSession();
       const sid = res.session.id;
+      deletedSessionIdsRef.current.delete(sid);
       sessionGenRef.current += 1;
       activeSessionIdRef.current = sid;
       bridge.setCachedSessionSnapshot?.(null);
@@ -1441,6 +1517,71 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
   }, [bridge, loadSessionData]);
+
+  const handleDeleteSession = React.useCallback(async () => {
+    const remainingBefore = sessionsList.filter((s) => s.id !== activeSid);
+    if (remainingBefore.length === 0) {
+      showToast("至少保留 1 个会话，无法删除最后一个会话", true);
+      setDeleteSessionOpen(false);
+      return;
+    }
+    if (deletingSession || deletingSessionRef.current) return;
+    deletingSessionRef.current = true;
+    setDeletingSession(true);
+    const targetSid = activeSid;
+    deletedSessionIdsRef.current.add(targetSid);
+    sessionGenRef.current += 1;
+    sessionReqSeqRef.current += 1;
+    try {
+      const delRes = await xcnApi.deleteSession(targetSid);
+      const surviving = (delRes.items || remainingBefore).filter(
+        (s) => s.id !== targetSid && !deletedSessionIdsRef.current.has(s.id)
+      );
+      const nextSid =
+        (delRes.next_session_id && delRes.next_session_id !== targetSid
+          ? delRes.next_session_id
+          : "") ||
+        surviving[0]?.id ||
+        "default";
+      deletedSessionIdsRef.current.delete(nextSid);
+      sessionGenRef.current += 1;
+      activeSessionIdRef.current = nextSid;
+      bridge.setCachedSessionSnapshot?.(null);
+      const cur = bridge.getSnapshot().composer_state || {};
+      const nextState: ComposerStateData = {
+        ...cur,
+        session_id: nextSid,
+        context_turn_ids: [],
+        context_message_ids: [],
+        cached_output_snapshot: null,
+      };
+      delete nextState.final_snapshot;
+      delete nextState.session_snapshot;
+      setSessionsList(surviving);
+      setDeleteSessionOpen(false);
+      bridge.setSnapshot({ composer_state: nextState });
+      await loadSessionData(nextSid, {
+        allowCreate: nextSid === "default" && surviving.length === 0,
+      });
+      if (activeSessionIdRef.current === nextSid) {
+        reportFocus(nextSid, nextState.snapshot_mode === "final_only" ? "final_only" : "session");
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("xcn:sessions-changed", {
+            detail: { deletedSessionId: targetSid, nextSessionId: nextSid },
+          })
+        );
+      }
+      showToast("已删除会话");
+    } catch (err) {
+      deletedSessionIdsRef.current.delete(targetSid);
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      deletingSessionRef.current = false;
+      setDeletingSession(false);
+    }
+  }, [activeSid, sessionsList, deletingSession, bridge, loadSessionData, reportFocus]);
 
   const handleExportHandoff = React.useCallback(() => {
     if (isPureFinalMode) {
@@ -1559,6 +1700,17 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     return hasCurrent ? sessionsList : [activeSession, ...sessionsList];
   }, [sessionsList, activeSid, activeSession]);
 
+  const duplicateSessionTitles = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of sessionOptions) {
+      const key = s.title || s.id;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  }, [sessionOptions]);
+
+  const canDeleteCurrentSession = !isPureFinalMode && sessionOptions.length > 1;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5 text-foreground">
       <input
@@ -1587,11 +1739,16 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               <SelectValue placeholder={isPureFinalMode ? "仅存结果" : "默认会话"} />
             </SelectTrigger>
             <SelectContent container={portalContainer}>
-              {sessionOptions.map((s) => (
-                <SelectItem key={s.id} value={s.id}>
-                  {s.alias ? `${s.title} (@${s.alias})` : s.title} ({s.message_count ?? s.turn_count ?? 0})
-                </SelectItem>
-              ))}
+              {sessionOptions.map((s) => {
+                const baseTitle = s.alias ? `${s.title} (@${s.alias})` : s.title;
+                const dup = (duplicateSessionTitles.get(s.title || s.id) || 0) > 1;
+                return (
+                  <SelectItem key={s.id} value={s.id}>
+                    {baseTitle}
+                    {dup ? ` [${s.id.slice(0, 10)}]` : ""} ({s.message_count ?? s.turn_count ?? 0})
+                  </SelectItem>
+                );
+              })}
             </SelectContent>
           </Select>
 
@@ -1605,6 +1762,40 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             <Plus className="h-3 w-3" />
             新会话
           </Button>
+
+          <Popover open={deleteSessionOpen} onOpenChange={(open) => { if (!deletingSession) setDeleteSessionOpen(open); }}>
+            <PopoverTrigger asChild>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={!canDeleteCurrentSession || deletingSession}
+                title={canDeleteCurrentSession ? "删除当前会话" : "至少保留 1 个会话"}
+                aria-label="删除当前会话"
+                className="h-6.5 w-6.5 p-0 text-muted-foreground hover:text-destructive disabled:opacity-40"
+              >
+                <Trash2 className="h-3 w-3" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              container={portalContainer}
+              align="start"
+              className="w-60 space-y-2 p-2.5 text-xs"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="font-semibold text-foreground">删除当前会话？</div>
+              <p className="m-0 text-[11px] text-muted-foreground">
+                将永久删除「{activeSession.title || activeSid}」及其全部消息与运行快照。
+              </p>
+              <div className="flex justify-end gap-1.5">
+                <Button size="xs" variant="ghost" disabled={deletingSession} onClick={() => setDeleteSessionOpen(false)}>
+                  取消
+                </Button>
+                <Button size="xs" variant="destructive" disabled={deletingSession} onClick={() => void handleDeleteSession()}>
+                  {deletingSession ? "删除中…" : "确认删除"}
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
 
           <Button
             size="xs"

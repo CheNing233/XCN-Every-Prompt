@@ -203,7 +203,43 @@ async function handleSessionUpdatedEvent(rawPayload: unknown): Promise<void> {
 
   const sid = typeof data.session_id === "string" ? data.session_id.trim() : "";
   const reason = typeof data.reason === "string" ? data.reason : "";
+  const nextSessionHint =
+    typeof data.next_session_id === "string" ? data.next_session_id.trim() : "";
   if (!sid) return;
+
+  if (reason === "delete_session") {
+    let fallbackSid = nextSessionHint && nextSessionHint !== sid ? nextSessionHint : "";
+    if (!fallbackSid) {
+      try {
+        const listRes = await xcnApi.listSessions();
+        const surviving = (listRes.items || []).filter((s) => s.id !== sid);
+        fallbackSid = surviving[0]?.id || "default";
+      } catch {
+        fallbackSid = "default";
+      }
+    }
+    const targets = findMatchingNodes(sid);
+    for (const node of targets) {
+      const st = node._xcnBinding?.getState().composer_state;
+      if (st?.snapshot_mode === "final_only" && !String(st?.session_id || "").trim()) {
+        continue;
+      }
+      try {
+        await node._xcnReloadAndSync?.(fallbackSid);
+      } catch {
+        // ignore individual node reload error
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("xcn:sessions-changed", {
+          detail: { deletedSessionId: sid, nextSessionId: fallbackSid },
+        })
+      );
+    }
+    return;
+  }
+
   const targets = findMatchingNodes(sid);
   for (const node of targets) {
     const st = node._xcnBinding?.getState().composer_state;
@@ -211,11 +247,7 @@ async function handleSessionUpdatedEvent(rawPayload: unknown): Promise<void> {
       continue;
     }
     try {
-      if (reason === "delete_session" && sid !== "default") {
-        await node._xcnReloadAndSync?.("default");
-      } else {
-        await node._xcnReloadAndSync?.(sid);
-      }
+      await node._xcnReloadAndSync?.(sid);
     } catch {
       // ignore individual node reload error
     }

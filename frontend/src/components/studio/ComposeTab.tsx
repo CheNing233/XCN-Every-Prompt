@@ -95,7 +95,12 @@ export interface ComposeTabProps {
   onSwitchTab: (tab: StudioTabId) => void;
   onLifecycleUpdate?: (lifecycle: LifecycleStatus) => void;
   onMetaChanged?: () => void;
-  externalReloadTick?: number;
+  externalSessionEvent?: {
+    tick: number;
+    sessionId?: string;
+    reason?: string;
+    nextSessionId?: string;
+  } | null;
   initialSessionId?: string;
   onActiveSessionChange?: (sessionId: string) => void;
 }
@@ -157,7 +162,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   onSwitchTab,
   onLifecycleUpdate,
   onMetaChanged,
-  externalReloadTick,
+  externalSessionEvent,
   initialSessionId,
   onActiveSessionChange,
 }) => {
@@ -230,6 +235,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const loadReqSeqRef = React.useRef<number>(0);
   const deletingPortCountRef = React.useRef<number>(0);
   const deferredReloadRef = React.useRef<string | null>(null);
+  const deletingSessionRef = React.useRef<boolean>(false);
+  const deletedSessionIdsRef = React.useRef<Set<string>>(new Set());
 
   const lastLoadedExternalTickRef = React.useRef<number>(0);
 
@@ -239,13 +246,68 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   }, [activeSid, onActiveSessionChange]);
 
   React.useEffect(() => {
-    if (!externalReloadTick || externalReloadTick === lastLoadedExternalTickRef.current) return;
+    const ev = externalSessionEvent;
+    if (!ev || !ev.tick || ev.tick === lastLoadedExternalTickRef.current) return;
+    lastLoadedExternalTickRef.current = ev.tick;
+
+    if (ev.reason === "delete_session") {
+      const deletedSid = String(ev.sessionId || "").trim();
+      if (deletedSid) {
+        deletedSessionIdsRef.current.add(deletedSid);
+      }
+      if (deletingSessionRef.current) return;
+      if (deletedSid && deletedSid === activeSidRef.current) {
+        void xcnApi
+          .listSessions()
+          .then(async (listRes) => {
+            const remaining = (listRes.items || []).filter(
+              (s) => s.id !== deletedSid && !deletedSessionIdsRef.current.has(s.id)
+            );
+            const fallbackSid =
+              (ev.nextSessionId && ev.nextSessionId !== deletedSid ? ev.nextSessionId : "") ||
+              remaining[0]?.id ||
+              "default";
+            setSessionsList(remaining.length > 0 ? remaining : listRes.items || []);
+            sessionGenRef.current += 1;
+            activeSidRef.current = fallbackSid;
+            const nextCstate: ComposerStateData = {
+              ...composerStateRef.current,
+              session_id: fallbackSid,
+              context_turn_ids: [],
+              context_message_ids: [],
+              cached_output_snapshot: null,
+            };
+            delete nextCstate.final_snapshot;
+            delete nextCstate.session_snapshot;
+            setComposerState(nextCstate);
+            onActiveSessionChange?.(fallbackSid);
+            const nextAsm = await loadSession(fallbackSid, nextCstate, promptRef.current, {
+              allowCreate: fallbackSid === "default",
+            });
+            if (activeSidRef.current === fallbackSid && nextAsm !== null) {
+              await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, false);
+            }
+          })
+          .catch(() => {});
+      } else {
+        void xcnApi
+          .listSessions()
+          .then((listRes) => {
+            setSessionsList(
+              (listRes.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id))
+            );
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
     if (!active || !activeSid || isPureFinalMode) return;
-    if (sendingLockRef.current) return;
-    lastLoadedExternalTickRef.current = externalReloadTick;
+    if (sendingLockRef.current || deletingSessionRef.current) return;
+    if (deletedSessionIdsRef.current.has(activeSid)) return;
     void loadSession(activeSid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [externalReloadTick, active, activeSid]);
+  }, [externalSessionEvent, active, activeSid]);
 
   React.useEffect(() => {
     return () => {
@@ -330,25 +392,56 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     async (
       sid: string,
       overrideState?: ComposerStateData,
-      overridePrompt?: string
+      overridePrompt?: string,
+      opts?: { allowCreate?: boolean }
     ): Promise<AssembledOutput | null> => {
+      if (deletedSessionIdsRef.current.has(sid)) {
+        return null;
+      }
       if (deletingPortCountRef.current > 0) {
         deferredReloadRef.current = sid;
         return null;
       }
       const reqSeq = ++loadReqSeqRef.current;
       try {
-        const [listRes, sessRes] = await Promise.all([
-          xcnApi.listSessions(),
-          xcnApi.getSession(sid),
-        ]);
+        const listRes = await xcnApi.listSessions();
+        const list = (listRes.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id));
+        let sessRes;
+        try {
+          sessRes = await xcnApi.getSession(sid, { create: opts?.allowCreate === true });
+        } catch {
+          // Session does not exist (deleted or stale URL/node reference): fall back cleanly instead of resurrecting!
+          const fallbackSid =
+            list.find((s) => s.id !== sid)?.id || (sid !== "default" ? "default" : "");
+          if (fallbackSid && fallbackSid !== sid && reqSeq === loadReqSeqRef.current) {
+            activeSidRef.current = fallbackSid;
+            const nextCstate: ComposerStateData = {
+              ...(overrideState ?? composerStateRef.current),
+              session_id: fallbackSid,
+              context_turn_ids: [],
+              context_message_ids: [],
+              cached_output_snapshot: null,
+            };
+            delete nextCstate.final_snapshot;
+            delete nextCstate.session_snapshot;
+            setComposerState(nextCstate);
+            onActiveSessionChange?.(fallbackSid);
+            if (binding) {
+              binding.setState({ composer_state: nextCstate });
+            }
+            return await loadSession(fallbackSid, nextCstate, overridePrompt, {
+              allowCreate: fallbackSid === "default" && list.length === 0,
+            });
+          }
+          // Last resort if DB has zero sessions at all
+          sessRes = await xcnApi.getSession(sid, { create: true });
+        }
         if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== sid) return null;
-        const list = listRes.items || [];
         const sess = sessRes.session || { ...DEFAULT_SESSION, id: sid };
         const msgs = sessRes.messages || [];
         const turns = sessRes.turns || [];
         const images = sessRes.images || [];
-        setSessionsList(list);
+        setSessionsList(list.some((s) => s.id === sess.id) ? list : [sess, ...list]);
         setActiveSession(sess);
         setActiveMessages(msgs);
         setActiveTurns(turns);
@@ -376,7 +469,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           preserveWiredExtras: true,
         });
         if (nextPorts) setCanvasPorts(nextPorts);
-        if (binding?.nodeId !== undefined) {
+        if (binding?.nodeId !== undefined && !deletedSessionIdsRef.current.has(sid)) {
           void xcnApi
             .reportSessionFocus(sid, {
               node_id: String(binding.nodeId),
@@ -390,7 +483,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         return null;
       }
     },
-    [binding, composerState, prompt]
+    [binding, composerState, onActiveSessionChange, prompt]
   );
 
   // Sync from bound node whenever Studio opens, binding changes, or an async snapshot restore forks session_id
@@ -1309,6 +1402,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     try {
       const res = await xcnApi.createSession();
       const sid = res.session.id;
+      deletedSessionIdsRef.current.delete(sid);
       sessionGenRef.current += 1;
       activeSidRef.current = sid;
       const reqGen = sessionGenRef.current;
@@ -1338,41 +1432,69 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   }, [composerState, loadSession, prompt, syncToNode]);
 
   const handleDeleteSession = React.useCallback(async () => {
-    if (activeSid === "default") {
-      showToast("默认会话不可删除", true);
+    const remainingBefore = sessionsList.filter((s) => s.id !== activeSid);
+    if (remainingBefore.length === 0) {
+      showToast("至少保留 1 个会话，无法删除最后一个会话", true);
       setDeleteSessionOpen(false);
       return;
     }
-    if (deletingSession) return;
+    if (deletingSession || deletingSessionRef.current) return;
+    deletingSessionRef.current = true;
     setDeletingSession(true);
+    const targetSid = activeSid;
+    deletedSessionIdsRef.current.add(targetSid);
+    sessionGenRef.current += 1;
+    loadReqSeqRef.current += 1;
     try {
-      const targetSid = activeSid;
-      await xcnApi.deleteSession(targetSid);
+      const delRes = await xcnApi.deleteSession(targetSid);
+      const surviving = (delRes.items || remainingBefore).filter(
+        (s) => s.id !== targetSid && !deletedSessionIdsRef.current.has(s.id)
+      );
+      const nextSid =
+        (delRes.next_session_id && delRes.next_session_id !== targetSid
+          ? delRes.next_session_id
+          : "") ||
+        surviving[0]?.id ||
+        "default";
+      deletedSessionIdsRef.current.delete(nextSid);
       sessionGenRef.current += 1;
-      activeSidRef.current = "default";
+      activeSidRef.current = nextSid;
       const reqGen = sessionGenRef.current;
       const nextCstate: ComposerStateData = {
         ...composerState,
-        session_id: "default",
+        session_id: nextSid,
         context_turn_ids: [],
         context_message_ids: [],
         cached_output_snapshot: null,
       };
       delete nextCstate.final_snapshot;
       delete nextCstate.session_snapshot;
+      setSessionsList(surviving);
       setComposerState(nextCstate);
+      onActiveSessionChange?.(nextSid);
       setDeleteSessionOpen(false);
-      const nextAsm = await loadSession("default", nextCstate, prompt);
-      if (activeSidRef.current === "default" && sessionGenRef.current === reqGen && nextAsm !== null) {
+      const nextAsm = await loadSession(nextSid, nextCstate, prompt, {
+        allowCreate: nextSid === "default" && surviving.length === 0,
+      });
+      if (activeSidRef.current === nextSid && sessionGenRef.current === reqGen && nextAsm !== null) {
         await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("xcn:sessions-changed", {
+            detail: { deletedSessionId: targetSid, nextSessionId: nextSid },
+          })
+        );
       }
       showToast("已删除会话");
     } catch (err) {
+      deletedSessionIdsRef.current.delete(targetSid);
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
+      deletingSessionRef.current = false;
       setDeletingSession(false);
     }
-  }, [activeSid, deletingSession, composerState, loadSession, prompt, syncToNode]);
+  }, [activeSid, sessionsList, deletingSession, composerState, onActiveSessionChange, loadSession, prompt, syncToNode]);
 
   const handleSnapshotModeChange = React.useCallback(
     async (nextMode: SnapshotMode) => {
@@ -1498,6 +1620,17 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     return hasCurrent ? sessionsList : [activeSession, ...sessionsList];
   }, [sessionsList, activeSid, activeSession]);
 
+  const duplicateSessionTitles = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of sessionOptions) {
+      const key = s.title || s.id;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  }, [sessionOptions]);
+
+  const canDeleteCurrentSession = sessionOptions.length > 1;
+
   const finalAssembledText = React.useMemo(() => {
     const resolvedTarget = assembled?.outputs?.find(
       (o) => o.id === targetStringOutput?.id && o.kind === "string"
@@ -1544,11 +1677,16 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 <SelectValue placeholder="选择会话" />
               </SelectTrigger>
               <SelectContent container={portalContainer}>
-                {sessionOptions.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.alias ? `${s.title} (@${s.alias})` : s.title} ({s.message_count ?? s.turn_count ?? 0}条)
-                  </SelectItem>
-                ))}
+                {sessionOptions.map((s) => {
+                  const baseTitle = s.alias ? `${s.title} (@${s.alias})` : s.title;
+                  const dup = (duplicateSessionTitles.get(s.title || s.id) || 0) > 1;
+                  return (
+                    <SelectItem key={s.id} value={s.id}>
+                      {baseTitle}
+                      {dup ? ` [${s.id.slice(0, 10)}]` : ""} ({s.message_count ?? s.turn_count ?? 0}条)
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
 
@@ -1609,18 +1747,17 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
               </PopoverContent>
             </Popover>
 
-            {activeSid !== "default" && (
-              <Button
-                size="icon"
-                variant="ghost"
-                onClick={() => setDeleteSessionOpen(true)}
-                title="删除当前会话"
-                aria-label="删除当前会话"
-                className="shrink-0 text-muted-foreground hover:text-destructive"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            )}
+            <Button
+              size="icon"
+              variant="ghost"
+              disabled={!canDeleteCurrentSession || deletingSession}
+              onClick={() => setDeleteSessionOpen(true)}
+              title={canDeleteCurrentSession ? "删除当前会话" : "至少保留 1 个会话"}
+              aria-label="删除当前会话"
+              className="shrink-0 text-muted-foreground hover:text-destructive disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

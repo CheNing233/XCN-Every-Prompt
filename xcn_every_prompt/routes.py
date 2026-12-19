@@ -657,6 +657,16 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
     active_streams: Dict[str, threading.Event] = {}
     ws_focus_sessions: Dict[str, Dict[str, Any]] = {}
     _focused_tab_by_session: Dict[str, str] = {}
+    recently_deleted_sessions: Dict[str, float] = {}
+    _DELETE_TOMBSTONE_TTL_SEC = 15.0
+
+    def _is_recently_deleted(sid: str) -> bool:
+        now = time.time()
+        expired = [k for k, ts in recently_deleted_sessions.items() if (now - ts) > _DELETE_TOMBSTONE_TTL_SEC]
+        for k in expired:
+            recently_deleted_sessions.pop(k, None)
+        ts = recently_deleted_sessions.get(sid)
+        return ts is not None and (now - ts) <= _DELETE_TOMBSTONE_TTL_SEC
 
     def get_focused_tab_id(sid: str) -> str:
         return _focused_tab_by_session.get(sid, "")
@@ -1868,9 +1878,13 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return _json_err("Remote callers cannot alter privacy_mode", status=403)
         eff_snapshot_mode = str(snapshot_mode).strip().lower() if snapshot_mode is not None else None
         existing = db.get_session(sid)
+        if existing is None:
+            return web.json_response(
+                {"ok": False, "code": "SESSION_NOT_FOUND", "error": "会话不存在或已被删除"},
+                status=404,
+            )
         if (
-            existing is not None
-            and _is_session_final_only(existing)
+            _is_session_final_only(existing)
             and eff_snapshot_mode == "session"
             and not bool(body.get("explicit", False))
         ):
@@ -1897,12 +1911,15 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return priv
         db = get_database()
         allow_create = request.query.get("create", "1").strip().lower() not in ("0", "false", "no")
-        if allow_create:
+        if allow_create and not _is_recently_deleted(sid):
             sess = db.ensure_session(sid)
         else:
             sess = db.get_session(sid)
             if sess is None:
-                return _json_err("Session not found", status=404)
+                return web.json_response(
+                    {"ok": False, "code": "SESSION_NOT_FOUND", "error": "会话不存在或已被删除"},
+                    status=404,
+                )
         messages = db.list_messages(sid)
         turns = db.list_turns(sid)
         images = db.list_session_images(sid)
@@ -2357,12 +2374,15 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return priv
         db = get_database()
         allow_create = request.query.get("create", "1").strip().lower() not in ("0", "false", "no")
-        if allow_create:
+        if allow_create and not _is_recently_deleted(sid):
             sess = db.ensure_session(sid)
         else:
             sess = db.get_session(sid)
             if sess is None:
-                return _json_err("Session not found", status=404)
+                return web.json_response(
+                    {"ok": False, "code": "SESSION_NOT_FOUND", "error": "会话不存在或已被删除"},
+                    status=404,
+                )
         messages = db.list_messages(sid)
         turns = db.list_turns(sid)
         images = db.list_session_images(sid)
@@ -2479,11 +2499,25 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         db = get_database()
         private = _is_session_final_only(db.get_session(sid))
         deleted = db.delete_session(sid)
+        _focused_tab_by_session.pop(sid, None)
+        for fk in [k for k, v in ws_focus_sessions.items() if isinstance(v, dict) and v.get("session_id") == sid]:
+            ws_focus_sessions.pop(fk, None)
+        if deleted:
+            recently_deleted_sessions[sid] = time.time()
+        remaining = db.list_sessions()
+        next_sid = str(remaining[0]["id"]) if remaining else "default"
         if deleted:
             broadcast_event(
-                "xcn.session_updated", {"session_id": sid, "reason": "delete_session"}, private_session=private,
+                "xcn.session_updated",
+                {"session_id": sid, "reason": "delete_session", "next_session_id": next_sid},
+                private_session=private,
             )
-        return web.json_response({"ok": True, "deleted": deleted})
+        return web.json_response({
+            "ok": True,
+            "deleted": deleted,
+            "next_session_id": next_sid,
+            "items": remaining,
+        })
 
     @routes.post("/xcn_every_prompt/sessions/{session_id}/assemble")
     async def ep_session_assemble(request):
@@ -2495,6 +2529,16 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         if priv is not None:
             return priv
         body = await _read_json(request)
+        db = get_database()
+        if db.get_session(sid) is None and (
+            _is_recently_deleted(sid)
+            or body.get("create") is False
+            or request.query.get("create", "1").strip().lower() in ("0", "false", "no")
+        ):
+            return web.json_response(
+                {"ok": False, "code": "SESSION_NOT_FOUND", "error": "会话不存在或已被删除"},
+                status=404,
+            )
         try:
             assembled = get_pipeline().assemble_session_output(
                 sid,

@@ -215,7 +215,33 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   });
   const activeSessionIdRef = React.useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
-  const [externalReloadTick, setExternalReloadTick] = React.useState(0);
+  const [externalSessionEvent, setExternalSessionEvent] = React.useState<{
+    tick: number;
+    sessionId?: string;
+    reason?: string;
+    nextSessionId?: string;
+  } | null>(null);
+
+  const handleActiveSessionChange = React.useCallback(
+    (nextSid: string) => {
+      const clean = String(nextSid || "default").trim() || "default";
+      setActiveSessionId(clean);
+      if (mode === "standalone" && typeof window !== "undefined") {
+        try {
+          const url = new URL(window.location.href);
+          if (clean && clean !== "default") {
+            url.searchParams.set("session", clean);
+          } else {
+            url.searchParams.delete("session");
+          }
+          window.history.replaceState(null, "", url.toString());
+        } catch {
+          // ignore history errors
+        }
+      }
+    },
+    [mode]
+  );
 
   // ComfyUI loosely-coupled runtime state
   const [wsConnected, setWsConnected] = React.useState(false);
@@ -384,10 +410,17 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         try {
           const data = JSON.parse(raw) as Record<string, unknown>;
           const sid = String(data.session_id || "").trim();
-          if (!sid || sid === activeSessionIdRef.current) {
-            setExternalReloadTick((t) => t + 1);
+          const reason = String(data.reason || "").trim();
+          const nextSessionId = String(data.next_session_id || "").trim() || undefined;
+          if (reason === "delete_session" || !sid || sid === activeSessionIdRef.current) {
+            setExternalSessionEvent((prev) => ({
+              tick: (prev?.tick || 0) + 1,
+              sessionId: sid || undefined,
+              reason: reason || undefined,
+              nextSessionId,
+            }));
           }
-          if (data.reason === "echo") {
+          if (reason === "echo") {
             const actorName = String(
               (data.actor as Record<string, unknown> | undefined)?.name || "工作流回流"
             );
@@ -469,8 +502,15 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       },
       onXcnSessionUpdated: (data) => {
         const sid = String(data.session_id || "").trim();
-        if (!sid || sid === activeSessionIdRef.current) {
-          setExternalReloadTick((t) => t + 1);
+        const reason = String(data.reason || "").trim();
+        const nextSessionId = String(data.next_session_id || "").trim() || undefined;
+        if (reason === "delete_session" || !sid || sid === activeSessionIdRef.current) {
+          setExternalSessionEvent((prev) => ({
+            tick: (prev?.tick || 0) + 1,
+            sessionId: sid || undefined,
+            reason: reason || undefined,
+            nextSessionId,
+          }));
         }
       },
     });
@@ -724,7 +764,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             url: it.url,
           })),
         });
-        setExternalReloadTick((t) => t + 1);
+        setExternalSessionEvent((prev) => ({
+          tick: (prev?.tick || 0) + 1,
+          sessionId: targetSid,
+          reason: "echo",
+        }));
         showToast(`已将 ${items.length} 项产物作为 ECHO 角色回流到当前会话`);
         switchTab("compose");
       } catch (err) {
@@ -1027,9 +1071,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             onSwitchTab={switchTab}
             onLifecycleUpdate={setLifecycle}
             onMetaChanged={() => void refreshMeta()}
-            externalReloadTick={externalReloadTick}
+            externalSessionEvent={externalSessionEvent}
             initialSessionId={initialSessionId}
-            onActiveSessionChange={setActiveSessionId}
+            onActiveSessionChange={handleActiveSessionChange}
           />
         </TabsContent>
 

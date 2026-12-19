@@ -802,5 +802,80 @@ def test_image_copy_and_export_http_routes(tmp_path: Path, monkeypatch):
     asyncio.run(_run())
 
 
+def test_delete_session_never_resurrects_on_race_get_focus_or_assemble(tmp_path: Path, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import xcn_every_prompt.config as cfg_mod
+    import xcn_every_prompt.database as db_mod
+    import xcn_every_prompt.pipeline as pipe_mod
+    import xcn_every_prompt.routes as routes_mod
+
+    _, cfg, db, pipe = _make_isolated_pipeline(tmp_path)
+    s_keep = db.create_session("保留会话")
+    s_kill = db.create_session("待删会话")
+    db.add_message(
+        session_id=s_kill["id"],
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="to be deleted",
+        rendered_text="to be deleted",
+        text="to be deleted",
+        locked=True,
+    )
+    # Remove default so we also prove deleting s_kill switches to s_keep without recreating default
+    db.delete_session("default")
+
+    monkeypatch.setattr(cfg_mod, "_default_config_manager", cfg)
+    monkeypatch.setattr(db_mod, "_default_db", db)
+    monkeypatch.setattr(pipe_mod, "_default_pipeline", pipe)
+    monkeypatch.setattr(routes_mod, "get_config_manager", lambda: cfg)
+    monkeypatch.setattr(routes_mod, "get_database", lambda: db)
+    monkeypatch.setattr(routes_mod, "get_pipeline", lambda: pipe)
+    monkeypatch.setattr(routes_mod, "_ROUTES_REGISTERED", False)
+
+    app = web.Application()
+
+    class _FakePromptServer:
+        routes = web.RouteTableDef()
+
+    fake_server = _FakePromptServer()
+
+    class _FakeServerMod:
+        PromptServer = type("PS", (), {"instance": fake_server})
+
+    monkeypatch.setitem(__import__("sys").modules, "server", _FakeServerMod)
+    assert routes_mod.register_routes() is True
+    app.add_routes(fake_server.routes)
+
+    async def _run():
+        async with TestClient(TestServer(app)) as client:
+            # 1) Delete s_kill -> returns next_session_id == s_keep
+            r_del = await client.delete(f"/xcn_every_prompt/sessions/{s_kill['id']}")
+            assert r_del.status == 200
+            j_del = await r_del.json()
+            assert j_del["ok"] is True
+            assert j_del["deleted"] is True
+            assert j_del["next_session_id"] == s_keep["id"]
+            assert [s["id"] for s in j_del["items"]] == [s_keep["id"]]
+
+            # 2) Immediate race requests (GET default create=1, GET create=0, POST focus, POST assemble) MUST return 404 and NOT resurrect s_kill!
+            r_get_race = await client.get(f"/xcn_every_prompt/sessions/{s_kill['id']}")
+            assert r_get_race.status == 404
+            r_get_nocreate = await client.get(f"/xcn_every_prompt/sessions/{s_kill['id']}?create=0")
+            assert r_get_nocreate.status == 404
+            r_focus_race = await client.post(f"/xcn_every_prompt/sessions/{s_kill['id']}/focus", json={"node_id": "1"})
+            assert r_focus_race.status == 404
+            r_asm_race = await client.post(f"/xcn_every_prompt/sessions/{s_kill['id']}/assemble", json={})
+            assert r_asm_race.status == 404
+
+            # 3) DB confirms s_kill stays gone and no zombie "default" was created
+            remaining_ids = [s["id"] for s in db.list_sessions()]
+            assert remaining_ids == [s_keep["id"]]
+            assert db.get_session(s_kill["id"]) is None
+
+    asyncio.run(_run())
+
+
+
 
 
