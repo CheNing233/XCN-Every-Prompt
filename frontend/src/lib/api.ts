@@ -227,6 +227,7 @@ export interface XcnConfig {
     allow_run: boolean;
     allow_unauthenticated_loopback?: boolean;
     mcp_roles?: McpRoleConfig[];
+    disabled_mcp_tools?: string[];
   };
   roles?: {
     allow_unmanaged_local_models: boolean;
@@ -797,6 +798,65 @@ export interface StatusResponse extends ApiBaseResponse {
   directories?: PluginDirectoriesSummary;
 }
 
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  enabled: boolean;
+  category: "read" | "write" | "delete" | "output" | "run" | string;
+  category_label: string;
+  capability: "allow_read_post" | "allow_map" | "allow_run" | string;
+  params: string[];
+  required_params: string[];
+}
+
+export interface PluginGitCommitSummary {
+  sha: string;
+  subject: string;
+  date: string;
+}
+
+export interface PluginUpdateStatusResponse extends ApiBaseResponse {
+  git_available: boolean;
+  is_git_repo: boolean;
+  repo_path?: string;
+  branch: string;
+  detached: boolean;
+  remote_name: string;
+  remote_branch: string;
+  remote_url: string;
+  upstream: string;
+  local_commit: string;
+  local_short: string;
+  local_subject: string;
+  local_date: string;
+  remote_commit: string;
+  remote_short: string;
+  remote_subject: string;
+  remote_date: string;
+  dirty: boolean;
+  dirty_files: string[];
+  behind_count: number;
+  ahead_count: number;
+  has_update: boolean;
+  can_fast_forward: boolean;
+  checked_remote: boolean;
+  fetch_error: string;
+  pending_commits: PluginGitCommitSummary[];
+}
+
+export interface PluginUpdateSyncResponse extends ApiBaseResponse {
+  code?: string;
+  updated: boolean;
+  restart_required: boolean;
+  before_commit?: string;
+  after_commit?: string;
+  updated_commits?: PluginGitCommitSummary[];
+  dirty_files?: string[];
+  submodule_warning?: string;
+  message?: string;
+  status?: PluginUpdateStatusResponse;
+}
+
 export interface ConfigResponse extends ApiBaseResponse {
   config: XcnConfig;
   directories?: PluginDirectoriesSummary;
@@ -805,6 +865,7 @@ export interface ConfigResponse extends ApiBaseResponse {
   skills?: SkillItem[];
   processors?: ProcessorSpecInfo[];
   mcp_roles?: McpRoleConfig[];
+  mcp_tools?: McpToolInfo[];
   custom_python_processors?: CustomPythonProcessorInfo[];
 }
 
@@ -1896,6 +1957,17 @@ export const xcnApi = {
     request<Record<string, unknown> & ApiBaseResponse>("/tagger/tag", {
       method: "POST",
       body: JSON.stringify({ attachments, overrides }),
+    }),
+
+  listMcpTools: () => request<{ ok: boolean; items: McpToolInfo[] }>("/mcp_tools"),
+  getPluginUpdateStatus: (checkRemote = false) =>
+    request<PluginUpdateStatusResponse>(
+      `/plugin/update_status?check_remote=${checkRemote ? "1" : "0"}`
+    ),
+  syncPluginUpdate: () =>
+    request<PluginUpdateSyncResponse>("/plugin/update", {
+      method: "POST",
+      body: JSON.stringify({}),
     }),
 };
 

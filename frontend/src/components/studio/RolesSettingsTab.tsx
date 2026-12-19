@@ -1,5 +1,26 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, Copy, Cpu, Eye, HardDrive, ImagePlus, Plus, RefreshCw, Save, ScanSearch, Trash2, X, Zap } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  Copy,
+  Cpu,
+  DownloadCloud,
+  Eye,
+  GitBranch,
+  HardDrive,
+  ImagePlus,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Save,
+  ScanSearch,
+  Trash2,
+  Wrench,
+  X,
+  Zap,
+} from "lucide-react";
 
 import { buildMcpStdioConfig, copyExternalAccessText, getMcpRoleToken } from "@/components/node/ExternalAccessPopover";
 import { Badge } from "@/components/ui/badge";
@@ -12,13 +33,17 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  showToast,
   xcnApi,
   type ConfigResponse,
   type LifecycleStatus,
   type LlmModelInfo,
   type LlmProfile,
   type McpRoleConfig,
+  type McpToolInfo,
   type PluginDirectoriesSummary,
+  type PluginUpdateStatusResponse,
+  type PluginUpdateSyncResponse,
   type ProcessorSpecInfo,
   type TaggerModelInfo,
   type TaggerRoleConfig,
@@ -35,6 +60,7 @@ export interface RolesSettingsTabProps {
   config: XcnConfig | null;
   onConfigSaved: () => Promise<void> | void;
   onLifecycleUpdate?: (lifecycle: LifecycleStatus) => void;
+  onPluginRestartRequired?: (info: { afterCommit?: string; message?: string }) => void;
   hideSkillsSubTab?: boolean;
 }
 
@@ -59,7 +85,7 @@ type SettingsPatch = { [Section in keyof SettingsSections]?: Partial<SettingsSec
 type PatchSection = <Section extends keyof SettingsSections>(section: Section, patch: Partial<SettingsSections[Section]>) => void;
 type McpRoleEdits = Partial<Pick<McpRoleConfig, "name" | "description" | "enabled" | "allow_read_post" | "allow_map" | "allow_run" | "allow_remote">>;
 type Result = { text: string; failed?: boolean };
-type SettingsSection = "roles" | "skills" | "runtime";
+type SettingsSection = "roles" | "mcp_tools" | "skills" | "runtime";
 type PendingAction = "config" | "mcp-create" | "mcp-save" | "mcp-rotate" | "mcp-delete" | "legacy-token";
 
 const AUTO = "__auto__";
@@ -141,6 +167,7 @@ const EXTERNAL_DEFAULTS: ExternalAccess = {
   allow_map: true,
   allow_run: false,
   allow_unauthenticated_loopback: true,
+  disabled_mcp_tools: [],
 };
 const REPLAY_DEFAULTS: ReplayOptions = { default_fallback_policy: "fallback_to_cache", max_images: 8, default_max_retries: 0 };
 
@@ -846,9 +873,363 @@ function McpRoleEditor({ role, pending, disabled, onChange, onSave, onRotate, on
   );
 }
 
+const MCP_CAPABILITY_LABELS: Record<string, string> = {
+  allow_read_post: "读写权限",
+  allow_map: "输出权限",
+  allow_run: "运行权限",
+};
+
+function McpToolsPanel({
+  tools,
+  disabledTools,
+  disabled,
+  onToggleTool,
+  onEnableAll,
+}: {
+  tools: McpToolInfo[];
+  disabledTools: Set<string>;
+  disabled: boolean;
+  onToggleTool: (toolName: string, enabled: boolean) => void;
+  onEnableAll: () => void;
+}) {
+  const enabledCount = tools.filter((t) => !disabledTools.has(t.name)).length;
+  return (
+    <div className="grid min-w-0 gap-3">
+      <SettingsBlock title={`MCP 工具开关（已启用 ${enabledCount} / ${tools.length}）`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="m-0 text-xs text-muted-foreground">
+            查看本插件向外部 AI（Codex / Claude Code / OpenClaw 等）暴露的所有 MCP 工具，并支持按需单独启停。停用后的工具会从 <code>tools/list</code> 隐藏并在调用时拒绝执行；修改后请点击右上角「保存配置」生效。
+          </p>
+          {disabledTools.size > 0 && (
+            <Button size="xs" variant="outline" disabled={disabled} onClick={onEnableAll}>
+              全部启用
+            </Button>
+          )}
+        </div>
+        {tools.length === 0 ? (
+          <p className="m-0 py-6 text-center text-xs text-muted-foreground">暂无可用的 MCP 工具定义。</p>
+        ) : (
+          <div className="grid min-w-0 gap-2">
+            {tools.map((tool) => {
+              const isEnabled = !disabledTools.has(tool.name);
+              const capLabel = MCP_CAPABILITY_LABELS[tool.capability] || tool.capability;
+              return (
+                <div
+                  key={tool.name}
+                  className={cn(
+                    "flex flex-wrap items-start justify-between gap-3 rounded-lg border px-3 py-2.5 transition-colors",
+                    isEnabled
+                      ? "border-border bg-background/80"
+                      : "border-border/60 bg-secondary/35 opacity-70"
+                  )}
+                >
+                  <div className="grid min-w-0 flex-1 gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Wrench aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+                      <code className="font-mono text-xs font-semibold text-foreground">{tool.name}</code>
+                      <Badge
+                        variant={tool.category === "delete" ? "warning" : "secondary"}
+                        className="px-1.5 py-0 text-[10px]"
+                      >
+                        {tool.category_label}
+                      </Badge>
+                      <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">
+                        需 {capLabel}
+                      </Badge>
+                      {!isEnabled && (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-destructive">
+                          已停用
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+                      {tool.description}
+                    </p>
+                    {tool.params.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span className="text-[10.5px] text-muted-foreground/80">参数：</span>
+                        {tool.params.map((p) => {
+                          const req = tool.required_params.includes(p);
+                          return (
+                            <code
+                              key={p}
+                              className={cn(
+                                "rounded border px-1.5 py-0 font-mono text-[10px]",
+                                req
+                                  ? "border-primary/40 bg-primary/10 text-foreground"
+                                  : "border-border/70 bg-secondary/50 text-muted-foreground"
+                              )}
+                            >
+                              {p}
+                              {req ? "*" : ""}
+                            </code>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2 pt-0.5">
+                    <span className="text-[11px] text-muted-foreground">
+                      {isEnabled ? "已启用" : "已停用"}
+                    </span>
+                    <Switch
+                      disabled={disabled}
+                      checked={isEnabled}
+                      aria-label={`启停 MCP 工具 ${tool.name}`}
+                      onCheckedChange={(checked) => onToggleTool(tool.name, checked)}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </SettingsBlock>
+    </div>
+  );
+}
+
+function PluginUpdateCard({
+  active,
+  onRestartRequired,
+}: {
+  active: boolean;
+  onRestartRequired?: (info: { afterCommit?: string; message?: string }) => void;
+}) {
+  const [gitStatus, setGitStatus] = useState<PluginUpdateStatusResponse | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [syncResult, setSyncResult] = useState<PluginUpdateSyncResponse | null>(null);
+  const [errMsg, setErrMsg] = useState("");
+  const loadedOnceRef = useRef(false);
+
+  const loadStatus = useCallback(async (checkRemote: boolean) => {
+    setChecking(true);
+    setErrMsg("");
+    try {
+      const res = await xcnApi.getPluginUpdateStatus(checkRemote);
+      setGitStatus(res);
+      if (checkRemote) {
+        if (res.fetch_error) {
+          showToast(`检查远端失败：${res.fetch_error}`, true);
+        } else if (res.has_update) {
+          showToast(`发现 ${res.behind_count} 个新提交，可点击同步更新`);
+        } else if (res.ok) {
+          showToast("当前插件已是最新版本");
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrMsg(msg);
+      if (checkRemote) showToast(msg, true);
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!active || loadedOnceRef.current) return;
+    loadedOnceRef.current = true;
+    void loadStatus(false);
+  }, [active, loadStatus]);
+
+  const handleSync = async () => {
+    if (updating || checking) return;
+    setUpdating(true);
+    setErrMsg("");
+    try {
+      const res = await xcnApi.syncPluginUpdate();
+      setSyncResult(res);
+      if (res.status) setGitStatus(res.status);
+      if (res.restart_required) {
+        const msg =
+          res.message ||
+          `插件已更新至 ${res.after_commit || "最新版本"}，请重启 ComfyUI 以启动新版本插件。`;
+        showToast(msg);
+        onRestartRequired?.({ afterCommit: res.after_commit, message: msg });
+      } else {
+        showToast(res.message || "当前已是最新版本");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrMsg(msg);
+      showToast(msg, true);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  return (
+    <SettingsBlock title="插件版本与 Git 自动更新">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <GitBranch aria-hidden="true" className="size-3.5 text-primary" />
+          {gitStatus?.is_git_repo ? (
+            <>
+              <Badge variant="secondary" className="font-mono text-[10.5px]">
+                {gitStatus.branch || "HEAD"}
+              </Badge>
+              <code className="font-mono text-xs text-foreground">
+                {gitStatus.local_short || "-"}
+              </code>
+              {gitStatus.local_subject && (
+                <span className="max-w-[340px] truncate text-muted-foreground" title={gitStatus.local_subject}>
+                  {gitStatus.local_subject}
+                </span>
+              )}
+              {gitStatus.dirty ? (
+                <Badge variant="warning" className="text-[10px]">
+                  存在未提交修改
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="text-[10px] text-success">
+                  工作区干净
+                </Badge>
+              )}
+              {gitStatus.has_update && (
+                <Badge variant="default" className="text-[10px]">
+                  有 {gitStatus.behind_count} 个新提交
+                </Badge>
+              )}
+            </>
+          ) : (
+            <span className="text-muted-foreground">
+              {checking ? "正在读取插件 Git 信息…" : gitStatus?.error || "等待读取插件 Git 状态"}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={checking || updating}
+            onClick={() => void loadStatus(true)}
+          >
+            {checking ? (
+              <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+            ) : (
+              <RefreshCw aria-hidden="true" className="size-3.5" />
+            )}
+            {checking ? "检查中…" : "检查更新"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={gitStatus?.has_update ? "default" : "outline"}
+            disabled={
+              checking ||
+              updating ||
+              !gitStatus?.is_git_repo ||
+              Boolean(gitStatus?.dirty) ||
+              Boolean(gitStatus?.detached)
+            }
+            onClick={() => void handleSync()}
+            title={
+              gitStatus?.dirty
+                ? "检测到未提交本地修改，请先清理或提交后再更新"
+                : "从配置的 Git 远端拉取最新更新并同步词表子模块"
+            }
+          >
+            {updating ? (
+              <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+            ) : (
+              <DownloadCloud aria-hidden="true" className="size-3.5" />
+            )}
+            {updating ? "同步中…" : "同步更新"}
+          </Button>
+        </div>
+      </div>
+
+      {gitStatus?.is_git_repo && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+          <span>
+            远端：
+            <code className="font-mono text-foreground/85">
+              {gitStatus.remote_name || "无"}
+              {gitStatus.remote_branch ? `/${gitStatus.remote_branch}` : ""}
+            </code>
+          </span>
+          {gitStatus.remote_url && (
+            <span className="truncate font-mono text-[10.5px]" title={gitStatus.remote_url}>
+              {gitStatus.remote_url}
+            </span>
+          )}
+          {gitStatus.local_date && <span className="tabular-nums">提交时间：{gitStatus.local_date.slice(0, 19).replace("T", " ")}</span>}
+          {gitStatus.ahead_count > 0 && (
+            <span className="text-warning">本地领先远端 {gitStatus.ahead_count} 个提交</span>
+          )}
+        </div>
+      )}
+
+      {gitStatus?.fetch_error && (
+        <Notice result={{ text: `远端检查失败：${gitStatus.fetch_error}`, failed: true }} />
+      )}
+      {errMsg && <Notice result={{ text: errMsg, failed: true }} />}
+
+      {gitStatus && gitStatus.pending_commits.length > 0 && (
+        <div className="grid gap-1.5 rounded-lg border border-primary/35 bg-primary/8 p-2.5 text-xs">
+          <div className="font-medium text-foreground">
+            待同步的新提交（{gitStatus.behind_count} 条）：
+          </div>
+          <ul className="m-0 grid list-none gap-1 p-0">
+            {gitStatus.pending_commits.map((c) => (
+              <li key={c.sha} className="flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="min-w-0 truncate">
+                  <code className="mr-1.5 font-mono text-primary">{c.sha}</code>
+                  <span className="text-foreground/90">{c.subject}</span>
+                </span>
+                {c.date && <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">{c.date}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {syncResult?.restart_required && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-warning/55 bg-warning/10 px-3 py-2.5 text-xs">
+          <RotateCw aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />
+          <div className="grid gap-1">
+            <div className="font-semibold text-foreground">
+              同步完成（{syncResult.before_commit} → {syncResult.after_commit}），请重启 ComfyUI
+            </div>
+            <div className="text-muted-foreground">
+              {syncResult.message || "新版本代码与前端资源已拉取到位，请重启 ComfyUI 并强制刷新浏览器（Ctrl+F5）以加载新版本插件。"}
+            </div>
+            {syncResult.submodule_warning && (
+              <div className="text-[11px] text-warning">{syncResult.submodule_warning}</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {syncResult && !syncResult.restart_required && syncResult.ok && (
+        <div className="flex items-center gap-2 rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
+          <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0 text-success" />
+          <span>{syncResult.message || "当前插件已是最新版本。"}</span>
+        </div>
+      )}
+
+      {gitStatus?.dirty && gitStatus.dirty_files.length > 0 && (
+        <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-secondary/40 px-3 py-2 text-[11px] text-muted-foreground">
+          <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-warning" />
+          <div className="min-w-0">
+            <div>检测到未提交的受跟踪改动（为防覆盖已禁用自动更新）：</div>
+            <code className="mt-0.5 block truncate font-mono text-[10.5px]">
+              {gitStatus.dirty_files.slice(0, 5).join(" · ")}
+            </code>
+          </div>
+        </div>
+      )}
+    </SettingsBlock>
+  );
+}
+
 function RuntimeSettings({
-  settings, directories, patch, pathDrafts, onPathChange, disabled, pending, onRegenerateToken, onCopyToken, onCopyDirectory, portalContainer,
+  active, settings, directories, patch, pathDrafts, onPathChange, disabled, pending, onRegenerateToken, onCopyToken, onCopyDirectory, onRestartRequired, portalContainer,
 }: PortalProps & {
+  active: boolean;
   settings: Pick<SettingsSections, "paths" | "replay" | "vram"> & { externalAccess: ExternalAccess };
   directories?: PluginDirectoriesSummary;
   patch: PatchSection;
@@ -859,6 +1240,7 @@ function RuntimeSettings({
   onRegenerateToken: () => void;
   onCopyToken: () => void;
   onCopyDirectory: (path: string, label: string) => void;
+  onRestartRequired?: (info: { afterCommit?: string; message?: string }) => void;
 }) {
   const { vram, replay, paths, externalAccess } = settings;
   const token = externalAccess.bearer_token;
@@ -883,7 +1265,9 @@ function RuntimeSettings({
     ["词表偏移缓存 (可删重建)", runDirs?.wildcard_index || "runtime/cache/wildcard_idx/"],
   ];
   return (
-    <fieldset disabled={disabled} className="grid min-w-0 gap-3">
+    <div className="grid min-w-0 gap-3">
+      <PluginUpdateCard active={active} onRestartRequired={onRestartRequired} />
+      <fieldset disabled={disabled} className="grid min-w-0 gap-3">
       <SettingsBlock title="显存与三级缓存调度（L0 / L1 运存 / L2 显存）">
         <div className={GRID_CLASS}>
           <SettingsNumber
@@ -1028,6 +1412,7 @@ function RuntimeSettings({
         </div>
       </SettingsBlock>
     </fieldset>
+    </div>
   );
 }
 
@@ -1165,7 +1550,7 @@ async function quickTag(file: File, settings: GlobalTagger) {
   }
 }
 
-export function RolesSettingsTab({ active, portalContainer, config, onConfigSaved, onLifecycleUpdate, hideSkillsSubTab }: RolesSettingsTabProps) {
+export function RolesSettingsTab({ active, portalContainer, config, onConfigSaved, onLifecycleUpdate, onPluginRestartRequired, hideSkillsSubTab }: RolesSettingsTabProps) {
   const [section, setSection] = useState<SettingsSection>("roles");
   const [data, setData] = useState<ConfigResponse | null>(null);
   const [edits, setEdits] = useState<SettingsPatch>({});
@@ -1243,6 +1628,11 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
   const replay = { ...REPLAY_DEFAULTS, ...base.replay, ...edits.replay };
   const externalAccess = { ...EXTERNAL_DEFAULTS, ...base.external_access, ...edits.external_access };
   const mcpRoles = mcpItems ?? externalAccess.mcp_roles ?? [];
+  const mcpTools = data?.mcp_tools ?? [];
+  const disabledMcpTools = new Set(
+    (externalAccess.disabled_mcp_tools ?? []).map((t) => String(t || "").trim()).filter(Boolean)
+  );
+  const enabledMcpToolsCount = mcpTools.filter((t) => !disabledMcpTools.has(t.name)).length;
   const llmModels = data?.llm_models ?? [];
   const taggerModels = data?.tagger_models ?? [];
   const busy = pending !== null || loading;
@@ -1256,6 +1646,17 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
     setEdits((previous) => ({ ...previous, [name]: { ...previous[name], ...patch } }));
     setNotice(null);
     setTrial(null);
+  }
+
+  function toggleMcpTool(toolName: string, enabled: boolean) {
+    const next = new Set(disabledMcpTools);
+    if (enabled) next.delete(toolName);
+    else next.add(toolName);
+    patchSection("external_access", { disabled_mcp_tools: Array.from(next) });
+  }
+
+  function enableAllMcpTools() {
+    patchSection("external_access", { disabled_mcp_tools: [] });
   }
 
   function editProfile(index: number, patch: Partial<LlmProfile>) {
@@ -1507,6 +1908,14 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
         <div className="flex flex-wrap items-center justify-between gap-2">
           <TabsList aria-label="角色与设置" className="max-w-full flex-wrap">
             <TabsTrigger value="roles" className={TAB_TRIGGER_CLASS}>角色管理</TabsTrigger>
+            <TabsTrigger value="mcp_tools" className={cn(TAB_TRIGGER_CLASS, "gap-1.5")}>
+              MCP 工具
+              {mcpTools.length > 0 && (
+                <Badge variant="pill" className="px-1.5 py-0 text-[10px] tabular-nums">
+                  {enabledMcpToolsCount}/{mcpTools.length}
+                </Badge>
+              )}
+            </TabsTrigger>
             {!hideSkillsSubTab && <TabsTrigger value="skills" className={TAB_TRIGGER_CLASS}>指令模板</TabsTrigger>}
             <TabsTrigger value="runtime" className={TAB_TRIGGER_CLASS}>运行设置</TabsTrigger>
           </TabsList>
@@ -1572,23 +1981,41 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
           </section>
         </div>
       </TabsContent>
+      <TabsContent value="mcp_tools" forceMount className={cn("mt-0 min-h-0 min-w-0 flex-1 p-4", SCROLL_CLASS, tab !== "mcp_tools" && "hidden")}>
+        <McpToolsPanel
+          tools={mcpTools}
+          disabledTools={disabledMcpTools}
+          disabled={busy}
+          onToggleTool={toggleMcpTool}
+          onEnableAll={enableAllMcpTools}
+        />
+      </TabsContent>
       {!hideSkillsSubTab && (
         <TabsContent value="skills" forceMount className={cn("mt-0 min-h-0 min-w-0 flex-1 p-4", SCROLL_CLASS, tab !== "skills" && "hidden")}>
           <SkillsSubTab active={active && tab === "skills"} onConfigSaved={onConfigSaved} />
         </TabsContent>
       )}
-      <TabsContent value="runtime" className={cn("mt-0 min-h-0 min-w-0 flex-1 p-4", SCROLL_CLASS)}>
-        <RuntimeSettings settings={{ vram, replay, paths, externalAccess }} directories={data?.directories} patch={patchSection} pathDrafts={pathDrafts}
+      <TabsContent value="runtime" forceMount className={cn("mt-0 min-h-0 min-w-0 flex-1 p-4", SCROLL_CLASS, tab !== "runtime" && "hidden")}>
+        <RuntimeSettings
+          active={active && tab === "runtime"}
+          settings={{ vram, replay, paths, externalAccess }}
+          directories={data?.directories}
+          patch={patchSection}
+          pathDrafts={pathDrafts}
           onPathChange={(key, value) => {
             setPathDrafts((previous) => ({ ...previous, [key]: value }));
             setNotice(null);
           }}
-          pending={pending} disabled={actionLocked} portalContainer={portalContainer}
+          pending={pending}
+          disabled={actionLocked}
+          portalContainer={portalContainer}
           onCopyDirectory={(dirPath, label) => void copyExternalAccessText(dirPath, `${label}路径`).then(setNotice)}
           onCopyToken={() => void copyExternalAccessText(externalAccess.bearer_token, "全局 Bearer Token").then(setNotice)}
+          onRestartRequired={onPluginRestartRequired}
           onRegenerateToken={() => void persist("legacy-token", "全局 Bearer Token 已重新生成", async () => {
             adoptConfig(await xcnApi.saveConfig({}, { regenerate_bearer_token: true }));
-          })} />
+          })}
+        />
       </TabsContent>
 
       <Dialog open={createMcpDraft !== null} onOpenChange={(open) => {

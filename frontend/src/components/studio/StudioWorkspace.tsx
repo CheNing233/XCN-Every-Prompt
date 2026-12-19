@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Play,
   Puzzle,
+  RotateCw,
   Square,
   X,
 } from "lucide-react";
@@ -205,6 +206,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const [taggerModels, setTaggerModels] = React.useState<TaggerModelInfo[]>([]);
   const [processors, setProcessors] = React.useState<ProcessorSpecInfo[]>([]);
   const [unloading, setUnloading] = React.useState(false);
+  const [restartNotice, setRestartNotice] = React.useState<string>("");
   const [pendingInsert, setPendingInsert] = React.useState<PendingComposerInsert | null>(null);
 
   const [activeSessionId, setActiveSessionId] = React.useState<string>(() => {
@@ -839,6 +841,16 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {restartNotice && (
+            <Badge
+              variant="warning"
+              title={restartNotice}
+              className="h-6 gap-1 px-2 text-[10.5px]"
+            >
+              <RotateCw className="h-3 w-3" />
+              请重启 ComfyUI
+            </Badge>
+          )}
           {/* Compact ComfyUI Run / Progress / Interrupt Controls */}
           {runtimeAvailable &&
             (mode === "standalone" || isComfyRunning || usingLiveCanvas || loadedWorkflow) && (
@@ -1111,6 +1123,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             config={config}
             onConfigSaved={refreshMeta}
             onLifecycleUpdate={setLifecycle}
+            onPluginRestartRequired={({ message, afterCommit }) => {
+              setRestartNotice(
+                message || `插件已更新至 ${afterCommit || "最新版本"}，请重启 ComfyUI 启动新版本插件。`
+              );
+            }}
             hideSkillsSubTab={true}
           />
         </TabsContent>
