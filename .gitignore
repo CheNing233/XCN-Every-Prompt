@@ -47,6 +47,9 @@ frontend/.vite/
 frontend/dist/
 frontend/*.tsbuildinfo
 
+# Local promotional media drafts
+/docs/promo/
+
 # OS / Editor
 .idea/
 .DS_Store
