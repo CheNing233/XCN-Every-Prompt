@@ -18,7 +18,11 @@ from urllib.parse import urlparse
 
 from .config import get_config_manager
 from .database import MessageUpdateConflict, get_database
-from .echo import record_echo_message
+from .echo import _get_comfy_dirs, record_echo_message
+from .image_meta import (
+    copy_png_bytes_to_windows_clipboard,
+    encode_image_for_copy,
+)
 from .engines.llm_engine import get_llm_engine
 from .engines.wd14_engine import get_wd14_engine
 from .handoff import (
@@ -3470,6 +3474,174 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             str(target),
             headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
+
+    def _resolve_copy_image_path(
+        source: str,
+        filename: str,
+        *,
+        subfolder: str = "",
+        comfy_type: str = "output",
+    ) -> Optional[Path]:
+        src_kind = str(source or "").strip().lower()
+        raw_fname = str(filename or "").strip()
+        if not raw_fname or "\x00" in raw_fname:
+            return None
+        if src_kind == "attachment":
+            return get_pipeline().attachments.resolve_safe(raw_fname)
+        if src_kind == "comfy":
+            if "/" in raw_fname or "\\" in raw_fname or raw_fname in (".", ".."):
+                return None
+            ctype = str(comfy_type or "output").strip().lower() or "output"
+            if ctype not in ("output", "temp", "input"):
+                return None
+            raw_sub = str(subfolder or "").strip().replace("\\", "/")
+            sub_parts = [p for p in raw_sub.split("/") if p]
+            if any(p in (".", "..") or ":" in p for p in sub_parts):
+                return None
+            base_dirs: List[Path] = []
+            if ctype == "input" and injected_input_dirs:
+                base_dirs.extend(injected_input_dirs)
+            comfy_dirs = _get_comfy_dirs()
+            if ctype in comfy_dirs:
+                base_dirs.append(comfy_dirs[ctype])
+            else:
+                cfg_mgr = get_config_manager()
+                if cfg_mgr.comfy_root:
+                    base_dirs.append(cfg_mgr.comfy_root / ctype)
+            for bdir in base_dirs:
+                try:
+                    resolved_base = bdir.resolve()
+                    cand = (resolved_base / Path(*sub_parts) / raw_fname).resolve() if sub_parts else (resolved_base / raw_fname).resolve()
+                except Exception:
+                    continue
+                if cand.is_relative_to(resolved_base) and cand.is_file():
+                    return cand
+        return None
+
+    @routes.get("/xcn_every_prompt/images/export")
+    async def ep_image_export(request):
+        """Stream a PNG with guaranteed `XCN_Every_Prompt` plugin metadata (and optional ComfyUI generation metadata)."""
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        source = str(request.query.get("source") or "comfy").strip().lower()
+        filename = str(request.query.get("filename") or "").strip()
+        subfolder = str(request.query.get("subfolder") or "").strip()
+        comfy_type = str(request.query.get("type") or "output").strip().lower() or "output"
+        include_meta = str(request.query.get("include_metadata") or "").strip().lower() in ("1", "true", "yes")
+        fb_filename = str(request.query.get("comfy_filename") or "").strip()
+        fb_subfolder = str(request.query.get("comfy_subfolder") or subfolder).strip()
+        fb_type = str(request.query.get("comfy_type") or "output").strip().lower() or "output"
+
+        target = _resolve_copy_image_path(source, filename, subfolder=subfolder, comfy_type=comfy_type)
+        if target is None:
+            return _json_err("Image not found", status=404)
+        if source == "attachment" and not _is_local_host_client(request):
+            owners = get_database().find_sessions_for_attachment(target.name)
+            if any(_is_session_final_only(s) for s in owners):
+                return web.json_response(
+                    {"ok": False, "code": "PRIVACY_FINAL_ONLY", "error": "该图片归属于 final_only 隐私会话。"},
+                    status=403,
+                )
+        fb_path = (
+            _resolve_copy_image_path("comfy", fb_filename, subfolder=fb_subfolder, comfy_type=fb_type)
+            if (source == "attachment" and include_meta and fb_filename)
+            else None
+        )
+        try:
+            png_bytes, _info = await asyncio.to_thread(
+                encode_image_for_copy,
+                target,
+                include_generation_metadata=include_meta,
+                fallback_metadata_path=fb_path,
+            )
+            return web.Response(
+                body=png_bytes,
+                content_type="image/png",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
+        except Exception as exc:
+            logger.exception("Image export failed")
+            return _json_err(f"图片导出失败：{exc}", status=500)
+
+    @routes.post("/xcn_every_prompt/images/copy")
+    async def ep_image_copy(request):
+        """Prepare PNG with `XCN_Every_Prompt` metadata (clean or full) and copy directly to OS clipboard on localhost."""
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        source = str(body.get("source") or "comfy").strip().lower()
+        filename = str(body.get("filename") or "").strip()
+        subfolder = str(body.get("subfolder") or "").strip()
+        comfy_type = str(body.get("type") or "output").strip().lower() or "output"
+        include_meta = bool(body.get("include_metadata", False))
+        fb_filename = str(body.get("comfy_filename") or "").strip()
+        fb_subfolder = str(body.get("comfy_subfolder") or subfolder).strip()
+        fb_type = str(body.get("comfy_type") or "output").strip().lower() or "output"
+
+        target = _resolve_copy_image_path(source, filename, subfolder=subfolder, comfy_type=comfy_type)
+        if target is None:
+            return _json_err("找不到要复制的图片文件", status=404)
+        is_local = _is_local_host_client(request)
+        if source == "attachment" and not is_local:
+            owners = get_database().find_sessions_for_attachment(target.name)
+            if any(_is_session_final_only(s) for s in owners):
+                return web.json_response(
+                    {"ok": False, "code": "PRIVACY_FINAL_ONLY", "error": "该图片归属于 final_only 隐私会话。"},
+                    status=403,
+                )
+        fb_path = (
+            _resolve_copy_image_path("comfy", fb_filename, subfolder=fb_subfolder, comfy_type=fb_type)
+            if (source == "attachment" and include_meta and fb_filename)
+            else None
+        )
+        try:
+            png_bytes, meta_info = await asyncio.to_thread(
+                encode_image_for_copy,
+                target,
+                include_generation_metadata=include_meta,
+                fallback_metadata_path=fb_path,
+            )
+        except Exception as exc:
+            logger.exception("Image copy encoding failed")
+            return _json_err(f"图片处理失败：{exc}", status=500)
+
+        from urllib.parse import urlencode
+
+        q_params: Dict[str, str] = {
+            "source": source,
+            "filename": filename,
+            "include_metadata": "1" if include_meta else "0",
+        }
+        if source == "comfy":
+            q_params["type"] = comfy_type
+            if subfolder:
+                q_params["subfolder"] = subfolder
+        elif fb_filename:
+            q_params["comfy_filename"] = fb_filename
+            q_params["comfy_type"] = fb_type
+            if fb_subfolder:
+                q_params["comfy_subfolder"] = fb_subfolder
+        export_url = f"/xcn_every_prompt/images/export?{urlencode(q_params)}"
+
+        if is_local:
+            ok_clip, clip_reason = await asyncio.to_thread(copy_png_bytes_to_windows_clipboard, png_bytes)
+            if ok_clip:
+                return web.json_response({
+                    "ok": True,
+                    "copied_via": "os_clipboard",
+                    "export_url": export_url,
+                    **meta_info,
+                })
+            logger.debug("OS clipboard copy fallback (%s), returning export_url", clip_reason)
+
+        return web.json_response({
+            "ok": True,
+            "copied_via": "browser_fallback",
+            "export_url": export_url,
+            **meta_info,
+        })
 
     @routes.post("/xcn_every_prompt/sessions/{id_or_alias}/echo")
     async def ep_session_echo(request):

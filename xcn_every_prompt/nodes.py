@@ -45,11 +45,19 @@ class FlexibleOutputTuple(tuple):
 
 
 class XCN_EveryPrompt:
-    """All-in-One Multimodal Chat Timeline & Dynamic Multi-Output Workbench node."""
+    """All-in-One Multimodal Chat Timeline & Dynamic Multi-Output Workbench node.
+
+    Output slot contract:
+      - Slot 0: primary `prompt` (STRING, dynamic output #0)
+      - Slot 1: fixed `session_id` (STRING, empty in `final_only` mode)
+      - Slot 2: fixed `seed` (INT)
+      - Slot 3+: additional dynamic outputs (STRING / IMAGE, corresponding to outputs[1..N-1])
+    """
 
     CATEGORY = "XCN/Prompt"
-    RETURN_TYPES = FlexibleOutputTuple(("STRING",))
-    RETURN_NAMES = ("prompt",)
+    FIXED_META_SLOT_COUNT = 2
+    RETURN_TYPES = FlexibleOutputTuple(("STRING", "STRING", "INT"))
+    RETURN_NAMES = ("prompt", "session_id", "seed")
     FUNCTION = "execute"
     OUTPUT_NODE = False
 
@@ -506,24 +514,39 @@ class XCN_EveryPrompt:
         uid_key = str(_xcn_unique_id) if _xcn_unique_id is not None else ""
         connected_slots = self._collect_connected_output_slots(_xcn_prompt_graph, _xcn_unique_id)
 
-        output_tuple = self.pipeline.resolve_output_values(
+        dynamic_connected: Optional[set] = None
+        if connected_slots is not None:
+            dynamic_connected = set()
+            for slot_idx in connected_slots:
+                if slot_idx == 0:
+                    dynamic_connected.add(0)
+                elif slot_idx >= 1 + self.FIXED_META_SLOT_COUNT:
+                    dynamic_connected.add(slot_idx - self.FIXED_META_SLOT_COUNT)
+
+        dyn_values = self.pipeline.resolve_output_values(
             assembled,
             wired_image=image,
-            connected_slots=connected_slots,
+            connected_slots=dynamic_connected,
         )
 
-        if connected_slots:
-            oob_slots = sorted(s for s in connected_slots if s >= len(output_tuple))
-            if oob_slots:
-                first_oob = oob_slots[0]
+        if dynamic_connected:
+            oob_dyn = sorted(d for d in dynamic_connected if d >= len(dyn_values))
+            if oob_dyn:
+                first_canvas_slot = oob_dyn[0] + self.FIXED_META_SLOT_COUNT
                 raise ValueError(
-                    f"画布输出端口 #{first_oob + 1} 已连线，但当前会话未配置该输出槽位（待绑定）。请先在节点顶部点击「待绑定」认领或断开该连线。"
+                    f"画布输出端口 #{first_canvas_slot + 1} 已连线，但当前会话未配置该输出槽位（待绑定）。请先在节点顶部点击「待绑定」认领或断开该连线。"
                 )
 
         state = parse_composer_state(composer_state)
         snapshot_mode = str(state.get("snapshot_mode") or "session").strip().lower()
         has_sid = bool(str(state.get("session_id") or "").strip())
         is_pure_final = snapshot_mode == "final_only" and not has_sid and isinstance(state.get("final_snapshot"), dict)
+
+        first_prompt = dyn_values[0] if dyn_values else final_prompt
+        extra_dyn = dyn_values[1:] if len(dyn_values) > 1 else ()
+        out_session_id = "" if snapshot_mode == "final_only" else sid
+        out_seed = int(seed)
+        output_tuple = (first_prompt, out_session_id, out_seed, *extra_dyn)
 
         if not is_pure_final and snapshot_mode != "final_only":
             snap_obj = None
@@ -710,19 +733,34 @@ class XCN_Echo:
                         "tooltip": "产物回流到会话中时显示的角色名称（例如：出图 / 高清放大 / 视频生成）",
                     },
                 ),
-                "session_id": (
-                    "STRING",
-                    {
-                        "default": "auto",
-                        "multiline": False,
-                        "tooltip": "目标会话 ID 或别名；auto 会自动匹配同工作流内的 XCN Every Prompt 会话",
-                    },
-                ),
                 "save_to_output": (
                     "BOOLEAN",
                     {
                         "default": True,
                         "tooltip": "同时保存一份到 ComfyUI output 目录，便于原生历史与预览查看",
+                    },
+                ),
+                "save_metadata_to_output": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "保存到 output 目录的 PNG 是否写入完整 ComfyUI 工作流/提示词元数据（关闭则仅写入轻量 XCN_Every_Prompt 插件信息）",
+                    },
+                ),
+                "path": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "ComfyUI output 下的相对嵌套目录（例如 2026/characters）；留空保存在 output 根目录，支持 %date:yyyy-MM-dd% 占位符",
+                    },
+                ),
+                "filename": (
+                    "STRING",
+                    {
+                        "default": "XCN_Echo",
+                        "multiline": False,
+                        "tooltip": "输出文件名前缀（自动附加 5 位递增编号防覆盖，支持 %date:yyyy-MM-dd% / %time:HH-mm-ss% 占位符）",
                     },
                 ),
             },
@@ -739,19 +777,20 @@ class XCN_Echo:
                         "tooltip": "可选：回流视频（支持原生 VIDEO / VHS_FILENAMES / 视频文件路径）",
                     },
                 ),
+                "session_id": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "forceInput": True,
+                        "tooltip": "可选：接入 XCN Every Prompt 的 session_id 输出槽；留空/不连线时自动匹配同工作流内的会话",
+                    },
+                ),
                 "caption": (
                     "STRING",
                     {
                         "default": "",
                         "multiline": False,
                         "tooltip": "可选附言；留空则仅以媒体卡片呈现，且不会覆盖主提示词自动输出",
-                    },
-                ),
-                "filename_prefix": (
-                    "STRING",
-                    {
-                        "default": "XCN_Echo",
-                        "multiline": False,
                     },
                 ),
             },
@@ -765,18 +804,25 @@ class XCN_Echo:
     def execute(
         self,
         role_name: str = "工作流回流",
-        session_id: str = "auto",
         save_to_output: bool = True,
+        save_metadata_to_output: bool = True,
+        path: str = "",
+        filename: str = "XCN_Echo",
         images: Any = None,
         video: Any = None,
+        session_id: Optional[str] = "",
         caption: str = "",
-        filename_prefix: str = "XCN_Echo",
         _xcn_prompt_graph: Any = None,
         _xcn_extra_pnginfo: Any = None,
         _xcn_unique_id: Any = None,
+        **kwargs: Any,
     ) -> dict:
+        legacy_prefix = kwargs.get("filename_prefix")
+        eff_filename = filename
+        if legacy_prefix and (not filename or filename == "XCN_Echo"):
+            eff_filename = str(legacy_prefix)
         target_sid = resolve_echo_session_id(
-            session_id,
+            session_id or "",
             prompt_graph=_xcn_prompt_graph,
             extra_pnginfo=_xcn_extra_pnginfo,
             db=self.pipeline.db,
@@ -787,8 +833,12 @@ class XCN_Echo:
             images=images,
             video=video,
             caption=caption,
-            filename_prefix=filename_prefix,
+            output_path=path,
+            filename=eff_filename,
             save_to_output=bool(save_to_output),
+            save_metadata_to_output=bool(save_metadata_to_output),
+            prompt_graph=_xcn_prompt_graph,
+            extra_pnginfo=_xcn_extra_pnginfo,
             node_id=str(_xcn_unique_id or ""),
             pipeline=self.pipeline,
             emit_event=True,

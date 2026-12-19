@@ -186,11 +186,14 @@ class AttachmentStore:
             meta["height"] = h
         return meta
 
-    def save_pil(self, pil_img: Any, original_name: str = "wired_image.png") -> Dict[str, Any]:
+    def save_pil(self, pil_img: Any, original_name: str = "wired_image.png", pnginfo: Any = None) -> Dict[str, Any]:
         import io
 
         buf = io.BytesIO()
-        pil_img.save(buf, format="PNG")
+        if pnginfo is not None:
+            pil_img.save(buf, format="PNG", pnginfo=pnginfo)
+        else:
+            pil_img.save(buf, format="PNG")
         return self.save_bytes(buf.getvalue(), original_name)
 
     def delete(self, filename: str) -> bool:

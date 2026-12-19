@@ -141,8 +141,10 @@ def test_serial_wd14_then_llm_fallback_and_unload_order(tmp_path):
         auto_archive=True,
         composer_state=state,
     )
-    assert len(out["result"]) == 1
-    final_pos = out["result"][0]
+    assert len(out["result"]) == 3
+    final_pos, out_sid, out_seed = out["result"]
+    assert out_sid == "default"
+    assert out_seed == 42
     assert "large breasts, curvy" in final_pos
     assert "@omone hokoma agm" in final_pos
     assert "Expanded NL from:" in final_pos

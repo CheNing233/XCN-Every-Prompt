@@ -218,7 +218,7 @@ def test_tier1_pure_final_only_snapshot_executes_without_local_session(tmp_path)
         auto_archive=True,
         composer_state=pure_state,
     )
-    assert out["result"] == ("masterpiece, 1girl, silver hair, rooftop night",)
+    assert out["result"] == ("masterpiece, 1girl, silver hair, rooftop night", "", 7)
     assert out["ui"]["assembled"][0]["negative"] == "lowres, worst quality"
     assert out["ui"]["assembled"][0]["raw_prompt"] == "1girl, silver hair, rooftop night"
     assert db.list_turns("default") == []
@@ -479,7 +479,7 @@ def test_final_only_scrubs_png_prompt_metadata_and_preserves_empty_raw(tmp_path)
         auto_archive=False,
         composer_state=prefix_only_state,
     )
-    assert res2["result"] == ("masterpiece, best quality",)
+    assert res2["result"] == ("masterpiece, best quality", "", 0)
     assert res2["ui"]["assembled"][0]["raw_prompt"] == ""
 
 

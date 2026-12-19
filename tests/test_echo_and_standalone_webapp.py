@@ -86,13 +86,22 @@ def test_xcn_echo_node_image_and_auto_session_routing(tmp_path: Path):
     batch_arr[1, :, :, 2] = 0.8
 
     echo_node = XCN_Echo(pipeline=pipe)
+    echo_inputs = XCN_Echo.INPUT_TYPES()
+    # session_id is optional forceInput slot with empty default
+    assert "session_id" in echo_inputs["optional"]
+    assert echo_inputs["optional"]["session_id"][1]["default"] == ""
+    assert echo_inputs["optional"]["session_id"][1]["forceInput"] is True
+    assert "path" in echo_inputs["required"]
+    assert "filename" in echo_inputs["required"]
+    assert echo_inputs["required"]["save_metadata_to_output"][1]["default"] is True
+
     out = echo_node.execute(
         role_name="出图节点",
-        session_id="auto",
+        session_id="",
         save_to_output=False,
         images=batch_arr,
         caption="seed 42 成品",
-        filename_prefix="demo_art",
+        filename="demo_art",
         _xcn_prompt_graph=graph,
         _xcn_unique_id="99",
     )
@@ -244,8 +253,10 @@ def test_resolve_echo_session_id_extra_pnginfo_precedence(tmp_path: Path):
         )
         == "s_two"
     )
-    # extra_pnginfo works even without XCN_EveryPrompt in graph
-    assert resolve_echo_session_id("auto", extra_pnginfo={"xcn_session_id": "s_two"}, db=db) == "s_two"
+    # Empty string triggers auto-resolution from extra_pnginfo even without XCN_EveryPrompt in graph
+    assert resolve_echo_session_id("", extra_pnginfo={"xcn_session_id": "s_two"}, db=db) == "s_two"
+    # Non-empty string is treated literally (not special "auto")
+    assert resolve_echo_session_id("auto", extra_pnginfo={"xcn_session_id": "s_two"}, db=db) == "auto"
 
 
 def test_standalone_webapp_and_session_echo_routes(tmp_path: Path, monkeypatch):
@@ -586,5 +597,210 @@ def test_plugin_git_updater_real_bare_remote_flow(tmp_path: Path):
     assert again["ok"] is True
     assert again["updated"] is False
     assert again["restart_required"] is False
+
+
+def test_echo_nested_path_filename_metadata_toggle_and_image_copy_attribution(tmp_path: Path, monkeypatch):
+    import io
+    import sys
+    from xcn_every_prompt.image_meta import (
+        PLUGIN_GITHUB_URL,
+        PLUGIN_META_KEY,
+        copy_png_bytes_to_windows_clipboard,
+        encode_image_for_copy,
+        read_png_bytes_from_windows_clipboard,
+    )
+
+    _, _, db, pipe = _make_isolated_pipeline(tmp_path)
+    db.ensure_session("sess_meta", title="元数据测试")
+    out_root = tmp_path / "comfy_output"
+    out_root.mkdir(parents=True)
+
+    fake_prompt = {"1": {"class_type": "KSampler", "inputs": {"seed": 123456}}}
+    fake_extra = {"workflow": {"id": "wf-demo", "nodes": [{"id": 1, "type": "KSampler"}]}}
+    img = Image.new("RGB", (24, 16), (40, 120, 220))
+
+    # 1) Nested path + filename + save_metadata_to_output=True (default)
+    res_full = record_echo_message(
+        session_id="sess_meta",
+        role_name="出图回流",
+        images=img,
+        output_path="2026/characters/../../march7/renders",
+        filename="heroine",
+        save_to_output=True,
+        save_metadata_to_output=True,
+        prompt_graph=fake_prompt,
+        extra_pnginfo=fake_extra,
+        pipeline=pipe,
+        comfy_output_dir=out_root,
+        emit_event=False,
+    )
+    ref1 = res_full["ui_images"][0]
+    assert ref1["subfolder"] == "2026/characters/march7/renders"
+    assert ref1["filename"] == "heroine_00001_.png"
+    saved1 = out_root / "2026" / "characters" / "march7" / "renders" / "heroine_00001_.png"
+    assert saved1.is_file()
+    with Image.open(saved1) as im1:
+        assert "prompt" in im1.info
+        assert "workflow" in im1.info
+        assert PLUGIN_META_KEY in im1.info
+        pmeta1 = json.loads(im1.info[PLUGIN_META_KEY])
+        assert pmeta1["plugin"] == "XCN Every Prompt"
+        assert pmeta1["github"] == PLUGIN_GITHUB_URL
+        assert pmeta1["version"]
+
+    # 2) Second save increments filename cleanly AND save_metadata_to_output=False omits prompt/workflow while keeping XCN_Every_Prompt
+    res_clean_out = record_echo_message(
+        session_id="sess_meta",
+        role_name="出图回流",
+        images=img,
+        output_path="2026/characters/march7/renders",
+        filename="heroine",
+        save_to_output=True,
+        save_metadata_to_output=False,
+        prompt_graph=fake_prompt,
+        extra_pnginfo=fake_extra,
+        pipeline=pipe,
+        comfy_output_dir=out_root,
+        emit_event=False,
+    )
+    ref2 = res_clean_out["ui_images"][0]
+    assert ref2["filename"] == "heroine_00002_.png"
+    saved2 = out_root / "2026" / "characters" / "march7" / "renders" / "heroine_00002_.png"
+    assert saved2.is_file()
+    with Image.open(saved2) as im2:
+        assert "prompt" not in im2.info
+        assert "workflow" not in im2.info
+        assert PLUGIN_META_KEY in im2.info
+
+    # 3) Copy encoder: default clean copy strips prompt/workflow, ALWAYS embeds XCN_Every_Prompt
+    clean_bytes, clean_info = encode_image_for_copy(saved1, include_generation_metadata=False)
+    assert clean_info["include_metadata"] is False
+    assert clean_info["has_generation_metadata"] is True
+    with Image.open(io.BytesIO(clean_bytes)) as imc:
+        assert "prompt" not in imc.info
+        assert "workflow" not in imc.info
+        assert PLUGIN_META_KEY in imc.info
+        cmeta = json.loads(imc.info[PLUGIN_META_KEY])
+        assert cmeta["plugin"] == "XCN Every Prompt"
+        assert cmeta["download"] == PLUGIN_GITHUB_URL
+
+    # 4) Copy encoder: full copy preserves ComfyUI prompt/workflow AND embeds XCN_Every_Prompt
+    full_bytes, full_info = encode_image_for_copy(saved1, include_generation_metadata=True)
+    assert full_info["include_metadata"] is True
+    with Image.open(io.BytesIO(full_bytes)) as imf:
+        assert json.loads(imf.info["prompt"]) == fake_prompt
+        assert json.loads(imf.info["workflow"]) == fake_extra["workflow"]
+        assert PLUGIN_META_KEY in imf.info
+
+    # 5) On Windows, verify native clipboard PNG format round-trip preserves exact PNG bytes + tEXt chunks
+    if sys.platform == "win32":
+        ok_clip, reason = copy_png_bytes_to_windows_clipboard(clean_bytes)
+        assert ok_clip is True, f"clipboard write failed: {reason}"
+        roundtrip = read_png_bytes_from_windows_clipboard()
+        assert roundtrip == clean_bytes
+        with Image.open(io.BytesIO(roundtrip)) as imclip:
+            assert PLUGIN_META_KEY in imclip.info
+            assert "prompt" not in imclip.info
+
+
+def test_image_copy_and_export_http_routes(tmp_path: Path, monkeypatch):
+    import io
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import xcn_every_prompt.config as cfg_mod
+    import xcn_every_prompt.database as db_mod
+    import xcn_every_prompt.pipeline as pipe_mod
+    import xcn_every_prompt.routes as routes_mod
+    from xcn_every_prompt.image_meta import PLUGIN_META_KEY, build_pnginfo
+
+    _, cfg, db, pipe = _make_isolated_pipeline(tmp_path)
+    out_dir = tmp_path / "comfy_out"
+    out_dir.mkdir(parents=True)
+    sub = out_dir / "nested" / "sub"
+    sub.mkdir(parents=True)
+    sample_png = sub / "sample.png"
+    Image.new("RGB", (20, 20), (10, 200, 150)).save(
+        sample_png,
+        format="PNG",
+        pnginfo=build_pnginfo(
+            include_generation_metadata=True,
+            prompt_graph={"3": {"class_type": "KSampler", "inputs": {"seed": 77}}},
+            extra_pnginfo={"workflow": {"id": "wf-route-test"}},
+        ),
+    )
+
+    monkeypatch.setattr(cfg_mod, "_default_config_manager", cfg)
+    monkeypatch.setattr(db_mod, "_default_db", db)
+    monkeypatch.setattr(pipe_mod, "_default_pipeline", pipe)
+    monkeypatch.setattr(routes_mod, "get_config_manager", lambda: cfg)
+    monkeypatch.setattr(routes_mod, "get_database", lambda: db)
+    monkeypatch.setattr(routes_mod, "get_pipeline", lambda: pipe)
+    monkeypatch.setattr(routes_mod, "_get_comfy_dirs", lambda: {"output": out_dir})
+    monkeypatch.setattr(routes_mod, "_ROUTES_REGISTERED", False)
+    monkeypatch.setattr(routes_mod, "copy_png_bytes_to_windows_clipboard", lambda _b: (True, "ok"))
+
+    app = web.Application()
+
+    class _FakePromptServer:
+        routes = web.RouteTableDef()
+
+    fake_server = _FakePromptServer()
+
+    class _FakeServerMod:
+        PromptServer = type("PS", (), {"instance": fake_server})
+
+    monkeypatch.setitem(__import__("sys").modules, "server", _FakeServerMod)
+    assert routes_mod.register_routes() is True
+    app.add_routes(fake_server.routes)
+
+    async def _run():
+        async with TestClient(TestServer(app)) as client:
+            # Export clean (default): no prompt/workflow, YES XCN_Every_Prompt
+            r_clean = await client.get(
+                "/xcn_every_prompt/images/export",
+                params={"source": "comfy", "filename": "sample.png", "subfolder": "nested/sub", "type": "output", "include_metadata": "0"},
+            )
+            assert r_clean.status == 200
+            raw_clean = await r_clean.read()
+            with Image.open(io.BytesIO(raw_clean)) as im_c:
+                assert PLUGIN_META_KEY in im_c.info
+                assert "prompt" not in im_c.info
+                assert "workflow" not in im_c.info
+
+            # Export full: keeps prompt + workflow AND XCN_Every_Prompt
+            r_full = await client.get(
+                "/xcn_every_prompt/images/export",
+                params={"source": "comfy", "filename": "sample.png", "subfolder": "nested/sub", "type": "output", "include_metadata": "1"},
+            )
+            assert r_full.status == 200
+            raw_full = await r_full.read()
+            with Image.open(io.BytesIO(raw_full)) as im_f:
+                assert PLUGIN_META_KEY in im_f.info
+                assert "prompt" in im_f.info
+                assert "workflow" in im_f.info
+
+            # Copy POST endpoint succeeds via os_clipboard on localhost
+            r_copy = await client.post(
+                "/xcn_every_prompt/images/copy",
+                json={"source": "comfy", "filename": "sample.png", "subfolder": "nested/sub", "type": "output", "include_metadata": False},
+            )
+            assert r_copy.status == 200
+            j = await r_copy.json()
+            assert j["ok"] is True
+            assert j["copied_via"] == "os_clipboard"
+            assert j["include_metadata"] is False
+            assert j["has_generation_metadata"] is True
+            assert j["plugin_metadata"]["plugin"] == "XCN Every Prompt"
+
+            # Path traversal rejected with 404
+            r_bad = await client.get(
+                "/xcn_every_prompt/images/export",
+                params={"source": "comfy", "filename": "sample.png", "subfolder": "../../outside", "type": "output"},
+            )
+            assert r_bad.status == 404
+
+    asyncio.run(_run())
+
+
 
 

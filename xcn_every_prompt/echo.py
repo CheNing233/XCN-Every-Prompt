@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import re
 import shutil
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .database import PromptDatabase, get_database
 from .engines.wd14_engine import normalize_to_pil
+from .image_meta import build_pnginfo
 from .pipeline import AttachmentStore, PromptPipeline, get_pipeline, parse_composer_state
 from .resource_files import safe_resource_slug
 
@@ -129,17 +132,17 @@ def _build_comfy_view_url(filename: str, *, comfy_type: str = "output", subfolde
 
 
 def resolve_echo_session_id(
-    explicit_session_id: str = "auto",
+    explicit_session_id: Optional[str] = "",
     *,
     prompt_graph: Any = None,
     extra_pnginfo: Any = None,
     db: Optional[PromptDatabase] = None,
 ) -> str:
-    """Resolve target session ID for an Echo role message with zero-config graph detection."""
+    """Resolve target session ID for an Echo role message; empty string triggers automatic graph matching."""
     database = db if db is not None else get_database()
 
     raw_explicit = str(explicit_session_id or "").strip()
-    if raw_explicit and raw_explicit.lower() != "auto":
+    if raw_explicit:
         resolved = database.resolve_session_id(raw_explicit)
         return resolved or raw_explicit
 
@@ -202,34 +205,161 @@ def _iter_pil_images(images: Any) -> List[Any]:
     return [normalize_to_pil(images)]
 
 
+_FORBIDDEN_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_DATE_TOKEN_RE = re.compile(r"%(date|time)(?::([^%]+))?%", re.IGNORECASE)
+_DRIVE_SEG_RE = re.compile(r"^[a-zA-Z]:")
+
+
+def _expand_name_tokens(raw: str) -> str:
+    """Expand lightweight `%date:yyyy-MM-dd%` / `%time:HH-mm-ss%` tokens in output path/filename."""
+    text = str(raw or "")
+    if "%" not in text:
+        return text
+    now = datetime.now()
+
+    def _repl(match: re.Match[str]) -> str:
+        kind = (match.group(1) or "").lower()
+        fmt = match.group(2)
+        if not fmt:
+            return now.strftime("%Y-%m-%d" if kind == "date" else "%H-%M-%S")
+        py_fmt = (
+            fmt.replace("yyyy", "%Y")
+            .replace("YYYY", "%Y")
+            .replace("yy", "%y")
+            .replace("MM", "%m")
+            .replace("dd", "%d")
+            .replace("DD", "%d")
+            .replace("HH", "%H")
+            .replace("hh", "%I")
+            .replace("mm", "%M")
+            .replace("ss", "%S")
+        )
+        try:
+            return now.strftime(py_fmt)
+        except Exception:
+            return now.strftime("%Y-%m-%d")
+
+    return _DATE_TOKEN_RE.sub(_repl, text)
+
+
+def _sanitize_segment(raw: str) -> str:
+    cleaned = _FORBIDDEN_NAME_CHARS_RE.sub("_", str(raw or "").strip())
+    cleaned = cleaned.strip(". ")
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    return cleaned[:96]
+
+
+def _split_output_path_and_stem(
+    output_path: str = "",
+    filename: str = "XCN_Echo",
+    fallback_stem: str = "XCN_Echo",
+) -> Tuple[str, str]:
+    """Return `(safe_posix_subpath, safe_filename_stem)` confined strictly within ComfyUI output dir."""
+    raw_dir = _expand_name_tokens(output_path or "").replace("\\", "/").strip()
+    raw_file = _expand_name_tokens(filename or "").replace("\\", "/").strip()
+
+    dir_parts: List[str] = []
+    for seg in raw_dir.split("/"):
+        seg = seg.strip()
+        if not seg or seg == "." or seg == ".." or _DRIVE_SEG_RE.match(seg):
+            continue
+        clean = _sanitize_segment(seg)
+        if clean:
+            dir_parts.append(clean)
+
+    file_parts = [s.strip() for s in raw_file.split("/") if s.strip()]
+    raw_stem = ""
+    if file_parts:
+        for seg in file_parts[:-1]:
+            if seg in (".", "..") or _DRIVE_SEG_RE.match(seg):
+                continue
+            clean = _sanitize_segment(seg)
+            if clean:
+                dir_parts.append(clean)
+        raw_stem = file_parts[-1]
+
+    if raw_stem:
+        lower_ext = Path(raw_stem).suffix.lower()
+        if lower_ext in IMAGE_EXTS or lower_ext in VIDEO_EXTS:
+            raw_stem = raw_stem[: -len(lower_ext)]
+    stem = _sanitize_segment(raw_stem) or _sanitize_segment(fallback_stem) or "XCN_Echo"
+    return "/".join(dir_parts), stem
+
+
+def _next_sequential_output_path(target_dir: Path, stem: str, ext: str = ".png") -> Path:
+    """Allocate the next non-colliding sequential file `<stem>_00001_<ext>` inside `target_dir`."""
+    ext_norm = ext if ext.startswith(".") else f".{ext}"
+    pat = re.compile(rf"^{re.escape(stem)}_(\d+)_?{re.escape(ext_norm)}$", re.IGNORECASE)
+    max_num = 0
+    try:
+        for entry in target_dir.iterdir():
+            if not entry.is_file():
+                continue
+            m = pat.match(entry.name)
+            if m:
+                try:
+                    num = int(m.group(1))
+                    if num > max_num:
+                        max_num = num
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+
+    counter = max_num + 1
+    while True:
+        cand = target_dir / f"{stem}_{counter:05d}_{ext_norm}"
+        if not cand.exists():
+            return cand
+        counter += 1
+
+
 def _save_pil_to_comfy_output(
     pil_img: Any,
     *,
-    prefix: str,
-    index: int,
+    output_path: str = "",
+    filename: str = "XCN_Echo",
     output_dir: Optional[Path] = None,
     comfy_type: str = "output",
+    save_metadata_to_output: bool = True,
+    prompt_graph: Any = None,
+    extra_pnginfo: Any = None,
 ) -> Optional[Dict[str, str]]:
-    """Save a PNG copy to ComfyUI output/temp directory so native /history and previews see it."""
-    target_dir = output_dir
-    if target_dir is None:
+    """Save a PNG copy under ComfyUI output/<path>/<filename>_00001_.png with optional ComfyUI metadata."""
+    target_root = output_dir
+    if target_root is None:
         comfy_dirs = _get_comfy_dirs()
-        target_dir = comfy_dirs.get(comfy_type)
-    if target_dir is None:
+        target_root = comfy_dirs.get(comfy_type)
+    if target_root is None:
         return None
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        safe_prefix = safe_resource_slug(prefix, fallback="XCN_Echo")
-        fname = f"{safe_prefix}_{int(time.time())}_{uuid.uuid4().hex[:6]}_{index:02d}.png"
-        dest = target_dir / fname
-        pil_img.save(dest, format="PNG")
-        return {"filename": fname, "subfolder": "", "type": comfy_type}
+        root_resolved = target_root.resolve()
+        subpath, stem = _split_output_path_and_stem(output_path, filename, fallback_stem="XCN_Echo")
+        dest_dir = (root_resolved / subpath).resolve() if subpath else root_resolved
+        dest_dir.relative_to(root_resolved)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = _next_sequential_output_path(dest_dir, stem, ".png")
+        pnginfo = build_pnginfo(
+            include_generation_metadata=bool(save_metadata_to_output),
+            prompt_graph=prompt_graph if save_metadata_to_output else None,
+            extra_pnginfo=extra_pnginfo if save_metadata_to_output else None,
+        )
+        pil_img.save(dest, format="PNG", pnginfo=pnginfo)
+        return {"filename": dest.name, "subfolder": subpath, "type": comfy_type}
     except Exception as exc:
         logger.debug("Failed saving echo image copy to ComfyUI %s dir: %s", comfy_type, exc)
         return None
 
 
-def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentStore, comfy_output_dir: Optional[Path]) -> List[Dict[str, Any]]:
+def _extract_video_candidates(
+    video_obj: Any,
+    *,
+    output_path: str = "",
+    filename: str = "XCN_Echo",
+    store: AttachmentStore,
+    comfy_output_dir: Optional[Path],
+) -> List[Dict[str, Any]]:
     """Normalize ComfyUI VIDEO / VHS_FILENAMES / path / file-ref dict into Echo media attachment dicts."""
     if video_obj is None:
         return []
@@ -237,6 +367,7 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
     comfy_dirs = _get_comfy_dirs()
     if comfy_output_dir is not None:
         comfy_dirs.setdefault("output", comfy_output_dir.resolve())
+    subpath, stem = _split_output_path_and_stem(output_path, filename, fallback_stem="XCN_Echo")
 
     def _from_path(raw_path: Path) -> Optional[Dict[str, Any]]:
         try:
@@ -253,7 +384,7 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
 
         matched = _match_comfy_dir(p, comfy_dirs)
         if matched is not None:
-            ctype, subfolder, fname = matched
+            ctype, matched_sub, fname = matched
             if not is_vid:
                 # Copy image into AttachmentStore too so VLM / Image Output port works seamlessly
                 att = store.save_bytes(p.read_bytes(), fname)
@@ -261,7 +392,7 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
                     "media_type": "image",
                     "mime": _guess_mime(fname, "image/png"),
                     "comfy_type": ctype,
-                    "subfolder": subfolder,
+                    "subfolder": matched_sub,
                     "comfy_filename": fname,
                     "source": "echo",
                 })
@@ -272,8 +403,8 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
                 "media_type": "video",
                 "mime": _guess_mime(fname, "video/mp4"),
                 "comfy_type": ctype,
-                "subfolder": subfolder,
-                "url": _build_comfy_view_url(fname, comfy_type=ctype, subfolder=subfolder),
+                "subfolder": matched_sub,
+                "url": _build_comfy_view_url(fname, comfy_type=ctype, subfolder=matched_sub),
                 "size_kb": size_kb,
                 "source": "echo",
             }
@@ -284,26 +415,29 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
             att.update({"media_type": "image", "mime": _guess_mime(p.name, "image/png"), "source": "echo"})
             return att
 
-        safe_prefix = safe_resource_slug(prefix, fallback="echo_vid")
-        dest_name = f"{safe_prefix}_{uuid.uuid4().hex[:10]}{ext}"
         if comfy_output_dir is not None:
             try:
-                comfy_output_dir.mkdir(parents=True, exist_ok=True)
-                dest = comfy_output_dir / dest_name
+                root_resolved = comfy_output_dir.resolve()
+                dest_dir = (root_resolved / subpath).resolve() if subpath else root_resolved
+                dest_dir.relative_to(root_resolved)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = _next_sequential_output_path(dest_dir, stem, ext)
                 shutil.copy2(p, dest)
                 return {
-                    "filename": dest_name,
+                    "filename": dest.name,
                     "name": p.name,
                     "media_type": "video",
-                    "mime": _guess_mime(dest_name, "video/mp4"),
+                    "mime": _guess_mime(dest.name, "video/mp4"),
                     "comfy_type": "output",
-                    "subfolder": "",
-                    "url": _build_comfy_view_url(dest_name, comfy_type="output"),
+                    "subfolder": subpath,
+                    "url": _build_comfy_view_url(dest.name, comfy_type="output", subfolder=subpath),
                     "size_kb": size_kb,
                     "source": "echo",
                 }
-            except OSError:
+            except (OSError, ValueError):
                 pass
+        safe_prefix = safe_resource_slug(stem, fallback="echo_vid")
+        dest_name = f"{safe_prefix}_{uuid.uuid4().hex[:10]}{ext}"
         dest = store.base_dir / dest_name
         shutil.copy2(p, dest)
         return {
@@ -361,7 +495,6 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
         and isinstance(video_obj[1], (list, tuple))
     ):
         raw_paths = [Path(str(x)) for x in video_obj[1] if isinstance(x, (str, Path)) and str(x).strip()]
-        # Prefer actual video/animated files if VHS emitted both preview PNG and MP4
         vid_paths = [p for p in raw_paths if p.suffix.lower() in ANIMATED_MEDIA_EXTS]
         selected = vid_paths if vid_paths else raw_paths
         out: List[Dict[str, Any]] = []
@@ -398,12 +531,13 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
                 return [att]
     save_to = getattr(video_obj, "save_to", None)
     if callable(save_to):
-        safe_prefix = safe_resource_slug(prefix, fallback="XCN_Echo")
-        fname = f"{safe_prefix}_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4"
-        target_dir = comfy_output_dir or comfy_dirs.get("output") or store.base_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
-        dest = target_dir / fname
+        target_root = comfy_output_dir or comfy_dirs.get("output") or store.base_dir
         try:
+            root_resolved = target_root.resolve()
+            dest_dir = (root_resolved / subpath).resolve() if (subpath and target_root != store.base_dir) else root_resolved
+            dest_dir.relative_to(root_resolved)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = _next_sequential_output_path(dest_dir, stem, ".mp4")
             save_to(str(dest))
             att = _from_path(dest)
             if att is not None:
@@ -415,7 +549,15 @@ def _extract_video_candidates(video_obj: Any, *, prefix: str, store: AttachmentS
     if isinstance(video_obj, (list, tuple)):
         out = []
         for item in video_obj:
-            out.extend(_extract_video_candidates(item, prefix=prefix, store=store, comfy_output_dir=comfy_output_dir))
+            out.extend(
+                _extract_video_candidates(
+                    item,
+                    output_path=output_path,
+                    filename=filename,
+                    store=store,
+                    comfy_output_dir=comfy_output_dir,
+                )
+            )
         return out
 
     return []
@@ -429,8 +571,13 @@ def record_echo_message(
     video: Any = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
     caption: str = "",
-    filename_prefix: str = "XCN_Echo",
+    output_path: str = "",
+    filename: Optional[str] = None,
+    filename_prefix: Optional[str] = None,
     save_to_output: bool = True,
+    save_metadata_to_output: bool = True,
+    prompt_graph: Any = None,
+    extra_pnginfo: Any = None,
     node_id: str = "",
     prompt_id: str = "",
     pipeline: Optional[PromptPipeline] = None,
@@ -441,6 +588,9 @@ def record_echo_message(
     pipe = pipeline if pipeline is not None else get_pipeline()
     db = pipe.db
     store = pipe.attachments
+
+    eff_filename = str(filename if filename is not None else (filename_prefix or "XCN_Echo")).strip() or "XCN_Echo"
+    _, safe_stem = _split_output_path_and_stem(output_path, eff_filename, fallback_stem="XCN_Echo")
 
     clean_role_name = str(role_name or "").strip() or "工作流回流"
     role_slug = safe_resource_slug(clean_role_name, fallback="echo")
@@ -477,7 +627,8 @@ def record_echo_message(
         if raw_att.get("filename"):
             extracted = _extract_video_candidates(
                 raw_att,
-                prefix=filename_prefix,
+                output_path=output_path,
+                filename=eff_filename,
                 store=store,
                 comfy_output_dir=comfy_output_dir,
             )
@@ -485,18 +636,30 @@ def record_echo_message(
 
     # 2) IMAGE tensors / PIL images
     pil_list = _iter_pil_images(images)
+    att_pnginfo = (
+        build_pnginfo(
+            include_generation_metadata=True,
+            prompt_graph=prompt_graph,
+            extra_pnginfo=extra_pnginfo,
+        )
+        if pil_list
+        else None
+    )
     for idx, pil_img in enumerate(pil_list, start=1):
-        att = store.save_pil(pil_img, original_name=f"{filename_prefix}_{idx:02d}.png")
+        att = store.save_pil(pil_img, original_name=f"{safe_stem}_{idx:02d}.png", pnginfo=att_pnginfo)
         att["media_type"] = "image"
         att["mime"] = "image/png"
         att["source"] = "echo"
         if save_to_output:
             saved_ref = _save_pil_to_comfy_output(
                 pil_img,
-                prefix=filename_prefix,
-                index=idx,
+                output_path=output_path,
+                filename=eff_filename,
                 output_dir=comfy_output_dir,
                 comfy_type="output",
+                save_metadata_to_output=bool(save_metadata_to_output),
+                prompt_graph=prompt_graph,
+                extra_pnginfo=extra_pnginfo,
             )
             if saved_ref is not None:
                 att["comfy_filename"] = saved_ref["filename"]
@@ -509,8 +672,13 @@ def record_echo_message(
     if video is not None:
         # Handle edge case where a 4D IMAGE tensor is passed into video input
         if hasattr(video, "ndim") and int(video.ndim) in (3, 4):
+            vid_pnginfo = build_pnginfo(
+                include_generation_metadata=True,
+                prompt_graph=prompt_graph,
+                extra_pnginfo=extra_pnginfo,
+            )
             for idx, pil_img in enumerate(_iter_pil_images(video), start=1):
-                att = store.save_pil(pil_img, original_name=f"{filename_prefix}_frame_{idx:02d}.png")
+                att = store.save_pil(pil_img, original_name=f"{safe_stem}_frame_{idx:02d}.png", pnginfo=vid_pnginfo)
                 att["media_type"] = "image"
                 att["mime"] = "image/png"
                 att["source"] = "echo"
@@ -518,7 +686,8 @@ def record_echo_message(
         else:
             vid_atts = _extract_video_candidates(
                 video,
-                prefix=filename_prefix,
+                output_path=output_path,
+                filename=eff_filename,
                 store=store,
                 comfy_output_dir=comfy_output_dir if save_to_output else None,
             )

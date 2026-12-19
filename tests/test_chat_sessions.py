@@ -147,8 +147,10 @@ def test_multistep_wd14_then_two_llms_pin_1_and_3_frozen_vs_live(tmp_path):
         auto_archive=True,
         composer_state=state_json,
     )
-    assert len(frozen_out["result"]) == 1
-    pos = frozen_out["result"][0]
+    assert len(frozen_out["result"]) == 3
+    pos, out_sid, out_seed = frozen_out["result"]
+    assert out_sid == sid
+    assert out_seed == 99
     assert "1girl, march 7th, twintails, strawberry crepe" in pos
     assert "[lmstudio-api] Refined (更电影感一点)" in pos
     assert "[local-gguf-default]" not in pos  # Turn #2 was NOT pinned!
@@ -167,8 +169,10 @@ def test_multistep_wd14_then_two_llms_pin_1_and_3_frozen_vs_live(tmp_path):
         auto_archive=True,
         composer_state=state_json,
     )
-    assert len(live_out["result"]) == 1
-    pos_live = live_out["result"][0]
+    assert len(live_out["result"]) == 3
+    pos_live, live_sid, live_seed = live_out["result"]
+    assert live_sid == sid
+    assert live_seed == 7
     # Should keep Pinned #1 + #3 AND append the brand-new Turn #4 from Live Random!
     assert "march 7th" in pos_live
     assert "[lmstudio-api]" in pos_live

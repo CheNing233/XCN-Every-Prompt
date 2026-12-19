@@ -66,11 +66,13 @@ def _make_env(tmp_path: Path, name: str):
 
 
 def test_dynamic_return_types_contract_and_no_output_is_list():
-    # Default /object_info serialization exposes 1 STRING port; dynamic indices return '*'
-    assert json.loads(json.dumps(XCN_EveryPrompt.RETURN_TYPES)) == ["STRING"]
-    assert XCN_EveryPrompt.RETURN_NAMES == ("prompt",)
+    # Default /object_info exposes prompt (STRING), fixed session_id (STRING), fixed seed (INT); dynamic indices >= 3 return '*'
+    assert json.loads(json.dumps(XCN_EveryPrompt.RETURN_TYPES)) == ["STRING", "STRING", "INT"]
+    assert XCN_EveryPrompt.RETURN_NAMES == ("prompt", "session_id", "seed")
     assert XCN_EveryPrompt.RETURN_TYPES[0] == "STRING"
-    assert XCN_EveryPrompt.RETURN_TYPES[1] == "*"
+    assert XCN_EveryPrompt.RETURN_TYPES[1] == "STRING"
+    assert XCN_EveryPrompt.RETURN_TYPES[2] == "INT"
+    assert XCN_EveryPrompt.RETURN_TYPES[3] == "*"
     assert XCN_EveryPrompt.RETURN_TYPES[9] == "*"
     assert not hasattr(XCN_EveryPrompt, "OUTPUT_IS_LIST")
 
@@ -186,8 +188,10 @@ def test_multi_string_highlight_snippet_and_image_outputs_execute_cleanly(tmp_pa
         composer_state=state_json,
         image=wired_pil,
     )
-    out0, out1, out2, out3 = res["result"]
+    out0, out_sid, out_seed, out1, out2, out3 = res["result"]
     assert out0 == "1girl, silver hair, neon city street, cinematic rim lighting, volumetric fog"
+    assert out_sid == sid
+    assert out_seed == 0
     assert out1 == "cyberpunk palette, volumetric fog, ultra detailed"
     assert tuple(out2.shape) == (1, 32, 32, 3)
     assert tuple(out3.shape) == (1, 16, 24, 3)
@@ -232,12 +236,14 @@ def test_unbound_image_port_error_when_connected_and_skipped_when_unconnected(tm
         _xcn_unique_id="2",
     )
     assert res_ok["result"][0] == "clean prompt"
-    assert res_ok["result"][1] is None
+    assert res_ok["result"][1] == sid
+    assert res_ok["result"][2] == 0
+    assert res_ok["result"][3] is None
 
-    # When downstream connects slot 1 (the unbound IMAGE port), execute() raises a clear Chinese error
-    graph_slot1_wired = {
+    # When downstream connects slot 3 (the unbound dynamic IMAGE port #1), execute() raises a clear Chinese error
+    graph_slot3_wired = {
         "2": {"class_type": "XCN_EveryPrompt", "inputs": {}},
-        "4": {"class_type": "ControlNetApply", "inputs": {"image": ["2", 1]}},
+        "4": {"class_type": "ControlNetApply", "inputs": {"image": ["2", 3]}},
     }
     with pytest.raises(ValueError, match="ref_pose.*尚未绑定图片"):
         node.execute(
@@ -248,7 +254,7 @@ def test_unbound_image_port_error_when_connected_and_skipped_when_unconnected(tm
             seed=0,
             auto_archive=False,
             composer_state=state_json,
-            _xcn_prompt_graph=graph_slot1_wired,
+            _xcn_prompt_graph=graph_slot3_wired,
             _xcn_unique_id="2",
         )
 
@@ -334,8 +340,10 @@ def test_multi_output_handoff_zip_and_final_only_scrub(tmp_path):
         auto_archive=False,
         composer_state=json.dumps({"session_id": new_sid}),
     )
-    b0, b1, b2 = out_b["result"]
+    b0, b_sid, b_seed, b1, b2 = out_b["result"]
     assert b0 == "heroine portrait, detailed eyes"
+    assert b_sid == new_sid
+    assert b_seed == 0
     assert b1 == "orthographic sheet"
     assert tuple(b2.shape) == (1, 28, 40, 3)
 
@@ -472,8 +480,10 @@ def test_codex_regressions_hidden_hooks_oob_slot_literal_snippet_batch_trim_and_
         composer_state=state_json,
         image=batch_tensor,
     )
-    assert exec_res["result"][2] == "{{ external"
-    assert tuple(exec_res["result"][3].shape) == (1, 16, 20, 3)
+    assert exec_res["result"][1] == sid
+    assert exec_res["result"][2] == 0
+    assert exec_res["result"][4] == "{{ external"
+    assert tuple(exec_res["result"][5].shape) == (1, 16, 20, 3)
 
     # P2-2: Out-of-bounds connected canvas slot raises clear Chinese error
     graph_oob = {"5": {"class_type": "XCN_EveryPrompt", "inputs": {}}, "9": {"class_type": "Out", "inputs": {"x": ["5", 7]}}}
