@@ -1,5 +1,19 @@
 import * as React from "react";
-import { Copy, Download, ExternalLink, Lock, Plus, SlidersHorizontal, Trash2, Upload } from "lucide-react";
+import {
+  Copy,
+  Dices,
+  Download,
+  ExternalLink,
+  History,
+  Loader2,
+  Lock,
+  Pin,
+  Plus,
+  SlidersHorizontal,
+  Trash2,
+  Unlock,
+  Upload,
+} from "lucide-react";
 import {
   XCN_TAB_ID,
   showToast,
@@ -14,6 +28,8 @@ import {
   type LlmModelInfo,
   type OutputSpec,
   type ProcessorSpecInfo,
+  type ResolvedOutput,
+  type RunSnapshotItem,
   type SessionSnapshotPayload,
   type SkillItem,
   type SnapshotMode,
@@ -49,6 +65,7 @@ import { OutputPatchbay } from "@/components/assembly/OutputPatchbay";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -211,6 +228,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const deletingSessionRef = React.useRef<boolean>(false);
   const [deleteSessionOpen, setDeleteSessionOpen] = React.useState(false);
   const [deletingSession, setDeletingSession] = React.useState(false);
+  const [nodeRunSnapshots, setNodeRunSnapshots] = React.useState<RunSnapshotItem[]>([]);
+  const [nodePreviewSnapshot, setNodePreviewSnapshot] = React.useState<RunSnapshotItem | null>(null);
+  const [snapshotPickerOpen, setSnapshotPickerOpen] = React.useState(false);
+  const [snapshotFixBusy, setSnapshotFixBusy] = React.useState(false);
 
   React.useEffect(() => {
     return () => {
@@ -1840,6 +1861,186 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
   const canDeleteCurrentSession = !isPureFinalMode && Boolean(activeSid);
 
+  const loadNodeSnapshots = React.useCallback(async (sidOverride?: string) => {
+    const targetSid = String(sidOverride ?? activeSessionIdRef.current ?? "").trim();
+    if (!targetSid || isPureFinalMode) {
+      setNodeRunSnapshots([]);
+      setNodePreviewSnapshot(null);
+      return;
+    }
+    try {
+      const res = await xcnApi.listSessionRunSnapshots(targetSid, 20);
+      if (activeSessionIdRef.current === targetSid) {
+        setNodePreviewSnapshot(res.preview_snapshot ?? null);
+        setNodeRunSnapshots(res.items || []);
+      }
+    } catch {
+      // ignore offline
+    }
+  }, [isPureFinalMode]);
+
+  React.useEffect(() => {
+    if (!activeSid || isPureFinalMode) {
+      setNodeRunSnapshots([]);
+      setNodePreviewSnapshot(null);
+      return;
+    }
+    void loadNodeSnapshots(activeSid);
+  }, [activeSid, isPureFinalMode, loadNodeSnapshots]);
+
+  React.useEffect(() => {
+    const onSnapEv = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ session_id?: string }>).detail || {};
+      const evSid = String(detail.session_id || "").trim();
+      if (!evSid || evSid === activeSessionIdRef.current) {
+        void loadNodeSnapshots(activeSessionIdRef.current);
+      }
+    };
+    window.addEventListener("xcn:snapshot-updated", onSnapEv);
+    return () => window.removeEventListener("xcn:snapshot-updated", onSnapEv);
+  }, [loadNodeSnapshots]);
+
+  const activeNodeSnapshotRef: number | "preview" | null = React.useMemo(() => {
+    const raw =
+      activeSession.replay_config?.active_snapshot_id ??
+      composerState.active_snapshot_id;
+    if (raw === "preview") return "preview";
+    if (typeof raw === "number" && raw > 0) return raw;
+    return null;
+  }, [activeSession.replay_config?.active_snapshot_id, composerState.active_snapshot_id]);
+
+  const nodeSnapshotUnlockSeed = Boolean(
+    activeNodeSnapshotRef !== null &&
+      (activeSession.replay_config?.snapshot_unlock_seed ?? composerState.snapshot_unlock_seed)
+  );
+
+  const selectedNodeSnapshot = React.useMemo<RunSnapshotItem | null>(() => {
+    if (activeNodeSnapshotRef === null) return null;
+    if (activeNodeSnapshotRef === "preview") return nodePreviewSnapshot;
+    return nodeRunSnapshots.find((s) => s.id === activeNodeSnapshotRef) || null;
+  }, [activeNodeSnapshotRef, nodePreviewSnapshot, nodeRunSnapshots]);
+
+  const fixedNodeResolvedOutputs = React.useMemo<ResolvedOutput[] | undefined>(() => {
+    if (
+      !selectedNodeSnapshot ||
+      !Array.isArray(selectedNodeSnapshot.outputs) ||
+      selectedNodeSnapshot.outputs.length === 0
+    ) {
+      return undefined;
+    }
+    return selectedNodeSnapshot.outputs
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+      .map((o, idx) => {
+        const kind = String(o.kind || "string").toLowerCase();
+        if (kind === "image") {
+          const isMissing = Boolean(o.missing);
+          const name = String(o.name || `image_${idx + 1}`);
+          return {
+            id: String(o.id || `out_img_${idx}`),
+            name,
+            kind: "image" as const,
+            source: (String(o.source || "unbound") as "attachment" | "wired" | "unbound"),
+            filename: String(o.filename || ""),
+            image_name: String(o.image_name || ""),
+            url: String(o.url || ""),
+            exists: !isMissing,
+            missing: isMissing,
+            label: String(o.label || o.image_name || name),
+            width: typeof o.width === "number" ? o.width : null,
+            height: typeof o.height === "number" ? o.height : null,
+          };
+        }
+        const val = String(o.value || "");
+        const name = String(o.name || (idx === 0 ? "prompt" : `text_${idx + 1}`));
+        return {
+          id: String(o.id || `out_${idx}`),
+          name,
+          kind: "string" as const,
+          items: [],
+          value: val,
+          raw_value: String(o.raw_value ?? val),
+          mode: String(o.mode || "snapshot"),
+          label: String(o.label || name),
+        };
+      });
+  }, [selectedNodeSnapshot]);
+
+  const handleSetNodeSnapshotFix = React.useCallback(
+    async (snapRef: number | "preview" | null, unlockSeed: boolean) => {
+      if (!activeSid || snapshotFixBusy) return;
+      const effUnlock = snapRef !== null ? Boolean(unlockSeed) : false;
+      setSnapshotFixBusy(true);
+      try {
+        const cur = bridge.getSnapshot().composer_state || {};
+        const nextCstate: ComposerStateData = { ...cur };
+        if (snapRef === null) {
+          delete nextCstate.active_snapshot_id;
+          delete nextCstate.snapshot_unlock_seed;
+        } else {
+          nextCstate.active_snapshot_id = snapRef;
+          nextCstate.snapshot_unlock_seed = effUnlock;
+        }
+        bridge.setSnapshot({ composer_state: nextCstate });
+
+        const res = await xcnApi.updateSession(activeSid, {
+          replay_config: {
+            active_snapshot_id: snapRef,
+            snapshot_unlock_seed: effUnlock,
+          },
+        });
+        if (res.session) {
+          setActiveSession(res.session);
+        }
+        if (snapRef === null) {
+          setStatus("已切回实时会话模式", "ok");
+        } else {
+          const tag = snapRef === "preview" ? "临时试抽" : `快照 #${snapRef}`;
+          setStatus(
+            effUnlock ? `已固定${tag}（单独解锁种子）` : `已固定复现${tag}`,
+            "ok"
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "切换快照复现状态失败", true);
+      } finally {
+        setSnapshotFixBusy(false);
+      }
+    },
+    [activeSid, snapshotFixBusy, bridge, setStatus]
+  );
+
+  const handleNodeQuickPreviewReplay = React.useCallback(async () => {
+    if (!activeSid || snapshotFixBusy) return;
+    setSnapshotFixBusy(true);
+    try {
+      const freshSeed = Math.floor(Math.random() * 2147483647) + 1;
+      const res = await xcnApi.replaySessionPreview(activeSid, { seed: freshSeed });
+      if (res.preview_snapshot) {
+        setNodePreviewSnapshot(res.preview_snapshot);
+        const cur = bridge.getSnapshot().composer_state || {};
+        bridge.setSnapshot({
+          composer_state: {
+            ...cur,
+            active_snapshot_id: "preview",
+            snapshot_unlock_seed: false,
+          },
+        });
+        const upd = await xcnApi.updateSession(activeSid, {
+          replay_config: { active_snapshot_id: "preview", snapshot_unlock_seed: false },
+        });
+        if (upd.session) setActiveSession(upd.session);
+        setSnapshotPickerOpen(false);
+        setStatus(`试抽完成（seed ${res.preview_snapshot.seed} · 已锁定复现）`, "ok");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "试抽重放失败", true);
+    } finally {
+      setSnapshotFixBusy(false);
+    }
+  }, [activeSid, snapshotFixBusy, bridge, setStatus]);
+
+  const totalNodeSnapCount = nodeRunSnapshots.length + (nodePreviewSnapshot ? 1 : 0);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5 text-foreground">
       <input
@@ -1899,6 +2100,205 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               })}
             </SelectContent>
           </Select>
+
+          {!isPureFinalMode && Boolean(activeSid) && (
+            <Popover
+              open={snapshotPickerOpen}
+              onOpenChange={(open) => {
+                setSnapshotPickerOpen(open);
+                if (open) void loadNodeSnapshots(activeSid);
+              }}
+            >
+              <PopoverTrigger asChild>
+                <Button
+                  size="xs"
+                  variant={activeNodeSnapshotRef !== null ? "secondary" : "outline"}
+                  disabled={snapshotFixBusy}
+                  title={
+                    activeNodeSnapshotRef !== null
+                      ? `当前为快照复现模式（${
+                          activeNodeSnapshotRef === "preview"
+                            ? "临时试抽"
+                            : `#${activeNodeSnapshotRef}`
+                        }${nodeSnapshotUnlockSeed ? " · 种子已解锁" : " · 完全复现"}），点击切换`
+                      : "选择该会话的运行快照进行 Fix 复现（默认：实时会话）"
+                  }
+                  className={cn(
+                    "h-6.5 gap-1 px-1.5 text-[10.5px]",
+                    activeNodeSnapshotRef !== null &&
+                      (nodeSnapshotUnlockSeed
+                        ? "border-warning/50 text-warning"
+                        : "border-primary/50 text-primary")
+                  )}
+                >
+                  {snapshotFixBusy ? (
+                    <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
+                  ) : activeNodeSnapshotRef !== null ? (
+                    nodeSnapshotUnlockSeed ? (
+                      <Unlock className="h-3 w-3" />
+                    ) : (
+                      <Lock className="h-3 w-3" />
+                    )
+                  ) : (
+                    <History className="h-3 w-3 text-muted-foreground" />
+                  )}
+                  <span className="max-w-[78px] truncate font-mono tabular-nums">
+                    {activeNodeSnapshotRef === null
+                      ? totalNodeSnapCount > 0
+                        ? `实时 (${totalNodeSnapCount})`
+                        : "实时"
+                      : activeNodeSnapshotRef === "preview"
+                      ? "临时试抽"
+                      : `#${activeNodeSnapshotRef}`}
+                  </span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                container={portalContainer}
+                align="start"
+                className="w-64 space-y-2 p-2 text-xs"
+                onPointerDown={(e) => e.stopPropagation()}
+                onWheel={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-foreground">执行来源 / 快照复现</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={snapshotFixBusy}
+                    onClick={() => void handleNodeQuickPreviewReplay()}
+                    title="试抽一次并锁定复现（不改写静态会话）"
+                    className="h-6 gap-1 px-1.5 text-[10.5px]"
+                  >
+                    <Dices className="h-3 w-3 text-warning" />
+                    试抽
+                  </Button>
+                </div>
+
+                {activeNodeSnapshotRef !== null && (
+                  <label
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-secondary/40 px-2 py-1.5 text-[11px] select-none"
+                    title="开启后：保持快照提示词不变，仅使用新随机种子（下游 KSampler 连线自本节点 seed 口时生效）"
+                  >
+                    <span className="font-medium text-foreground">单独解锁种子</span>
+                    <Switch
+                      checked={nodeSnapshotUnlockSeed}
+                      disabled={snapshotFixBusy}
+                      aria-label="节点单独解锁种子"
+                      onCheckedChange={(checked) =>
+                        void handleSetNodeSnapshotFix(activeNodeSnapshotRef, Boolean(checked))
+                      }
+                    />
+                  </label>
+                )}
+
+                <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSnapshotPickerOpen(false);
+                      void handleSetNodeSnapshotFix(null, false);
+                    }}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors",
+                      activeNodeSnapshotRef === null
+                        ? "bg-primary/15 font-medium text-foreground ring-1 ring-primary/40"
+                        : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <span>实时会话（动态重放）</span>
+                    {activeNodeSnapshotRef === null && (
+                      <span className="text-[10px] text-primary">当前</span>
+                    )}
+                  </button>
+
+                  {nodePreviewSnapshot && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSnapshotPickerOpen(false);
+                        void handleSetNodeSnapshotFix(
+                          "preview",
+                          activeNodeSnapshotRef === "preview" ? nodeSnapshotUnlockSeed : false
+                        );
+                      }}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-md border border-dashed px-2 py-1.5 text-left text-[11px] transition-colors",
+                        activeNodeSnapshotRef === "preview"
+                          ? "border-warning/70 bg-warning/15 font-medium text-foreground"
+                          : "border-warning/35 bg-warning/5 text-muted-foreground hover:bg-warning/12 hover:text-foreground"
+                      )}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                        <Dices className="h-3 w-3 shrink-0 text-warning" />
+                        <span className="truncate text-warning">临时试抽</span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                        seed {nodePreviewSnapshot.seed}
+                      </span>
+                    </button>
+                  )}
+
+                  {nodeRunSnapshots.map((sn) => {
+                    const isPicked = activeNodeSnapshotRef === sn.id;
+                    const firstImg = (sn.echo_media || []).find(
+                      (m) => m.media_type !== "video" && !/\.(mp4|webm|mov|mkv)$/i.test(m.filename || "")
+                    );
+                    return (
+                      <button
+                        key={sn.id}
+                        type="button"
+                        onClick={() => {
+                          setSnapshotPickerOpen(false);
+                          void handleSetNodeSnapshotFix(
+                            sn.id,
+                            isPicked ? nodeSnapshotUnlockSeed : false
+                          );
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors",
+                          isPicked
+                            ? "bg-primary/15 font-medium text-foreground ring-1 ring-primary/40"
+                            : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                        )}
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 shrink-0 rounded-full",
+                              sn.status === "error"
+                                ? "bg-destructive"
+                                : sn.status === "running"
+                                ? "bg-primary animate-pulse"
+                                : "bg-success"
+                            )}
+                          />
+                          <span className="font-mono">#{sn.id}</span>
+                          {sn.pinned && <Pin className="h-2.5 w-2.5 text-primary" />}
+                          <span className="truncate font-mono text-[10px] opacity-80 tabular-nums">
+                            s:{sn.seed}
+                          </span>
+                        </span>
+                        {firstImg && (
+                          <img
+                            src={firstImg.url}
+                            alt=""
+                            className="h-4 w-4 shrink-0 rounded-[3px] border border-border object-cover"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  {!nodePreviewSnapshot && nodeRunSnapshots.length === 0 && (
+                    <div className="px-2 py-1.5 text-[10.5px] text-muted-foreground">
+                      暂无快照，可点右上「试抽」或运行工作流生成
+                    </div>
+                  )}
+                </div>
+              </PopoverContent>
+            </Popover>
+          )}
 
           <Button
             size="xs"
@@ -2090,11 +2490,60 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         </div>
       ) : (
         <>
+          {activeNodeSnapshotRef !== null && (
+            <div
+              className={cn(
+                "flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-[11px]",
+                nodeSnapshotUnlockSeed
+                  ? "border-warning/45 bg-warning/10"
+                  : "border-primary/40 bg-primary/8"
+              )}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                {nodeSnapshotUnlockSeed ? (
+                  <Unlock className="h-3 w-3 shrink-0 text-warning" />
+                ) : (
+                  <Lock className="h-3 w-3 shrink-0 text-primary" />
+                )}
+                <span className="truncate">
+                  复现{activeNodeSnapshotRef === "preview" ? "临时试抽" : `快照 #${activeNodeSnapshotRef}`}
+                </span>
+                {selectedNodeSnapshot && (
+                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                    {nodeSnapshotUnlockSeed ? "· 换新种子" : `· seed ${selectedNodeSnapshot.seed}`}
+                  </span>
+                )}
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1 text-[10.5px] text-foreground select-none">
+                  <Switch
+                    checked={nodeSnapshotUnlockSeed}
+                    disabled={snapshotFixBusy}
+                    aria-label="单独解锁种子"
+                    onCheckedChange={(checked) =>
+                      void handleSetNodeSnapshotFix(activeNodeSnapshotRef, Boolean(checked))
+                    }
+                  />
+                  <span>解锁种子</span>
+                </label>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={snapshotFixBusy}
+                  onClick={() => void handleSetNodeSnapshotFix(null, false)}
+                  className="h-5 px-1.5 text-[10.5px] text-muted-foreground hover:text-foreground"
+                >
+                  返回实时
+                </Button>
+              </div>
+            </div>
+          )}
+
           {/* Output Patchbay (Compact Port Strip + Replay Overview + Collapsible Inspector) */}
           <OutputPatchbay
             layout="inline"
             outputs={sessionOutputs}
-            resolvedOutputs={assembled?.outputs}
+            resolvedOutputs={fixedNodeResolvedOutputs ?? assembled?.outputs}
             activeOutputId={activeOutputId}
             onSelectOutput={setActiveOutputId}
             onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}

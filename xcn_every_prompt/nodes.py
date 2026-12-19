@@ -168,6 +168,20 @@ class XCN_EveryPrompt:
         is_live = (queue_mode or "frozen").strip().lower() == "live"
         sid = str(state.get("session_id") or "default").strip() or "default"
 
+        # Snapshot Fix mode: 0ms skip all upstream LLM/WD14/external_text evaluation unless a fixed image output is wired
+        try:
+            fixed_snap, _unlock_seed, _req_ref = self.pipeline.db.resolve_active_fixed_snapshot(sid, state)
+            if fixed_snap is not None:
+                fixed_outputs = fixed_snap.get("outputs") or []
+                if image is None and any(
+                    isinstance(o, dict) and o.get("kind") == "image" and o.get("source") == "wired"
+                    for o in fixed_outputs
+                ):
+                    needed.append("image")
+                return needed
+        except Exception:
+            pass
+
         outputs_list: List[dict] = []
         messages_list: List[dict] = []
         turns_list: List[dict] = []
@@ -330,6 +344,33 @@ class XCN_EveryPrompt:
             pass
         return f"obj:{id(image)}"
 
+    @staticmethod
+    def _build_assembled_from_fixed_snapshot(fixed_snap: Dict[str, Any]) -> Dict[str, Any]:
+        """Build an `assembled`-shaped payload directly from a frozen run/preview snapshot without re-running steps."""
+        raw_outputs = [dict(o) for o in (fixed_snap.get("outputs") or []) if isinstance(o, dict)]
+        first_prompt = ""
+        first_raw = ""
+        neg_prompt = ""
+        found_first_str = False
+        for o in raw_outputs:
+            kind = str(o.get("kind") or "string").lower()
+            if kind != "string":
+                continue
+            val = str(o.get("value") or "")
+            rval = str(o.get("raw_value") if o.get("raw_value") is not None else val)
+            if not found_first_str:
+                first_prompt = val
+                first_raw = rval
+                found_first_str = True
+            elif not neg_prompt and str(o.get("name") or "").strip().lower() in ("negative", "neg", "negative_prompt"):
+                neg_prompt = val
+        return {
+            "prompt": first_prompt,
+            "negative": neg_prompt,
+            "raw_prompt": first_raw,
+            "outputs": raw_outputs,
+        }
+
     @classmethod
     def IS_CHANGED(
         cls,
@@ -366,6 +407,41 @@ class XCN_EveryPrompt:
         if not is_pure_final:
             try:
                 db = get_database()
+                fixed_snap, unlock_seed, req_ref = db.resolve_active_fixed_snapshot(sid, state)
+                if fixed_snap is not None:
+                    fixed_outputs = fixed_snap.get("outputs") or []
+                    fixed_uses_wired = any(
+                        isinstance(o, dict) and o.get("kind") == "image" and o.get("source") == "wired"
+                        for o in fixed_outputs
+                    )
+                    effective_seed = int(seed) if unlock_seed else int(fixed_snap.get("seed", 0))
+                    connected_slots = cls._collect_connected_output_slots(_xcn_prompt_graph, _xcn_unique_id)
+                    connected_sig = (
+                        ",".join(str(i) for i in sorted(connected_slots))
+                        if connected_slots is not None
+                        else ""
+                    )
+                    wired_img_sig = (
+                        cls._wired_image_signature(image)
+                        if (image is not None and fixed_uses_wired)
+                        else ""
+                    )
+                    fh = hashlib.sha256()
+                    for part in (
+                        "snapshot_fix",
+                        sid,
+                        str(req_ref),
+                        str(fixed_snap.get("created_at") or ""),
+                        json.dumps(fixed_outputs, ensure_ascii=False, sort_keys=True),
+                        "1" if unlock_seed else "0",
+                        str(effective_seed),
+                        connected_sig,
+                        wired_img_sig,
+                    ):
+                        fh.update(str(part).encode("utf-8", errors="ignore"))
+                        fh.update(b"\x00")
+                    return fh.hexdigest()
+
                 sess = db.ensure_session(sid)
                 messages = db.list_messages(sid)
                 outputs = sess.get("outputs") or []
@@ -480,34 +556,68 @@ class XCN_EveryPrompt:
     ) -> dict:
         state = parse_composer_state(composer_state)
         sid = str(state.get("session_id") or "default").strip() or "default"
-        try:
-            result = self.pipeline.run_node_queue(
-                prompt=prompt,
-                engine=engine,
-                llm_task=llm_task,
-                queue_mode=queue_mode,
-                seed=seed,
-                auto_archive=auto_archive,
-                composer_state=composer_state,
-                wired_image=image,
-                external_text=external_text,
-                commit_to_session=False,
-            )
-        except ReplayContractError as err:
-            self.pipeline.set_last_diagnostic(sid, err.diagnostic)
-            raise
-        finally:
+        snapshot_mode_early = str(state.get("snapshot_mode") or "session").strip().lower()
+        has_sid_early = bool(str(state.get("session_id") or "").strip())
+        is_pure_final_early = (
+            snapshot_mode_early == "final_only"
+            and not has_sid_early
+            and isinstance(state.get("final_snapshot"), dict)
+        )
+
+        fixed_snap: Optional[Dict[str, Any]] = None
+        unlock_seed = False
+        requested_snap_ref: Any = None
+        if not is_pure_final_early and snapshot_mode_early != "final_only":
+            fixed_snap, unlock_seed, requested_snap_ref = self.pipeline.db.resolve_active_fixed_snapshot(sid, state)
+            if requested_snap_ref is not None and fixed_snap is None:
+                ref_label = "临时试抽" if requested_snap_ref == "preview" else f"#{requested_snap_ref}"
+                raise ValueError(
+                    f"选中的复现快照「{ref_label}」不存在或已失效，请在工作台或节点顶部切回「实时会话」。"
+                )
+
+        if fixed_snap is not None:
+            assembled = self._build_assembled_from_fixed_snapshot(fixed_snap)
+            result = {
+                "prompt": assembled["prompt"],
+                "negative": assembled["negative"],
+                "raw_prompt": assembled["raw_prompt"],
+                "assembled": assembled,
+                "replayed_seqs": list(fixed_snap.get("replayed_seqs") or []),
+                "replayed_messages": list(fixed_snap.get("replayed_messages") or []),
+            }
+            eff_out_seed = int(seed) if unlock_seed else int(fixed_snap.get("seed", 0))
+            eff_trigger_source = "snapshot_fix"
+        else:
             try:
-                vram_cfg = self.pipeline.config_manager.get().get("vram", {})
-                if bool(vram_cfg.get("unload_before_comfy_queue", True)):
-                    pipe_lc = getattr(getattr(self.pipeline, "llm", None), "lifecycle", None)
-                    if pipe_lc is not None and hasattr(pipe_lc, "evict_vram_for_comfy"):
-                        pipe_lc.evict_vram_for_comfy()
-                    global_lc = get_lifecycle_manager()
-                    if global_lc is not pipe_lc:
-                        global_lc.evict_vram_for_comfy()
-            except Exception:
-                pass
+                result = self.pipeline.run_node_queue(
+                    prompt=prompt,
+                    engine=engine,
+                    llm_task=llm_task,
+                    queue_mode=queue_mode,
+                    seed=seed,
+                    auto_archive=auto_archive,
+                    composer_state=composer_state,
+                    wired_image=image,
+                    external_text=external_text,
+                    commit_to_session=False,
+                )
+            except ReplayContractError as err:
+                self.pipeline.set_last_diagnostic(sid, err.diagnostic)
+                raise
+            finally:
+                try:
+                    vram_cfg = self.pipeline.config_manager.get().get("vram", {})
+                    if bool(vram_cfg.get("unload_before_comfy_queue", True)):
+                        pipe_lc = getattr(getattr(self.pipeline, "llm", None), "lifecycle", None)
+                        if pipe_lc is not None and hasattr(pipe_lc, "evict_vram_for_comfy"):
+                            pipe_lc.evict_vram_for_comfy()
+                        global_lc = get_lifecycle_manager()
+                        if global_lc is not pipe_lc:
+                            global_lc.evict_vram_for_comfy()
+                except Exception:
+                    pass
+            eff_out_seed = int(seed)
+            eff_trigger_source = "comfy_queue"
         final_prompt = result["prompt"]
         negative_prompt = result["negative"]
         raw_prompt = result["raw_prompt"]
@@ -547,27 +657,35 @@ class XCN_EveryPrompt:
         first_prompt = dyn_values[0] if dyn_values else final_prompt
         extra_dyn = dyn_values[1:] if len(dyn_values) > 1 else ()
         out_session_id = "" if snapshot_mode == "final_only" else sid
-        out_seed = int(seed)
+        out_seed = eff_out_seed
         output_tuple = (first_prompt, out_session_id, out_seed, *extra_dyn)
 
         recorded_snapshot: Optional[Dict[str, Any]] = None
         if not is_pure_final and snapshot_mode != "final_only":
             snap_obj = None
             try:
-                snap_obj = build_session_snapshot(
-                    self.pipeline,
-                    sid,
-                    composer_state=state,
-                    draft_prompt=prompt,
-                    seed=seed,
-                    external_text=external_text or "",
-                )
+                if fixed_snap is not None:
+                    snap_obj = dict(fixed_snap.get("snapshot") or {})
+                    snap_obj["fix_meta"] = {
+                        "source_snapshot_id": requested_snap_ref,
+                        "seed_unlocked": bool(unlock_seed),
+                    }
+                else:
+                    snap_obj = build_session_snapshot(
+                        self.pipeline,
+                        sid,
+                        composer_state=state,
+                        draft_prompt=prompt,
+                        seed=out_seed,
+                        external_text=external_text or "",
+                    )
                 sess_obj = self.pipeline.db.get_session(sid)
                 eff_project_id = str((sess_obj or {}).get("project_id") or state.get("project_id") or "").strip()
                 recorded_snapshot = get_run_lifecycle_manager().on_xcn_node_executed(
                     session_id=sid,
                     project_id=eff_project_id,
-                    seed=seed,
+                    seed=out_seed,
+                    trigger_source=eff_trigger_source,
                     replayed_seqs=result.get("replayed_seqs") or [],
                     replayed_messages=result.get("replayed_messages") or [],
                     outputs=assembled.get("outputs") or [],

@@ -13,7 +13,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from .paths import DB_PATH, PROMPTS_DIR, RULES_DIR
 from .resource_files import (
@@ -27,6 +27,24 @@ from .resource_files import (
 from .workflows_fs import normalize_workflow_key, workflow_display_name
 
 logger = logging.getLogger("xcn_every_prompt.database")
+
+def normalize_active_snapshot_ref(val: Any) -> Optional[Union[int, str]]:
+    """Normalize an active snapshot Fix reference: None | 'preview' | positive snapshot int ID."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    raw = str(val).strip()
+    if not raw or raw in ("0", "none", "null", "live"):
+        return None
+    if raw.lower() == "preview":
+        return "preview"
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else None
+    except ValueError:
+        return None
+
 
 TEMP_PROJECT_PREFIX = "tmp_proj_"
 TEMP_SESSION_PREFIX = "tmp_sess_"
@@ -2443,6 +2461,8 @@ class PromptDatabase:
             snapshot = {}
         sid = str(row["session_id"])
         snap_id = int(row["id"])
+        snap_dict = snapshot if isinstance(snapshot, dict) else {}
+        fix_meta = snap_dict.get("fix_meta") if isinstance(snap_dict.get("fix_meta"), dict) else {}
         return {
             "id": snap_id,
             "session_id": sid,
@@ -2454,11 +2474,13 @@ class PromptDatabase:
             "is_temporary": is_temp_session_id(sid) or is_temp_row_id(snap_id),
             "seed": _from_sqlite_i64(row["seed"]),
             "trigger_source": row["trigger_source"],
+            "source_snapshot_id": fix_meta.get("source_snapshot_id"),
+            "seed_unlocked": bool(fix_meta.get("seed_unlocked", False)),
             "replayed_seqs": replayed_seqs if isinstance(replayed_seqs, list) else [],
             "replayed_messages": replayed_messages if isinstance(replayed_messages, list) else [],
             "outputs": outputs if isinstance(outputs, list) else [],
             "echo_media": echo_media if isinstance(echo_media, list) else [],
-            "snapshot": snapshot if isinstance(snapshot, dict) else {},
+            "snapshot": snap_dict,
             "error_node_id": str(row["error_node_id"] or "") if "error_node_id" in keys else "",
             "error_message": str(row["error_message"] or "") if "error_message" in keys else "",
             "started_at": float(row["started_at"] or row["created_at"] or 0.0) if "started_at" in keys else float(row["created_at"] or 0.0),
@@ -3014,8 +3036,9 @@ class PromptDatabase:
                         ),
                     )
 
+                    snap_id_map: Dict[int, int] = {}
                     for sn in b["snapshots"]:
-                        dconn.execute(
+                        sn_cur = dconn.execute(
                             """
                             INSERT INTO run_snapshots(
                                 session_id, project_id, prompt_id, status, pinned, cached_from_prev,
@@ -3045,6 +3068,22 @@ class PromptDatabase:
                                 float(sn.get("finished_at") or 0.0),
                                 float(sn.get("created_at") or now),
                             ),
+                        )
+                        if sn.get("id") is not None:
+                            snap_id_map[int(sn["id"])] = int(sn_cur.lastrowid)
+
+                    # Remap active_snapshot_id if this session was fixed to a promoted snapshot
+                    promoted_rcfg = dict(old_s.get("replay_config") or {})
+                    old_active_ref = normalize_active_snapshot_ref(promoted_rcfg.get("active_snapshot_id"))
+                    if isinstance(old_active_ref, int):
+                        if old_active_ref in snap_id_map:
+                            promoted_rcfg["active_snapshot_id"] = snap_id_map[old_active_ref]
+                        else:
+                            promoted_rcfg.pop("active_snapshot_id", None)
+                            promoted_rcfg.pop("snapshot_unlock_seed", None)
+                        dconn.execute(
+                            "UPDATE chat_sessions SET replay_config_json = ? WHERE id = ?",
+                            (json.dumps(promoted_rcfg, ensure_ascii=False), new_sid),
                         )
 
                     new_srow = dconn.execute("SELECT * FROM chat_sessions WHERE id = ?", (new_sid,)).fetchone()
@@ -3116,13 +3155,16 @@ class PromptDatabase:
         ).fetchone()
         scnt = int(snap_row["total"] or 0) if snap_row else 0
         rcnt = int(snap_row["running_cnt"] or 0) if snap_row else 0
-        return self._row_to_session(
+        out = self._row_to_session(
             row,
             turn_count=turns_cnt,
             message_count=len(msgs),
             snapshot_count=scnt,
             running_snapshot_count=rcnt,
         )
+        with self._lock:
+            out["has_preview_snapshot"] = sid in self._preview_snapshots
+        return out
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Read-only lookup for an existing chat session without implicitly creating it."""
@@ -3612,6 +3654,20 @@ class PromptDatabase:
             rcfg = dict(existing_sess.get("replay_config") or {})
             if isinstance(patch.get("replay_config"), dict):
                 rcfg.update(patch["replay_config"])
+            if "active_snapshot_id" in patch:
+                rcfg["active_snapshot_id"] = patch.get("active_snapshot_id")
+            if "snapshot_unlock_seed" in patch:
+                rcfg["snapshot_unlock_seed"] = bool(patch.get("snapshot_unlock_seed"))
+            if "active_snapshot_id" in rcfg:
+                norm_ref = normalize_active_snapshot_ref(rcfg.get("active_snapshot_id"))
+                if norm_ref is None:
+                    rcfg.pop("active_snapshot_id", None)
+                    rcfg.pop("snapshot_unlock_seed", None)
+                else:
+                    rcfg["active_snapshot_id"] = norm_ref
+                    rcfg["snapshot_unlock_seed"] = bool(rcfg.get("snapshot_unlock_seed", False))
+            elif "snapshot_unlock_seed" in rcfg:
+                rcfg["snapshot_unlock_seed"] = bool(rcfg.get("snapshot_unlock_seed", False))
             sm_raw = patch.get("snapshot_mode") or patch.get("privacy_mode")
             if sm_raw is not None:
                 sm = str(sm_raw).strip().lower()
@@ -3862,6 +3918,9 @@ class PromptDatabase:
             rewritten_outputs = self._rewrite_message_id_refs(src.get("outputs") or [], id_map)
             pidx = self._first_string_output_index(rewritten_outputs)
             rewritten_asm = list(rewritten_outputs[pidx]["items"]) if pidx >= 0 else []
+            fork_rcfg = dict(src.get("replay_config") or {})
+            fork_rcfg.pop("active_snapshot_id", None)
+            fork_rcfg.pop("snapshot_unlock_seed", None)
             conn.execute(
                 """
                 UPDATE chat_sessions
@@ -3874,7 +3933,7 @@ class PromptDatabase:
                     1 if src.get("append_latest") else 0,
                     json.dumps(rewritten_asm, ensure_ascii=False),
                     json.dumps(rewritten_outputs, ensure_ascii=False) if src.get("has_explicit_outputs") else "[]",
-                    json.dumps(src.get("replay_config") or {}, ensure_ascii=False),
+                    json.dumps(fork_rcfg, ensure_ascii=False),
                     now,
                     new_sid,
                 ),
@@ -3943,12 +4002,82 @@ class PromptDatabase:
             snap = self._preview_snapshots.get(sid)
             return dict(snap) if snap is not None else None
 
+    def _clear_dangling_active_snapshot_locked(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        removed_refs: set,
+    ) -> None:
+        """If a session's active Fix snapshot ref was deleted/cleared, reset it cleanly to live session mode."""
+        row = conn.execute(
+            "SELECT replay_config_json FROM chat_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return
+        try:
+            rcfg = json.loads(row["replay_config_json"] or "{}")
+            if not isinstance(rcfg, dict):
+                return
+        except Exception:
+            return
+        cur_ref = normalize_active_snapshot_ref(rcfg.get("active_snapshot_id"))
+        if cur_ref is not None and cur_ref in removed_refs:
+            rcfg.pop("active_snapshot_id", None)
+            rcfg.pop("snapshot_unlock_seed", None)
+            conn.execute(
+                "UPDATE chat_sessions SET replay_config_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(rcfg, ensure_ascii=False), _now_ts(), session_id),
+            )
+
+    def resolve_active_fixed_snapshot(
+        self,
+        session_id: str,
+        composer_state: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], bool, Optional[Union[int, str]]]:
+        """Resolve `(fixed_snapshot, unlock_seed, requested_ref)` for Snapshot Fix replay mode.
+
+        Precedence:
+          1. Explicit `active_snapshot_override` in `composer_state` (WebUI per-run injection)
+          2. `session.replay_config.active_snapshot_id` (single source of truth across Node & WebUI)
+          3. Fallback `composer_state.active_snapshot_id` (direct programmatic/offline invocation)
+        """
+        sid = str(session_id or "").strip()
+        state = composer_state if isinstance(composer_state, dict) else {}
+        sess = self.get_session(sid) if sid else None
+        rcfg = (sess or {}).get("replay_config") if isinstance((sess or {}).get("replay_config"), dict) else {}
+
+        requested_ref: Optional[Union[int, str]] = None
+        unlock_seed = False
+
+        if "active_snapshot_override" in state:
+            requested_ref = normalize_active_snapshot_ref(state.get("active_snapshot_override"))
+            unlock_seed = bool(state.get("snapshot_unlock_seed", False))
+        elif "active_snapshot_id" in rcfg:
+            requested_ref = normalize_active_snapshot_ref(rcfg.get("active_snapshot_id"))
+            unlock_seed = bool(rcfg.get("snapshot_unlock_seed", False))
+        elif "active_snapshot_id" in state:
+            requested_ref = normalize_active_snapshot_ref(state.get("active_snapshot_id"))
+            unlock_seed = bool(state.get("snapshot_unlock_seed", False))
+
+        if requested_ref is None:
+            return None, False, None
+        if requested_ref == "preview":
+            return self.get_preview_snapshot(sid), unlock_seed, "preview"
+        snap = self.get_run_snapshot(int(requested_ref))
+        if snap is not None and sid and str(snap.get("session_id") or "") != sid:
+            return None, unlock_seed, requested_ref
+        return snap, unlock_seed, requested_ref
+
     def clear_preview_snapshot(self, session_id: str) -> bool:
         sid = str(session_id or "").strip()
         if not sid:
             return False
         with self._lock:
-            return self._preview_snapshots.pop(sid, None) is not None
+            existed = self._preview_snapshots.pop(sid, None) is not None
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            self._clear_dangling_active_snapshot_locked(conn, sid, {"preview"})
+        return existed
 
     def apply_preview_snapshot_to_session(self, session_id: str) -> Dict[str, Any]:
         """Explicit user action: commit the session's preview snapshot replayed outputs back into the static session."""
@@ -3997,8 +4126,24 @@ class PromptDatabase:
         session_id: str,
         retention_limit: int = DEFAULT_SNAPSHOT_RETENTION_LIMIT,
     ) -> int:
-        """Option A retention policy: keep at most `retention_limit` unpinned finalized snapshots per session."""
+        """Option A retention policy: keep at most `retention_limit` unpinned finalized snapshots per session.
+
+        Protects the session's currently selected Fix snapshot (`replay_config.active_snapshot_id`) from auto-pruning.
+        """
         limit = max(1, int(retention_limit or DEFAULT_SNAPSHOT_RETENTION_LIMIT))
+        protected_id: Optional[int] = None
+        srow = conn.execute(
+            "SELECT replay_config_json FROM chat_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if srow:
+            try:
+                rcfg = json.loads(srow["replay_config_json"] or "{}")
+                ref = normalize_active_snapshot_ref(rcfg.get("active_snapshot_id") if isinstance(rcfg, dict) else None)
+                if isinstance(ref, int):
+                    protected_id = ref
+            except Exception:
+                pass
         rows = conn.execute(
             """
             SELECT id FROM run_snapshots
@@ -4007,9 +4152,10 @@ class PromptDatabase:
             """,
             (session_id,),
         ).fetchall()
-        if len(rows) <= limit:
+        candidates = [int(r["id"]) for r in rows if int(r["id"]) != protected_id]
+        if len(candidates) <= limit:
             return 0
-        to_delete = [int(r["id"]) for r in rows[limit:]]
+        to_delete = candidates[limit:]
         placeholders = ",".join("?" for _ in to_delete)
         cur = conn.execute(f"DELETE FROM run_snapshots WHERE id IN ({placeholders})", to_delete)
         return int(cur.rowcount or 0)
@@ -4023,6 +4169,8 @@ class PromptDatabase:
         seed: int = 0,
         trigger_source: str = "comfy_queue",
         cached_from_prev: bool = False,
+        replayed_seqs: Optional[List[int]] = None,
+        replayed_messages: Optional[List[Dict[str, Any]]] = None,
         outputs: Optional[List[Dict[str, Any]]] = None,
         snapshot: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -4050,7 +4198,7 @@ class PromptDatabase:
                     outputs_json, echo_media_json, snapshot_json, error_node_id,
                     error_message, started_at, finished_at, created_at
                 )
-                VALUES (?, ?, ?, 'running', 0, ?, ?, ?, '[]', '[]', ?, '[]', ?, '', '', ?, 0, ?)
+                VALUES (?, ?, ?, 'running', 0, ?, ?, ?, ?, ?, ?, '[]', ?, '', '', ?, 0, ?)
                 """,
                 (
                     sid,
@@ -4059,6 +4207,8 @@ class PromptDatabase:
                     1 if cached_from_prev else 0,
                     _to_sqlite_i64(seed),
                     str(trigger_source or "comfy_queue"),
+                    json.dumps(list(replayed_seqs or []), ensure_ascii=False),
+                    json.dumps(list(replayed_messages or []), ensure_ascii=False),
                     json.dumps(list(outputs or []), ensure_ascii=False),
                     json.dumps(dict(snapshot or {}), ensure_ascii=False),
                     now,
@@ -4105,6 +4255,7 @@ class PromptDatabase:
                     UPDATE run_snapshots
                     SET project_id = CASE WHEN project_id = '' THEN ? ELSE project_id END,
                         seed = ?,
+                        trigger_source = ?,
                         cached_from_prev = ?,
                         replayed_seqs_json = ?,
                         replayed_messages_json = ?,
@@ -4117,6 +4268,7 @@ class PromptDatabase:
                     (
                         eff_project_id,
                         _to_sqlite_i64(seed),
+                        str(trigger_source or "comfy_queue"),
                         1 if cached_from_prev else 0,
                         json.dumps(list(replayed_seqs or []), ensure_ascii=False),
                         json.dumps(list(replayed_messages or []), ensure_ascii=False),
@@ -4405,7 +4557,10 @@ class PromptDatabase:
     def delete_run_snapshot(self, snapshot_id: int) -> bool:
         sid_int = int(snapshot_id)
         with self._tx(temp=is_temp_row_id(sid_int)) as conn:
+            srow = conn.execute("SELECT session_id FROM run_snapshots WHERE id = ?", (sid_int,)).fetchone()
             cur = conn.execute("DELETE FROM run_snapshots WHERE id = ?", (sid_int,))
+            if cur.rowcount > 0 and srow:
+                self._clear_dangling_active_snapshot_locked(conn, str(srow["session_id"]), {sid_int})
             return cur.rowcount > 0
 
     def prune_unpinned_run_snapshots(self, session_id: str, *, keep_latest: int = 0) -> int:
@@ -4428,6 +4583,7 @@ class PromptDatabase:
                 return 0
             placeholders = ",".join("?" for _ in to_delete)
             cur = conn.execute(f"DELETE FROM run_snapshots WHERE id IN ({placeholders})", to_delete)
+            self._clear_dangling_active_snapshot_locked(conn, sid, set(to_delete))
             return int(cur.rowcount or 0)
 
     def apply_run_snapshot_to_session(self, snapshot_id: int) -> Dict[str, Any]:

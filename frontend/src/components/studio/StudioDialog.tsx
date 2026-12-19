@@ -17,6 +17,8 @@ export interface ComposerStateData {
   project_id?: string;
   workflow_key?: string;
   session_id?: string;
+  active_snapshot_id?: number | "preview" | null;
+  snapshot_unlock_seed?: boolean;
   snapshot_mode?: SnapshotMode;
   final_snapshot?: FinalOutputSnapshot | null;
   session_snapshot?: SessionSnapshotPayload | null;

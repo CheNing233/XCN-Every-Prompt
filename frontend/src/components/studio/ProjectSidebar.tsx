@@ -5,24 +5,31 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Dices,
   FolderKanban,
   FolderPlus,
   GitFork,
   Link2,
+  Loader2,
+  Lock,
   MoreHorizontal,
   MoveRight,
   Pencil,
   Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Search,
   Trash2,
+  Unlock,
+  X,
 } from "lucide-react";
 import {
   showToast,
   xcnApi,
   type ChatSession,
   type PersistedComfyWorkflow,
+  type RunSnapshotItem,
   type WorkflowProject,
 } from "@/lib/api";
 import type { CanvasTabInfo } from "@/lib/canvas-bridge";
@@ -40,19 +47,62 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
+export interface SessionSnapshotsBucket {
+  preview: RunSnapshotItem | null;
+  items: RunSnapshotItem[];
+  loading?: boolean;
+  loaded?: boolean;
+}
+
 export interface ProjectSidebarProps {
   projects: WorkflowProject[];
   sessions: ChatSession[];
   activeProjectId: string;
   activeSessionId: string;
+  activeSnapshotRef?: number | "preview" | null;
+  activeSnapshotUnlockSeed?: boolean;
+  snapshotsBySession?: Record<string, SessionSnapshotsBucket>;
+  previewReplayBusySessionId?: string | null;
   liveCanvasTabs?: CanvasTabInfo[];
   portalContainer?: HTMLElement | null;
   loading?: boolean;
   onSelectSession: (session: ChatSession, project?: WorkflowProject | null) => void;
+  onSelectSnapshot?: (
+    session: ChatSession,
+    snapRef: number | "preview" | null,
+    project?: WorkflowProject | null
+  ) => void;
+  onLoadSessionSnapshots?: (sessionId: string) => Promise<void> | void;
+  onRunPreviewReplay?: (session: ChatSession) => Promise<void> | void;
+  onToggleSnapshotPin?: (snap: RunSnapshotItem) => Promise<void> | void;
+  onDeleteSnapshot?: (snap: RunSnapshotItem) => Promise<void> | void;
+  onClearPreviewSnapshot?: (sessionId: string) => Promise<void> | void;
+  onPruneUnpinnedSnapshots?: (sessionId: string) => Promise<void> | void;
   onSelectProject: (project: WorkflowProject) => void;
   onRefreshAll: () => Promise<void> | void;
   onSessionCreated?: (session: ChatSession, project: WorkflowProject) => void;
   onSessionDeleted?: (deletedSid: string, nextSid: string) => void;
+}
+
+function formatSnapShortTime(ts?: number): string {
+  if (!ts || !Number.isFinite(ts)) return "";
+  try {
+    const d = new Date(ts * 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return "";
+  }
+}
+
+function extractSnapSummary(snap: RunSnapshotItem): string {
+  for (const out of snap.outputs || []) {
+    if (out && typeof out === "object" && String(out.kind || "string").toLowerCase() === "string") {
+      const v = String(out.value || "").trim();
+      if (v) return v;
+    }
+  }
+  return "";
 }
 
 function normalizeMatchName(raw: string): string {
@@ -69,10 +119,21 @@ export function ProjectSidebar({
   sessions,
   activeProjectId,
   activeSessionId,
+  activeSnapshotRef = null,
+  activeSnapshotUnlockSeed = false,
+  snapshotsBySession = {},
+  previewReplayBusySessionId = null,
   liveCanvasTabs = [],
   portalContainer,
   loading = false,
   onSelectSession,
+  onSelectSnapshot,
+  onLoadSessionSnapshots,
+  onRunPreviewReplay,
+  onToggleSnapshotPin,
+  onDeleteSnapshot,
+  onClearPreviewSnapshot,
+  onPruneUnpinnedSnapshots,
   onSelectProject,
   onRefreshAll,
   onSessionCreated,
@@ -81,6 +142,30 @@ export function ProjectSidebar({
   const [search, setSearch] = React.useState("");
   const [collapsedProjects, setCollapsedProjects] = React.useState<Record<string, boolean>>({});
   const [showArchivedByProject, setShowArchivedByProject] = React.useState<Record<string, boolean>>({});
+  const [expandedSessions, setExpandedSessions] = React.useState<Record<string, boolean>>({});
+  const [showAllSnapsBySession, setShowAllSnapsBySession] = React.useState<Record<string, boolean>>({});
+
+  // Auto-expand active session once it has snapshots or a preview snapshot (unless user explicitly collapsed it)
+  React.useEffect(() => {
+    if (!activeSessionId) return;
+    const bucket = snapshotsBySession[activeSessionId];
+    const hasAny = Boolean(bucket?.preview || (bucket?.items?.length || 0) > 0 || activeSnapshotRef !== null);
+    if (!hasAny) return;
+    setExpandedSessions((prev) => {
+      if (activeSessionId in prev) return prev;
+      return { ...prev, [activeSessionId]: true };
+    });
+  }, [activeSessionId, snapshotsBySession, activeSnapshotRef]);
+
+  const toggleSessionExpand = (sess: ChatSession, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const cur = Boolean(expandedSessions[sess.id]);
+    const next = !cur;
+    setExpandedSessions((prev) => ({ ...prev, [sess.id]: next }));
+    if (next) {
+      void onLoadSessionSnapshots?.(sess.id);
+    }
+  };
 
   // Bind persisted ComfyUI workflow dialog (create new project or rebind disconnected project)
   const [bindDialogMode, setBindDialogMode] = React.useState<
@@ -370,125 +455,460 @@ export function ProjectSidebar({
     opts?: { isOrphan?: boolean }
   ) => {
     const isActive = sess.id === activeSessionId;
-    const snapCnt = sess.snapshot_count || 0;
-    const runningCnt = sess.running_snapshot_count || 0;
+    const isLiveSelected = isActive && activeSnapshotRef === null;
+    const bucket = snapshotsBySession[sess.id];
+    const snapItems = bucket?.items || [];
+    const previewSnap = bucket?.preview || null;
+    const snapCnt = bucket?.loaded ? snapItems.length : sess.snapshot_count || 0;
+    const hasPreview = bucket?.loaded ? Boolean(previewSnap) : Boolean(sess.has_preview_snapshot);
+    const totalSnapBadge = snapCnt + (hasPreview ? 1 : 0);
+    const runningCnt = bucket?.loaded
+      ? snapItems.filter((s) => s.status === "running").length
+      : sess.running_snapshot_count || 0;
+    const isExpanded = Boolean(expandedSessions[sess.id]);
+    const showAllSnaps = Boolean(showAllSnapsBySession[sess.id]);
+    const previewBusy = previewReplayBusySessionId === sess.id;
+
+    // Show all pinned + newest unpinned up to 5 by default
+    const DEFAULT_VISIBLE_SNAPS = 5;
+    const visibleSnaps = showAllSnaps
+      ? snapItems
+      : snapItems.filter((s, idx) => s.pinned || s.status === "running" || idx < DEFAULT_VISIBLE_SNAPS);
+    const hiddenSnapCount = Math.max(0, snapItems.length - visibleSnaps.length);
+    const unpinnedFinishedCount = snapItems.filter(
+      (s) => !s.pinned && s.status !== "running"
+    ).length;
 
     return (
-      <div
-        key={sess.id}
-        role="button"
-        tabIndex={0}
-        onClick={() => onSelectSession(sess, proj)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onSelectSession(sess, proj);
-          }
-        }}
-        className={cn(
-          "group flex min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs transition-colors",
-          isActive
-            ? "bg-primary/12 text-foreground ring-1 ring-primary/35"
-            : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
-        )}
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {runningCnt > 0 ? (
-            <span
-              className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-primary"
-              title="有运行中的快照"
-            />
-          ) : sess.pinned ? (
-            <Pin className="h-3 w-3 shrink-0 text-primary" />
-          ) : (
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/40" />
+      <div key={sess.id} className="min-w-0">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            if (onSelectSnapshot) {
+              onSelectSnapshot(sess, null, proj);
+            } else {
+              onSelectSession(sess, proj);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              if (onSelectSnapshot) {
+                onSelectSnapshot(sess, null, proj);
+              } else {
+                onSelectSession(sess, proj);
+              }
+            }
+          }}
+          className={cn(
+            "group flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors",
+            isLiveSelected
+              ? "bg-primary/12 text-foreground ring-1 ring-primary/35"
+              : isActive
+              ? "bg-accent/55 text-foreground"
+              : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
           )}
-          <span className="truncate font-medium" title={sess.title || sess.id}>
-            {sess.title || sess.id}
-          </span>
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1">
+            <button
+              type="button"
+              aria-label={isExpanded ? "收起运行快照" : "展开运行快照"}
+              title={isExpanded ? "收起此会话的运行快照" : "展开查看运行快照"}
+              onClick={(e) => toggleSessionExpand(sess, e)}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground/80 hover:bg-background/70 hover:text-foreground"
+            >
+              {isExpanded ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+            </button>
+            {runningCnt > 0 ? (
+              <span
+                className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-primary"
+                title="有运行中的快照"
+              />
+            ) : sess.pinned ? (
+              <Pin className="h-3 w-3 shrink-0 text-primary" />
+            ) : (
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/40" />
+            )}
+            <span className="truncate font-medium" title={sess.title || sess.id}>
+              {sess.title || sess.id}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {totalSnapBadge > 0 && (
+              <button
+                type="button"
+                onClick={(e) => toggleSessionExpand(sess, e)}
+                className={cn(
+                  "rounded px-1 py-0.5 font-mono text-[10px] tabular-nums transition-colors",
+                  hasPreview
+                    ? "bg-warning/18 text-warning hover:bg-warning/25"
+                    : "bg-muted text-muted-foreground hover:text-foreground"
+                )}
+                title={`${snapCnt} 条运行快照${hasPreview ? " + 1 条临时试抽" : ""}`}
+              >
+                {totalSnapBadge}
+              </button>
+            )}
+            {onRunPreviewReplay && (
+              <button
+                type="button"
+                disabled={previewBusy}
+                aria-label="试抽重放"
+                title="脱离队列直接试抽一次（生成唯一临时试抽，不改写静态会话）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedSessions((prev) => ({ ...prev, [sess.id]: true }));
+                  void onRunPreviewReplay(sess);
+                }}
+                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-warning group-hover:opacity-100 focus:opacity-100"
+              >
+                {previewBusy ? (
+                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
+                ) : (
+                  <Dices className="h-3 w-3" />
+                )}
+              </button>
+            )}
+            <Popover>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`会话 ${sess.title || sess.id} 操作`}
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
+                container={portalContainer}
+                align="end"
+                className="w-40 p-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {onRunPreviewReplay && (
+                  <button
+                    type="button"
+                    disabled={previewBusy}
+                    onClick={() => {
+                      setExpandedSessions((prev) => ({ ...prev, [sess.id]: true }));
+                      void onRunPreviewReplay(sess);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <Dices className="h-3.5 w-3.5 text-warning" />
+                    试抽重放
+                  </button>
+                )}
+                {!opts?.isOrphan && (
+                  <button
+                    type="button"
+                    onClick={() => void handleForkSession(sess, proj)}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <GitFork className="h-3.5 w-3.5 text-muted-foreground" />
+                    分叉为新会话
+                  </button>
+                )}
+                {!opts?.isOrphan && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleSessionPin(sess)}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <Pin className="h-3.5 w-3.5 text-muted-foreground" />
+                    {sess.pinned ? "取消置顶" : "置顶会话"}
+                  </button>
+                )}
+                {!opts?.isOrphan && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleSessionArchive(sess)}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <Archive className="h-3.5 w-3.5 text-muted-foreground" />
+                    {sess.archived ? "取消归档" : "归档折叠"}
+                  </button>
+                )}
+                {!sess.is_temporary && persistentProjects.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoveSessionTarget(sess);
+                      const firstAvail = persistentProjects.find((p) => p.id !== sess.project_id);
+                      setMoveDestProjectId(firstAvail?.id || persistentProjects[0]?.id || "");
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <MoveRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    移入项目
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteSession(sess)}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除会话
+                </button>
+              </PopoverContent>
+            </Popover>
+          </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          {snapCnt > 0 && (
-            <span
-              className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground"
-              title={`${snapCnt} 条运行快照`}
-            >
-              {snapCnt}
-            </span>
-          )}
-          <Popover>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                aria-label={`会话 ${sess.title || sess.id} 操作`}
-                onClick={(e) => e.stopPropagation()}
-                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100 focus:opacity-100"
-              >
-                <MoreHorizontal className="h-3.5 w-3.5" />
-              </button>
-            </PopoverTrigger>
-            <PopoverContent
-              container={portalContainer}
-              align="end"
-              className="w-40 p-1"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {!opts?.isOrphan && (
-                <button
-                  type="button"
-                  onClick={() => void handleForkSession(sess, proj)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                >
-                  <GitFork className="h-3.5 w-3.5 text-muted-foreground" />
-                  分叉为新会话
-                </button>
-              )}
-              {!opts?.isOrphan && (
-                <button
-                  type="button"
-                  onClick={() => void handleToggleSessionPin(sess)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                >
-                  <Pin className="h-3.5 w-3.5 text-muted-foreground" />
-                  {sess.pinned ? "取消置顶" : "置顶会话"}
-                </button>
-              )}
-              {!opts?.isOrphan && (
-                <button
-                  type="button"
-                  onClick={() => void handleToggleSessionArchive(sess)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                >
-                  <Archive className="h-3.5 w-3.5 text-muted-foreground" />
-                  {sess.archived ? "取消归档" : "归档折叠"}
-                </button>
-              )}
-              {!sess.is_temporary && persistentProjects.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoveSessionTarget(sess);
-                    const firstAvail = persistentProjects.find((p) => p.id !== sess.project_id);
-                    setMoveDestProjectId(firstAvail?.id || persistentProjects[0]?.id || "");
+        {/* 3rd-Tier Nested Run Snapshots under this Session */}
+        {isExpanded && (
+          <div className="mb-1 ml-3 mt-0.5 space-y-0.5 border-l border-border/70 pl-2">
+            {/* Compact snapshot micro-toolbar */}
+            <div className="flex items-center justify-between gap-1 px-1 py-0.5 text-[10.5px] text-muted-foreground">
+              <div className="flex items-center gap-1">
+                {onRunPreviewReplay && (
+                  <button
+                    type="button"
+                    disabled={previewBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onRunPreviewReplay(sess);
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                    title="试抽一次（覆盖唯一临时试抽槽位，不改写静态会话）"
+                  >
+                    {previewBusy ? (
+                      <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                    ) : (
+                      <Dices className="h-2.5 w-2.5 text-warning" />
+                    )}
+                    试抽
+                  </button>
+                )}
+                {onPruneUnpinnedSnapshots && unpinnedFinishedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onPruneUnpinnedSnapshots(sess.id);
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive"
+                    title={`清理本会话 ${unpinnedFinishedCount} 条未固定快照`}
+                  >
+                    清理({unpinnedFinishedCount})
+                  </button>
+                )}
+              </div>
+              {bucket?.loading && <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />}
+            </div>
+
+            {/* Ephemeral single-slot Preview Snapshot */}
+            {previewSnap && (() => {
+              const isSelectedPreview = isActive && activeSnapshotRef === "preview";
+              const previewPrompt = extractSnapSummary(previewSnap);
+              return (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectSnapshot?.(sess, "preview", proj)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectSnapshot?.(sess, "preview", proj);
+                    }
                   }}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  title={previewPrompt ? `临时试抽 · seed ${previewSnap.seed}\n${previewPrompt.slice(0, 140)}` : `临时试抽 · seed ${previewSnap.seed}`}
+                  className={cn(
+                    "group/snap flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-md border border-dashed px-1.5 py-1 text-[11px] transition-colors",
+                    isSelectedPreview
+                      ? "border-warning/70 bg-warning/15 text-foreground"
+                      : "border-warning/35 bg-warning/5 text-muted-foreground hover:bg-warning/12 hover:text-foreground"
+                  )}
                 >
-                  <MoveRight className="h-3.5 w-3.5 text-muted-foreground" />
-                  移入项目
-                </button>
-              )}
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    {isSelectedPreview ? (
+                      activeSnapshotUnlockSeed ? (
+                        <Unlock className="h-3 w-3 shrink-0 text-warning" />
+                      ) : (
+                        <Lock className="h-3 w-3 shrink-0 text-warning" />
+                      )
+                    ) : (
+                      <Dices className="h-3 w-3 shrink-0 text-warning" />
+                    )}
+                    <span className="truncate font-medium text-warning">临时试抽</span>
+                    <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
+                      #{previewSnap.seed}
+                    </span>
+                  </div>
+                  {onClearPreviewSnapshot && (
+                    <button
+                      type="button"
+                      aria-label="清除临时试抽"
+                      title="清除临时试抽"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onClearPreviewSnapshot(sess.id);
+                      }}
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-destructive group-hover/snap:opacity-100"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Formal ComfyUI Run Snapshots */}
+            {visibleSnaps.map((snap) => {
+              const isSelectedSnap = isActive && activeSnapshotRef === snap.id;
+              const status = String(snap.status || "completed").toLowerCase();
+              const firstImg = (snap.echo_media || []).find(
+                (m) => m.media_type !== "video" && !/\.(mp4|webm|mov|mkv)$/i.test(m.filename || "")
+              );
+              const summaryText = extractSnapSummary(snap);
+              const tipParts = [
+                `快照 #${snap.id} · seed ${snap.seed}`,
+                snap.source_snapshot_id
+                  ? `复现自 ${snap.source_snapshot_id === "preview" ? "临时试抽" : `#${snap.source_snapshot_id}`}${snap.seed_unlocked ? "（换种）" : ""}`
+                  : "",
+                summaryText ? summaryText.slice(0, 140) : "",
+              ].filter(Boolean);
+
+              return (
+                <div
+                  key={snap.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectSnapshot?.(sess, snap.id, proj)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectSnapshot?.(sess, snap.id, proj);
+                    }
+                  }}
+                  title={tipParts.join("\n")}
+                  className={cn(
+                    "group/snap flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-md px-1.5 py-1 text-[11px] transition-colors",
+                    isSelectedSnap
+                      ? "bg-primary/15 text-foreground ring-1 ring-primary/45"
+                      : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                  )}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    {isSelectedSnap ? (
+                      activeSnapshotUnlockSeed ? (
+                        <Unlock className="h-3 w-3 shrink-0 text-warning" />
+                      ) : (
+                        <Lock className="h-3 w-3 shrink-0 text-primary" />
+                      )
+                    ) : status === "running" ? (
+                      <Loader2 className="h-3 w-3 shrink-0 text-primary motion-safe:animate-spin" />
+                    ) : (
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 shrink-0 rounded-full",
+                          status === "error"
+                            ? "bg-destructive"
+                            : status === "interrupted"
+                            ? "bg-warning"
+                            : "bg-success"
+                        )}
+                      />
+                    )}
+                    <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums">
+                      #{snap.id}
+                    </span>
+                    <span className="truncate font-mono text-[10px] opacity-80 tabular-nums">
+                      {snap.source_snapshot_id
+                        ? `↳${snap.source_snapshot_id === "preview" ? "试" : snap.source_snapshot_id} · `
+                        : ""}
+                      {formatSnapShortTime(snap.finished_at || snap.created_at) || `s:${snap.seed}`}
+                    </span>
+                    {snap.pinned && (
+                      <Pin className="h-2.5 w-2.5 shrink-0 text-primary" />
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {firstImg && (
+                      <img
+                        src={firstImg.url}
+                        alt=""
+                        className="h-4 w-4 shrink-0 rounded-[3px] border border-border/70 object-cover"
+                      />
+                    )}
+                    {onToggleSnapshotPin && (
+                      <button
+                        type="button"
+                        aria-label={snap.pinned ? "取消固定" : "固定快照"}
+                        title={snap.pinned ? "取消固定" : "固定留存"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onToggleSnapshotPin(snap);
+                        }}
+                        className="hidden h-4 w-4 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground group-hover/snap:flex"
+                      >
+                        {snap.pinned ? (
+                          <PinOff className="h-2.5 w-2.5" />
+                        ) : (
+                          <Pin className="h-2.5 w-2.5" />
+                        )}
+                      </button>
+                    )}
+                    {onDeleteSnapshot && (
+                      <button
+                        type="button"
+                        aria-label="删除快照"
+                        title="删除快照"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onDeleteSnapshot(snap);
+                        }}
+                        className="hidden h-4 w-4 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-destructive group-hover/snap:flex"
+                      >
+                        <Trash2 className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {hiddenSnapCount > 0 && (
               <button
                 type="button"
-                onClick={() => void handleDeleteSession(sess)}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowAllSnapsBySession((prev) => ({ ...prev, [sess.id]: true }));
+                }}
+                className="w-full rounded px-1.5 py-0.5 text-left text-[10.5px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                删除会话
+                展开其余 {hiddenSnapCount} 条快照
               </button>
-            </PopoverContent>
-          </Popover>
-        </div>
+            )}
+            {showAllSnaps && snapItems.length > DEFAULT_VISIBLE_SNAPS && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowAllSnapsBySession((prev) => ({ ...prev, [sess.id]: false }));
+                }}
+                className="w-full rounded px-1.5 py-0.5 text-left text-[10.5px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+              >
+                收起历史快照
+              </button>
+            )}
+
+            {!bucket?.loading && !previewSnap && snapItems.length === 0 && (
+              <div className="px-1.5 py-1 text-[10.5px] text-muted-foreground/75">
+                暂无快照，运行或点「试抽」生成
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -704,19 +1124,19 @@ export function ProjectSidebar({
     <aside className="flex h-full min-h-0 flex-col bg-card/50">
       {/* Top bar: Search + Bind Persisted Workflow */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-border p-2.5">
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-            <FolderKanban className="h-3.5 w-3.5 text-primary" />
-            <span>工作流项目</span>
+        <div className="flex min-w-0 items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
+            <FolderKanban className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <span className="truncate whitespace-nowrap">工作流项目</span>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <Button
               size="icon"
               variant="ghost"
               title="刷新项目与会话"
               disabled={loading}
               onClick={() => void onRefreshAll()}
-              className="h-6.5 w-6.5"
+              className="h-6.5 w-6.5 shrink-0"
             >
               <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
             </Button>
@@ -725,6 +1145,7 @@ export function ProjectSidebar({
               variant="outline"
               title="从 ComfyUI 已保存工作流创建 XCN 项目"
               onClick={() => void openBindWorkflowDialog({ type: "create" })}
+              className="shrink-0 whitespace-nowrap"
             >
               <FolderPlus className="h-3.5 w-3.5" />
               绑定工作流

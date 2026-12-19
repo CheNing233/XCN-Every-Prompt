@@ -230,22 +230,43 @@ class ComfyRunLifecycleManager:
                 sess = pipeline.db.ensure_session(sid, project_id=t.get("project_id") or "")
             eff_pid = str(sess.get("project_id") or t.get("project_id") or "").strip()
 
-            # Pre-populate outputs from current static/assembled state so ComfyUI Cache Hit still has valid outputs
+            # Pre-populate outputs from either active Fixed Snapshot or current static/assembled state
+            # so ComfyUI Cache Hit still records accurate prompt/seed/lineage in the new run snapshot.
             prev_outputs: List[Dict[str, Any]] = []
+            prev_replayed_seqs: List[int] = []
+            prev_replayed_messages: List[Dict[str, Any]] = []
             prev_snap: Dict[str, Any] = {}
+            eff_seed = t["seed"]
+            eff_trigger_source = "comfy_queue"
             try:
-                assembled = pipeline.assemble_session_output(
+                fixed_snap, unlock_seed, requested_ref = pipeline.db.resolve_active_fixed_snapshot(
                     sid,
-                    composer_state=t.get("composer_state"),
-                    seed=t["seed"],
+                    t.get("composer_state"),
                 )
-                prev_outputs = list(assembled.get("outputs") or [])
-                prev_snap = build_session_snapshot(
-                    pipeline,
-                    sid,
-                    composer_state=t.get("composer_state"),
-                    seed=t["seed"],
-                )
+                if fixed_snap is not None:
+                    eff_seed = t["seed"] if unlock_seed else int(fixed_snap.get("seed", 0))
+                    eff_trigger_source = "snapshot_fix"
+                    prev_outputs = list(fixed_snap.get("outputs") or [])
+                    prev_replayed_seqs = list(fixed_snap.get("replayed_seqs") or [])
+                    prev_replayed_messages = list(fixed_snap.get("replayed_messages") or [])
+                    prev_snap = dict(fixed_snap.get("snapshot") or {})
+                    prev_snap["fix_meta"] = {
+                        "source_snapshot_id": requested_ref,
+                        "seed_unlocked": bool(unlock_seed),
+                    }
+                else:
+                    assembled = pipeline.assemble_session_output(
+                        sid,
+                        composer_state=t.get("composer_state"),
+                        seed=t["seed"],
+                    )
+                    prev_outputs = list(assembled.get("outputs") or [])
+                    prev_snap = build_session_snapshot(
+                        pipeline,
+                        sid,
+                        composer_state=t.get("composer_state"),
+                        seed=t["seed"],
+                    )
             except Exception as exc:
                 logger.debug("Pre-populating snapshot outputs for %s failed: %s", sid, exc)
 
@@ -253,9 +274,11 @@ class ComfyRunLifecycleManager:
                 prompt_id=pid_run,
                 session_id=sid,
                 project_id=eff_pid,
-                seed=t["seed"],
-                trigger_source="comfy_queue",
+                seed=eff_seed,
+                trigger_source=eff_trigger_source,
                 cached_from_prev=True,
+                replayed_seqs=prev_replayed_seqs,
+                replayed_messages=prev_replayed_messages,
                 outputs=prev_outputs,
                 snapshot=prev_snap,
             )
@@ -287,6 +310,7 @@ class ComfyRunLifecycleManager:
         project_id: str = "",
         prompt_id: str = "",
         seed: int = 0,
+        trigger_source: str = "comfy_queue",
         replayed_seqs: Optional[List[int]] = None,
         replayed_messages: Optional[List[Dict[str, Any]]] = None,
         outputs: Optional[List[Dict[str, Any]]] = None,
@@ -319,7 +343,7 @@ class ComfyRunLifecycleManager:
             session_id=session_id,
             project_id=project_id,
             seed=seed,
-            trigger_source="comfy_queue",
+            trigger_source=trigger_source or "comfy_queue",
             replayed_seqs=replayed_seqs or [],
             replayed_messages=replayed_messages or [],
             outputs=outputs or [],

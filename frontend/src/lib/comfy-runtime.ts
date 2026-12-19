@@ -290,6 +290,12 @@ export async function fetchComfyHistory(maxItems = 40): Promise<ComfyHistoryEntr
   return entries;
 }
 
+export interface SnapshotFixRunOptions {
+  snapshotId: number | "preview";
+  unlockSeed: boolean;
+  lockedSeed?: number;
+}
+
 export async function submitComfyPrompt(
   apiPrompt: ComfyApiPrompt,
   opts: {
@@ -297,11 +303,14 @@ export async function submitComfyPrompt(
     sessionId?: string;
     bindSession?: boolean;
     randomizeSeed?: boolean;
+    snapshotFix?: SnapshotFixRunOptions | null;
     extraWorkflow?: Record<string, unknown>;
   }
 ): Promise<{ prompt_id: string; number?: number; node_errors?: Record<string, unknown> }> {
   const cloned = JSON.parse(JSON.stringify(apiPrompt)) as ComfyApiPrompt;
   const freshSeed = Math.floor(Math.random() * 2147483646) + 1;
+  const fix = opts.snapshotFix || null;
+  const shouldRandomizeSeeds = fix ? Boolean(fix.unlockSeed) : Boolean(opts.randomizeSeed);
 
   for (const spec of Object.values(cloned)) {
     if (!spec || typeof spec !== "object" || !spec.inputs) continue;
@@ -318,7 +327,21 @@ export async function submitComfyPrompt(
         }
       }
       cstate.session_id = opts.sessionId;
+      if (fix) {
+        cstate.active_snapshot_id = fix.snapshotId;
+        cstate.active_snapshot_override = fix.snapshotId;
+        cstate.snapshot_unlock_seed = Boolean(fix.unlockSeed);
+      } else {
+        delete cstate.active_snapshot_id;
+        delete cstate.active_snapshot_override;
+        delete cstate.snapshot_unlock_seed;
+      }
       spec.inputs.composer_state = JSON.stringify(cstate);
+      if (fix && !fix.unlockSeed && typeof fix.lockedSeed === "number" && Number.isFinite(fix.lockedSeed)) {
+        if (typeof spec.inputs.seed === "number") {
+          spec.inputs.seed = fix.lockedSeed;
+        }
+      }
     }
     if (opts.bindSession && opts.sessionId && spec.class_type === "XCN_Echo") {
       const rawSid = spec.inputs.session_id;
@@ -326,7 +349,7 @@ export async function submitComfyPrompt(
         spec.inputs.session_id = opts.sessionId;
       }
     }
-    if (opts.randomizeSeed) {
+    if (shouldRandomizeSeeds) {
       for (const seedKey of ["seed", "noise_seed"] as const) {
         if (typeof spec.inputs[seedKey] === "number") {
           spec.inputs[seedKey] = freshSeed;

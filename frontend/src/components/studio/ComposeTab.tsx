@@ -1,14 +1,16 @@
 import * as React from "react";
 import {
   Check,
+  Dices,
   Download,
-  History,
   ImagePlus,
-  Layers,
+  Loader2,
+  Lock,
   Pencil,
   Plus,
   Save,
   Trash2,
+  Unlock,
   Upload,
   X,
 } from "lucide-react";
@@ -26,6 +28,7 @@ import {
   type LlmModelInfo,
   type OutputSpec,
   type ProcessorSpecInfo,
+  type ResolvedOutput,
   type RunSnapshotItem,
   type SkillItem,
   type SnapshotMode,
@@ -82,7 +85,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { SnapshotsPanel } from "./SnapshotsPanel";
+import { SnapshotInspectView } from "./SnapshotInspectView";
 import type { CanvasPortInfo, ComposerStateData, NodeBinding } from "./StudioDialog";
 
 export interface PendingComposerInsert {
@@ -116,7 +119,18 @@ export interface ComposeTabProps {
   initialSessionId?: string;
   selectedSessionId?: string;
   activeProject?: WorkflowProject | null;
-  snapshotRefreshTick?: number;
+  selectedSnapshot?: RunSnapshotItem | null;
+  snapshotUnlockSeed?: boolean;
+  snapshotActionBusy?: boolean;
+  previewReplayBusy?: boolean;
+  onRunPreviewReplay?: () => void;
+  onToggleSnapshotUnlockSeed?: (nextUnlock: boolean) => void;
+  onExitSnapshotFix?: () => void;
+  onToggleSelectedSnapshotPin?: () => Promise<void> | void;
+  onApplySelectedSnapshot?: () => Promise<void> | void;
+  onForkSelectedSnapshot?: () => Promise<void> | void;
+  onDeleteSelectedSnapshot?: () => Promise<void> | void;
+  onPinSelectedSnapshotEcho?: (mediaIdx: number) => Promise<void> | void;
   onActiveSessionChange?: (sessionId: string) => void;
   onSessionsChanged?: () => void;
   onSelectExternalSession?: (session: ChatSession) => void;
@@ -183,10 +197,20 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   initialSessionId,
   selectedSessionId,
   activeProject,
-  snapshotRefreshTick = 0,
+  selectedSnapshot = null,
+  snapshotUnlockSeed = false,
+  snapshotActionBusy = false,
+  previewReplayBusy = false,
+  onRunPreviewReplay,
+  onToggleSnapshotUnlockSeed,
+  onExitSnapshotFix,
+  onToggleSelectedSnapshotPin,
+  onApplySelectedSnapshot,
+  onForkSelectedSnapshot,
+  onDeleteSelectedSnapshot,
+  onPinSelectedSnapshotEcho,
   onActiveSessionChange,
   onSessionsChanged,
-  onSelectExternalSession,
 }) => {
   const profiles = config?.llm?.profiles;
   const taggerRoles = config?.tagger?.roles;
@@ -232,10 +256,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const [deletingSession, setDeletingSession] = React.useState(false);
   const [saveLibOpen, setSaveLibOpen] = React.useState(false);
   const [saveLibTitle, setSaveLibTitle] = React.useState("");
-  const [rightPaneTab, setRightPaneTab] = React.useState<"outputs" | "snapshots">("outputs");
-  const [previewSnapshot, setPreviewSnapshot] = React.useState<RunSnapshotItem | null>(null);
-  const [runSnapshots, setRunSnapshots] = React.useState<RunSnapshotItem[]>([]);
-  const [snapshotsLoading, setSnapshotsLoading] = React.useState(false);
 
   const composeLayout = useDefaultLayout({
     id: "xcn-compose-split-v1",
@@ -271,44 +291,12 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
 
   const lastLoadedExternalTickRef = React.useRef<number>(0);
 
-  const refreshSnapshots = React.useCallback(async (sidOverride?: string) => {
-    const targetSid = (sidOverride ?? activeSidRef.current).trim();
-    if (!targetSid) {
-      setPreviewSnapshot(null);
-      setRunSnapshots([]);
-      return;
-    }
-    setSnapshotsLoading(true);
-    try {
-      const res = await xcnApi.listSessionRunSnapshots(targetSid, 30);
-      if (activeSidRef.current === targetSid) {
-        setPreviewSnapshot(res.preview_snapshot ?? null);
-        setRunSnapshots(res.items || []);
-      }
-    } catch {
-      // ignore offline errors
-    } finally {
-      setSnapshotsLoading(false);
-    }
-  }, []);
-
   React.useEffect(() => {
     setOutputUndoStack([]);
     if (activeSid) {
       onActiveSessionChange?.(activeSid);
-      void refreshSnapshots(activeSid);
-    } else {
-      setPreviewSnapshot(null);
-      setRunSnapshots([]);
     }
-  }, [activeSid, onActiveSessionChange, refreshSnapshots]);
-
-  React.useEffect(() => {
-    if (!active || !activeSid) return;
-    if (snapshotRefreshTick > 0) {
-      void refreshSnapshots(activeSid);
-    }
-  }, [active, activeSid, snapshotRefreshTick, refreshSnapshots]);
+  }, [activeSid, onActiveSessionChange]);
 
   React.useEffect(() => {
     const ev = externalSessionEvent;
@@ -503,7 +491,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             setActiveTurns([]);
             setSessionImages([]);
             setAssembled(null);
-            setRunSnapshots([]);
           }
           return null;
         }
@@ -1480,7 +1467,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         setActiveTurns([]);
         setSessionImages([]);
         setAssembled(null);
-        setRunSnapshots([]);
       }
       return;
     }
@@ -1583,7 +1569,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         setActiveTurns([]);
         setSessionImages([]);
         setAssembled(null);
-        setRunSnapshots([]);
       }
       onSessionsChanged?.();
       if (typeof window !== "undefined") {
@@ -1738,10 +1723,46 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   }, [sessionOptions]);
 
   const canDeleteCurrentSession = Boolean(activeSid);
-  const runningSnapCount = React.useMemo(
-    () => runSnapshots.filter((s) => s.status === "running").length,
-    [runSnapshots]
-  );
+  const fixedResolvedOutputs = React.useMemo<ResolvedOutput[] | undefined>(() => {
+    if (!selectedSnapshot || !Array.isArray(selectedSnapshot.outputs) || selectedSnapshot.outputs.length === 0) {
+      return undefined;
+    }
+    return selectedSnapshot.outputs
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+      .map((o, idx) => {
+        const kind = String(o.kind || "string").toLowerCase();
+        if (kind === "image") {
+          const isMissing = Boolean(o.missing);
+          const name = String(o.name || `image_${idx + 1}`);
+          return {
+            id: String(o.id || `out_img_${idx}`),
+            name,
+            kind: "image" as const,
+            source: (String(o.source || "unbound") as "attachment" | "wired" | "unbound"),
+            filename: String(o.filename || ""),
+            image_name: String(o.image_name || ""),
+            url: String(o.url || ""),
+            exists: !isMissing,
+            missing: isMissing,
+            label: String(o.label || o.image_name || name),
+            width: typeof o.width === "number" ? o.width : null,
+            height: typeof o.height === "number" ? o.height : null,
+          };
+        }
+        const val = String(o.value || "");
+        const name = String(o.name || (idx === 0 ? "prompt" : `text_${idx + 1}`));
+        return {
+          id: String(o.id || `out_${idx}`),
+          name,
+          kind: "string" as const,
+          items: [],
+          value: val,
+          raw_value: String(o.raw_value ?? val),
+          mode: String(o.mode || "snapshot"),
+          label: String(o.label || name),
+        };
+      });
+  }, [selectedSnapshot]);
 
   const finalAssembledText = React.useMemo(() => {
     const resolvedTarget = assembled?.outputs?.find(
@@ -1899,6 +1920,22 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {onRunPreviewReplay && activeSid && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={previewReplayBusy}
+                onClick={() => onRunPreviewReplay()}
+                title="脱离运行队列直接试抽重放（结果存入唯一临时试抽，不改写静态会话）"
+              >
+                {previewReplayBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />
+                ) : (
+                  <Dices className="h-3.5 w-3.5 text-warning" />
+                )}
+                试抽
+              </Button>
+            )}
             <Button
               size="sm"
               variant="outline"
@@ -1924,6 +1961,25 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           </div>
         </div>
 
+        {selectedSnapshot ? (
+          <SnapshotInspectView
+            snapshot={selectedSnapshot}
+            unlockSeed={snapshotUnlockSeed}
+            busy={snapshotActionBusy}
+            onToggleUnlockSeed={(nextUnlock) => onToggleSnapshotUnlockSeed?.(nextUnlock)}
+            onExitToLive={() => onExitSnapshotFix?.()}
+            onTogglePin={onToggleSelectedSnapshotPin}
+            onApplyToSession={() => onApplySelectedSnapshot?.()}
+            onForkSession={() => onForkSelectedSnapshot?.()}
+            onDeleteOrClear={() => onDeleteSelectedSnapshot?.()}
+            onPinEchoMedia={onPinSelectedSnapshotEcho}
+            onRerunPreview={
+              selectedSnapshot.is_preview || selectedSnapshot.status === "preview"
+                ? onRunPreviewReplay
+                : undefined
+            }
+          />
+        ) : (
         <AssistantRuntimeProvider runtime={runtime}>
           <ChatTimeline
             messages={activeMessages}
@@ -1995,85 +2051,35 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             portalContainer={portalContainer}
           />
         </AssistantRuntimeProvider>
+        )}
         </ResizablePanel>
 
         <ResizableHandle withHandle />
 
-        {/* Right Resizable Pane: Output Patchbay | Session Run Snapshots */}
+        {/* Right Resizable Pane: Dedicated Output Patchbay */}
         <ResizablePanel id="compose-right" defaultSize="36%" minSize="22%" className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden pl-1">
-          <div className="flex shrink-0 items-center justify-between gap-1 rounded-xl border border-border bg-card p-1">
-            <button
-              type="button"
-              onClick={() => setRightPaneTab("outputs")}
-              className={
-                rightPaneTab === "outputs"
-                  ? "flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-background px-2.5 py-1.5 text-xs font-medium text-foreground ring-1 ring-border transition-colors"
-                  : "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
-              }
-            >
-              <Layers className="h-3.5 w-3.5" />
-              输出端口
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRightPaneTab("snapshots");
-                void refreshSnapshots();
-              }}
-              className={
-                rightPaneTab === "snapshots"
-                  ? "flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-background px-2.5 py-1.5 text-xs font-medium text-foreground ring-1 ring-border transition-colors"
-                  : "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
-              }
-            >
-              {runningSnapCount > 0 ? (
-                <span className="h-2 w-2 animate-pulse rounded-full bg-primary" />
-              ) : previewSnapshot ? (
-                <span className="h-2 w-2 rounded-full bg-warning" title="有临时试抽快照" />
-              ) : (
-                <History className="h-3.5 w-3.5" />
-              )}
-              运行快照
-              {runSnapshots.length > 0 && (
-                <span className="rounded bg-muted px-1 py-0 text-[10px] font-mono tabular-nums">
-                  {runSnapshots.length}
+          {selectedSnapshot && (
+            <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/8 px-2.5 py-1.5 text-[11px]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-foreground">
+                {snapshotUnlockSeed ? (
+                  <Unlock className="h-3 w-3 shrink-0 text-warning" />
+                ) : (
+                  <Lock className="h-3 w-3 shrink-0 text-primary" />
+                )}
+                <span className="truncate">
+                  输出已锁定自{selectedSnapshot.is_preview ? "临时试抽" : `快照 #${selectedSnapshot.id}`}
                 </span>
-              )}
-            </button>
-          </div>
-
-          {rightPaneTab === "snapshots" ? (
-            <div className="min-h-0 flex-1 overflow-hidden">
-              <SnapshotsPanel
-                sessionId={activeSid}
-                previewSnapshot={previewSnapshot}
-                snapshots={runSnapshots}
-                loading={snapshotsLoading}
-                portalContainer={portalContainer}
-                onRefresh={() => refreshSnapshots()}
-                onPreviewSnapshotChange={setPreviewSnapshot}
-                onSessionUpdated={async () => {
-                  if (activeSid) {
-                    await loadSession(activeSid);
-                    onSessionsChanged?.();
-                  }
-                }}
-                onForkedSession={(forked) => {
-                  onSessionsChanged?.();
-                  if (onSelectExternalSession) {
-                    onSelectExternalSession(forked);
-                  } else {
-                    void handleSwitchSession(forked.id);
-                  }
-                }}
-              />
+              </span>
+              <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                {snapshotUnlockSeed ? "种子已解锁" : `seed ${selectedSnapshot.seed}`}
+              </span>
             </div>
-          ) : (
-            <>
-              <OutputPatchbay
+          )}
+
+          <OutputPatchbay
           layout="panel"
           outputs={sessionOutputs}
-          resolvedOutputs={assembled?.outputs}
+          resolvedOutputs={fixedResolvedOutputs ?? assembled?.outputs}
           activeOutputId={activeOutputId}
           onSelectOutput={setActiveOutputId}
           onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}
@@ -2200,11 +2206,9 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 </Button>
               </div>
             </PopoverContent>
-          </Popover>
+            </Popover>
           </div>
         </div>
-            </>
-          )}
         </ResizablePanel>
       </ResizablePanelGroup>
 

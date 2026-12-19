@@ -524,6 +524,8 @@ export interface ChatSession {
     default_fallback_policy?: "fail_fast" | "fallback_to_cache";
     max_images?: number;
     privacy_mode?: SnapshotMode;
+    active_snapshot_id?: number | "preview" | null;
+    snapshot_unlock_seed?: boolean;
   };
   privacy_mode?: SnapshotMode;
   created_at: number;
@@ -532,6 +534,7 @@ export interface ChatSession {
   message_count?: number;
   snapshot_count?: number;
   running_snapshot_count?: number;
+  has_preview_snapshot?: boolean;
 }
 
 export interface ChatActor {
@@ -846,6 +849,8 @@ export interface RunSnapshotItem {
   session_title?: string;
   seed: number;
   trigger_source: string;
+  source_snapshot_id?: number | "preview" | null;
+  seed_unlocked?: boolean;
   replayed_seqs: number[];
   replayed_messages?: SnapshotReplayedMessage[];
   outputs: Array<Record<string, unknown>>;

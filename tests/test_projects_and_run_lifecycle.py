@@ -549,3 +549,179 @@ def test_studio_preview_replay_single_overwriteable_snapshot(tmp_path: Path, mon
             assert db.get_preview_snapshot(sid) is None
 
     asyncio.run(_run())
+
+
+def test_snapshot_fix_mode_and_separate_seed_unlock(tmp_path: Path, monkeypatch):
+    cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    wf_file = wf_dir / "fix-mode.json"
+    wf_file.write_text('{"nodes": []}', encoding="utf-8")
+    (cfg_mgr.wildcards_dir / "color.txt").write_text("crimson\nazure\nemerald\ngold\n", encoding="utf-8")
+
+    proj = db.create_project(workflow_key="fix-mode.json", name="快照复现项目")
+    sess = db.create_session(title="复现测试会话", project_id=proj["id"])
+    sid = sess["id"]
+    msg = db.add_message(
+        session_id=sid,
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="1girl, __color__ dress, seed={{ seed }}",
+        rendered_text="STATIC_BASE",
+        text="STATIC_BASE",
+        locked=False,
+        pin_immediately=True,
+        meta={"engine": "direct", "replayable": True},
+    )
+
+    _app, _srv, lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_database", lambda: db)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_pipeline", lambda: pipe)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_config_manager", lambda: cfg_mgr)
+
+    node = XCN_EveryPrompt(pipeline=pipe)
+    cstate = json.dumps({"session_id": sid, "project_id": proj["id"]}, ensure_ascii=False)
+    prompt_graph = {
+        "1": {
+            "class_type": "XCN_EveryPrompt",
+            "inputs": {"composer_state": cstate, "seed": 101},
+        }
+    }
+
+    # 1. Initial live run -> creates formal snapshot #1 with seed=101
+    lc.on_execution_start("run-live-1", prompt_graph=prompt_graph, pipeline=pipe)
+    res1 = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=101,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    lc.on_execution_end("run-live-1", status="completed", pipeline=pipe)
+    prompt_1, out_sid_1, out_seed_1 = res1["result"]
+    assert out_sid_1 == sid
+    assert out_seed_1 == 101
+    assert "seed=" in prompt_1 and "dress" in prompt_1
+    assert db.get_message(msg["id"])["text"] == "STATIC_BASE"
+
+    snaps = db.list_run_snapshots(sid)
+    assert len(snaps) == 1
+    snap1 = snaps[0]
+
+    # 2. Select snapshot #1 in Fix Mode (seed LOCKED) via session.replay_config
+    db.update_session(sid, {"replay_config": {"active_snapshot_id": snap1["id"], "snapshot_unlock_seed": False}})
+
+    # IS_CHANGED must stay constant even when node seed changes -> ComfyUI cache hit!
+    sig_seed_a = XCN_EveryPrompt.IS_CHANGED(
+        prompt="", engine="direct", llm_task="auto", queue_mode="frozen",
+        seed=555, auto_archive=False, composer_state=cstate, _xcn_prompt_graph=prompt_graph, _xcn_unique_id="1"
+    )
+    sig_seed_b = XCN_EveryPrompt.IS_CHANGED(
+        prompt="", engine="direct", llm_task="auto", queue_mode="frozen",
+        seed=777, auto_archive=False, composer_state=cstate, _xcn_prompt_graph=prompt_graph, _xcn_unique_id="1"
+    )
+    assert sig_seed_a == sig_seed_b
+
+    # check_lazy_status skips upstream image/external evaluation in Fix Mode
+    assert node.check_lazy_status(
+        prompt="", engine="direct", llm_task="auto", queue_mode="frozen",
+        seed=777, auto_archive=False, composer_state=cstate, image=None, external_text=None
+    ) == []
+
+    # Executing in Fix Mode (seed locked) returns exact frozen prompt_1 AND locked seed=101,
+    # while creating a NEW run snapshot #2 without overwriting snap1!
+    lc.on_execution_start("run-fix-locked", prompt_graph=prompt_graph, pipeline=pipe)
+    res2 = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=777,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    lc.on_execution_end("run-fix-locked", status="completed", pipeline=pipe)
+    prompt_2, _sid2, out_seed_2 = res2["result"]
+    assert prompt_2 == prompt_1
+    assert out_seed_2 == 101
+
+    snaps_after_2 = db.list_run_snapshots(sid)
+    assert len(snaps_after_2) == 2
+    snap2 = next(s for s in snaps_after_2 if s["id"] != snap1["id"])
+    assert snap2["trigger_source"] == "snapshot_fix"
+    assert snap2["source_snapshot_id"] == snap1["id"]
+    assert snap2["seed_unlocked"] is False
+    assert snap2["seed"] == 101
+
+    # 3. Unlock seed ONLY (same frozen prompt_1, NEW seed=888!)
+    db.update_session(sid, {"replay_config": {"active_snapshot_id": snap1["id"], "snapshot_unlock_seed": True}})
+    sig_u1 = XCN_EveryPrompt.IS_CHANGED(
+        prompt="", engine="direct", llm_task="auto", queue_mode="frozen",
+        seed=888, auto_archive=False, composer_state=cstate, _xcn_prompt_graph=prompt_graph, _xcn_unique_id="1"
+    )
+    sig_u2 = XCN_EveryPrompt.IS_CHANGED(
+        prompt="", engine="direct", llm_task="auto", queue_mode="frozen",
+        seed=999, auto_archive=False, composer_state=cstate, _xcn_prompt_graph=prompt_graph, _xcn_unique_id="1"
+    )
+    assert sig_u1 != sig_u2
+
+    lc.on_execution_start("run-fix-unlocked", prompt_graph=prompt_graph, pipeline=pipe)
+    res3 = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=888,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    lc.on_execution_end("run-fix-unlocked", status="completed", pipeline=pipe)
+    prompt_3, _sid3, out_seed_3 = res3["result"]
+    assert prompt_3 == prompt_1  # exact frozen prompt from snap1, NOT re-rolled!
+    assert out_seed_3 == 888     # unlocked seed!
+
+    snaps_after_3 = db.list_run_snapshots(sid)
+    assert len(snaps_after_3) == 3
+    snap3 = next(s for s in snaps_after_3 if s["id"] not in (snap1["id"], snap2["id"]))
+    assert snap3["source_snapshot_id"] == snap1["id"]
+    assert snap3["seed_unlocked"] is True
+    assert snap3["seed"] == 888
+
+    # 4. Fixing to ephemeral "preview" snapshot works and clearing preview resets replay_config cleanly
+    preview_snap = db.upsert_preview_snapshot(
+        session_id=sid,
+        seed=4242,
+        outputs=[{"id": "out_prompt", "name": "prompt", "kind": "string", "value": "PREVIEW_FROZEN_PROMPT"}],
+    )
+    assert preview_snap["seed"] == 4242
+    db.update_session(sid, {"replay_config": {"active_snapshot_id": "preview", "snapshot_unlock_seed": False}})
+    res4 = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=1234,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    assert res4["result"][0] == "PREVIEW_FROZEN_PROMPT"
+    assert res4["result"][2] == 4242
+
+    assert db.clear_preview_snapshot(sid) is True
+    sess_after_clear = db.get_session(sid)
+    assert sess_after_clear is not None
+    assert "active_snapshot_id" not in (sess_after_clear.get("replay_config") or {})
+
+    # 5. Deleting a currently selected snapshot auto-resets replay_config back to live mode
+    db.update_session(sid, {"replay_config": {"active_snapshot_id": snap2["id"], "snapshot_unlock_seed": True}})
+    assert db.delete_run_snapshot(snap2["id"]) is True
+    sess_after_del = db.get_session(sid)
+    assert "active_snapshot_id" not in ((sess_after_del or {}).get("replay_config") or {})
