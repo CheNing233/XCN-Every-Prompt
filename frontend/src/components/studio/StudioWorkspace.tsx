@@ -9,8 +9,8 @@ import {
   Link2,
   Loader2,
   MessageSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
+  PanelLeft,
+  PanelRight,
   Play,
   Puzzle,
   RotateCw,
@@ -40,12 +40,15 @@ import {
 import {
   cancelComfyQueueItems,
   clearComfyPendingQueue,
+  computeNextSeedAfterRun,
   connectComfyWebSocket,
   deleteComfyHistoryItems,
   fetchComfyHistory,
   fetchComfyQueue,
+  generateRandomSeed,
   inspectApiPrompt,
   interruptComfyExecution,
+  normalizeSeedControlMode,
   submitComfyPrompt,
   type ComfyApiPrompt,
   type ComfyHistoryEntry,
@@ -53,6 +56,7 @@ import {
   type ComfyLiveProgress,
   type ComfyLoadedWorkflow,
   type ComfyQueueSnapshot,
+  type SeedControlMode,
 } from "@/lib/comfy-runtime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -230,6 +234,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const [projects, setProjects] = React.useState<WorkflowProject[]>([]);
   const [allSessions, setAllSessions] = React.useState<ChatSession[]>([]);
+  const allSessionsRef = React.useRef<ChatSession[]>(allSessions);
+  allSessionsRef.current = allSessions;
   const [projectsLoading, setProjectsLoading] = React.useState(false);
   const [activeProjectId, setActiveProjectId] = React.useState<string>(() =>
     String(binding?.getState().composer_state?.project_id || "")
@@ -237,33 +243,39 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const [sidebarOpen, setSidebarOpen] = React.useState<boolean>(() =>
     readBoolPref("xcn_project_sidebar_open", true)
   );
+  const [outputPaneOpen, setOutputPaneOpen] = React.useState<boolean>(() =>
+    readBoolPref("xcn_output_pane_open", true)
+  );
   const [snapshotRefreshTick, setSnapshotRefreshTick] = React.useState(0);
   const [snapshotsBySession, setSnapshotsBySession] = React.useState<
     Record<string, SessionSnapshotsBucket>
   >({});
-  const [previewReplayBusySessionId, setPreviewReplayBusySessionId] = React.useState<string | null>(
-    null
-  );
+  const inFlightSnapshotsRef = React.useRef<Set<string>>(new Set());
   const [snapshotActionBusy, setSnapshotActionBusy] = React.useState(false);
 
-  const loadSessionSnapshots = React.useCallback(async (sid: string) => {
+  const loadSessionSnapshots = React.useCallback(async (sid: string, force = false) => {
     const clean = String(sid || "").trim();
     if (!clean) return;
-    setSnapshotsBySession((prev) => ({
-      ...prev,
-      [clean]: {
-        preview: prev[clean]?.preview ?? null,
-        items: prev[clean]?.items ?? [],
-        loaded: prev[clean]?.loaded ?? false,
-        loading: true,
-      },
-    }));
+    if (!force && inFlightSnapshotsRef.current.has(clean)) return;
+    inFlightSnapshotsRef.current.add(clean);
+    setSnapshotsBySession((prev) => {
+      const existing = prev[clean];
+      // Avoid flashing spinner during silent background refreshes once already loaded
+      if (existing?.loaded) return prev;
+      return {
+        ...prev,
+        [clean]: {
+          items: existing?.items ?? [],
+          loaded: false,
+          loading: true,
+        },
+      };
+    });
     try {
       const res = await xcnApi.listSessionRunSnapshots(clean, 40);
       setSnapshotsBySession((prev) => ({
         ...prev,
         [clean]: {
-          preview: res.preview_snapshot ?? null,
           items: res.items || [],
           loaded: true,
           loading: false,
@@ -273,14 +285,49 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       setSnapshotsBySession((prev) => ({
         ...prev,
         [clean]: {
-          preview: prev[clean]?.preview ?? null,
           items: prev[clean]?.items ?? [],
           loaded: prev[clean]?.loaded ?? false,
           loading: false,
         },
       }));
+    } finally {
+      inFlightSnapshotsRef.current.delete(clean);
     }
   }, []);
+
+  // Align activeSessionId, activeProjectId & seed widgets with bound node whenever Studio dialog reopens or updates
+  React.useEffect(() => {
+    if (mode !== "dialog" || !isOpen || !binding) return;
+    const st = binding.getState();
+    const boundSid = String(st.composer_state?.session_id || "").trim();
+    if (boundSid && boundSid !== activeSessionIdRef.current) {
+      setActiveSessionId(boundSid);
+    }
+    const boundPid = String(st.composer_state?.project_id || "").trim();
+    if (boundPid) {
+      setActiveProjectId(boundPid);
+    }
+    if (typeof st.seed === "number" && Number.isFinite(st.seed)) {
+      setSeed(Math.max(0, Math.floor(st.seed)));
+    }
+    if (st.control_after_generate) {
+      setSeedControl(normalizeSeedControlMode(st.control_after_generate));
+    }
+    const unsub = binding.subscribeState?.(() => {
+      const next = binding.getState();
+      if (typeof next.seed === "number" && Number.isFinite(next.seed)) {
+        setSeed((prev) => {
+          const clean = Math.max(0, Math.floor(next.seed));
+          return prev === clean ? prev : clean;
+        });
+      }
+      if (next.control_after_generate) {
+        const cleanCtrl = normalizeSeedControlMode(next.control_after_generate);
+        setSeedControl((prev) => (prev === cleanCtrl ? prev : cleanCtrl));
+      }
+    });
+    return () => unsub?.();
+  }, [mode, isOpen, openSeq, binding]);
 
   React.useEffect(() => {
     if (!isOpen || !activeSessionId) return;
@@ -292,9 +339,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     [allSessions, activeSessionId]
   );
 
-  const activeSnapshotRef: number | "preview" | null = React.useMemo(() => {
+  const activeSnapshotRef: number | null = React.useMemo(() => {
     const raw = activeSessionRecord?.replay_config?.active_snapshot_id;
-    if (raw === "preview") return "preview";
     if (typeof raw === "number" && raw > 0) return raw;
     return null;
   }, [activeSessionRecord]);
@@ -307,7 +353,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     if (!activeSessionId || activeSnapshotRef === null) return null;
     const bucket = snapshotsBySession[activeSessionId];
     if (!bucket) return null;
-    if (activeSnapshotRef === "preview") return bucket.preview || null;
     return bucket.items.find((s) => s.id === activeSnapshotRef) || null;
   }, [activeSessionId, activeSnapshotRef, snapshotsBySession]);
 
@@ -363,7 +408,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     (nextSid: string) => {
       const clean = String(nextSid || "").trim();
       setActiveSessionId(clean);
-      const matched = allSessions.find((s) => s.id === clean);
+      const matched = allSessionsRef.current.find((s) => s.id === clean);
       if (matched?.project_id) {
         setActiveProjectId(matched.project_id);
       }
@@ -381,13 +426,21 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
       }
     },
-    [allSessions, mode]
+    [mode]
   );
 
   const handleToggleSidebar = React.useCallback(() => {
     setSidebarOpen((prev) => {
       const next = !prev;
       writeBoolPref("xcn_project_sidebar_open", next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleOutputPane = React.useCallback(() => {
+    setOutputPaneOpen((prev) => {
+      const next = !prev;
+      writeBoolPref("xcn_output_pane_open", next);
       return next;
     });
   }, []);
@@ -408,9 +461,38 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const userClearedWorkflowRef = React.useRef(false);
   const canvasBridgeRef = React.useRef<CanvasBridgeClient | null>(null);
   const [bindSession, setBindSession] = React.useState(() => readBoolPref("xcn_bind_session", true));
-  const [randomizeSeed, setRandomizeSeed] = React.useState(() =>
-    readBoolPref("xcn_randomize_seed", true)
-  );
+  const [seed, setSeed] = React.useState<number>(() => {
+    const boundSeed = binding?.getState().seed;
+    if (typeof boundSeed === "number" && Number.isFinite(boundSeed)) {
+      return Math.max(0, Math.floor(boundSeed));
+    }
+    try {
+      const saved = window.localStorage.getItem("xcn_seed");
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+      }
+    } catch {
+      // ignore
+    }
+    return generateRandomSeed();
+  });
+  const seedRef = React.useRef<number>(seed);
+  seedRef.current = seed;
+
+  const [seedControl, setSeedControl] = React.useState<SeedControlMode>(() => {
+    const boundCtrl = binding?.getState().control_after_generate;
+    if (boundCtrl) return normalizeSeedControlMode(boundCtrl);
+    try {
+      const saved = window.localStorage.getItem("xcn_seed_control");
+      if (saved) return normalizeSeedControlMode(saved);
+    } catch {
+      // ignore
+    }
+    return "randomize";
+  });
+  const seedControlRef = React.useRef<SeedControlMode>(seedControl);
+  seedControlRef.current = seedControl;
 
   const activeCanvasTab = React.useMemo<CanvasTabInfo | null>(() => {
     if (canvasTabs.length === 0) return null;
@@ -471,7 +553,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const updateSessionSnapshotFix = React.useCallback(
     async (
       sid: string,
-      snapRef: number | "preview" | null,
+      snapRef: number | null,
       unlockSeed: boolean
     ) => {
       const cleanSid = String(sid || "").trim();
@@ -493,7 +575,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         })
       );
 
-      if (binding && binding.getState().composer_state?.session_id === cleanSid) {
+      const syncBindingSnapFix = () => {
+        if (!binding || binding.getState().composer_state?.session_id !== cleanSid) return;
         const curCstate = { ...(binding.getState().composer_state || {}) };
         if (snapRef === null) {
           delete curCstate.active_snapshot_id;
@@ -504,7 +587,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
         binding.setState({ composer_state: curCstate });
         void binding.syncUI?.();
-      }
+      };
+      syncBindingSnapFix();
 
       try {
         await xcnApi.updateSession(cleanSid, {
@@ -513,6 +597,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             snapshot_unlock_seed: effUnlock,
           },
         });
+        syncBindingSnapFix();
       } catch (err) {
         showToast(err instanceof Error ? err.message : "切换快照复现状态失败", true);
         void refreshProjectsAndSessions();
@@ -525,54 +610,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     if (!activeSessionId || activeSnapshotRef === null) return;
     const bucket = snapshotsBySession[activeSessionId];
     if (!bucket || !bucket.loaded || bucket.loading) return;
-    const exists =
-      activeSnapshotRef === "preview"
-        ? Boolean(bucket.preview)
-        : bucket.items.some((s) => s.id === activeSnapshotRef);
+    const exists = bucket.items.some((s) => s.id === activeSnapshotRef);
     if (!exists) {
       void updateSessionSnapshotFix(activeSessionId, null, false);
     }
   }, [activeSessionId, activeSnapshotRef, snapshotsBySession, updateSessionSnapshotFix]);
-
-  const handleRunPreviewReplay = React.useCallback(
-    async (sess: ChatSession) => {
-      if (previewReplayBusySessionId) return;
-      setPreviewReplayBusySessionId(sess.id);
-      try {
-        const freshSeed = Math.floor(Math.random() * 2147483647) + 1;
-        const res = await xcnApi.replaySessionPreview(sess.id, { seed: freshSeed });
-        const snap = res.preview_snapshot || null;
-        if (snap) {
-          setSnapshotsBySession((prev) => ({
-            ...prev,
-            [sess.id]: {
-              preview: snap,
-              items: prev[sess.id]?.items ?? [],
-              loaded: true,
-              loading: false,
-            },
-          }));
-          if (sess.project_id) setActiveProjectId(sess.project_id);
-          handleActiveSessionChange(sess.id);
-          switchTab("compose");
-          await updateSessionSnapshotFix(sess.id, "preview", false);
-          void refreshProjectsAndSessions();
-          showToast(`试抽完成（seed ${snap.seed} · 已进入复现视图，再抽覆盖）`);
-        }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "试抽重放失败", true);
-      } finally {
-        setPreviewReplayBusySessionId(null);
-      }
-    },
-    [
-      previewReplayBusySessionId,
-      handleActiveSessionChange,
-      switchTab,
-      updateSessionSnapshotFix,
-      refreshProjectsAndSessions,
-    ]
-  );
 
   const handleToggleSnapshotPin = React.useCallback(
     async (snap: RunSnapshotItem) => {
@@ -611,26 +653,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     [activeSessionId, activeSnapshotRef, updateSessionSnapshotFix, loadSessionSnapshots, refreshProjectsAndSessions]
   );
 
-  const handleClearPreviewSnapshot = React.useCallback(
-    async (sid: string) => {
-      setSnapshotActionBusy(true);
-      try {
-        await xcnApi.clearPreviewSnapshot(sid);
-        if (sid === activeSessionId && activeSnapshotRef === "preview") {
-          await updateSessionSnapshotFix(sid, null, false);
-        }
-        await loadSessionSnapshots(sid);
-        void refreshProjectsAndSessions();
-        showToast("已清除临时试抽快照");
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "清除失败", true);
-      } finally {
-        setSnapshotActionBusy(false);
-      }
-    },
-    [activeSessionId, activeSnapshotRef, updateSessionSnapshotFix, loadSessionSnapshots, refreshProjectsAndSessions]
-  );
-
   const handlePruneUnpinnedSnapshots = React.useCallback(
     async (sid: string) => {
       setSnapshotActionBusy(true);
@@ -652,21 +674,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     async (snap: RunSnapshotItem) => {
       setSnapshotActionBusy(true);
       try {
-        if (snap.is_preview || snap.status === "preview") {
-          const res = await xcnApi.applyPreviewSnapshotToSession(snap.session_id);
-          showToast(
-            res.updated_seqs.length > 0
-              ? `已将临时试抽写回静态会话（更新 ${res.updated_seqs.length} 步）`
-              : "已将临时试抽写回静态会话"
-          );
-        } else {
-          const res = await xcnApi.applyRunSnapshotToSession(snap.id);
-          showToast(
-            res.updated_seqs.length > 0
-              ? `已将快照 #${snap.id} 写回静态会话（更新 ${res.updated_seqs.length} 步）`
-              : `已将快照 #${snap.id} 写回静态会话`
-          );
-        }
+        const res = await xcnApi.applyRunSnapshotToSession(snap.id);
+        showToast(
+          res.updated_seqs.length > 0
+            ? `已将快照 #${snap.id} 写回静态会话（更新 ${res.updated_seqs.length} 步）`
+            : `已将快照 #${snap.id} 写回静态会话`
+        );
         await updateSessionSnapshotFix(snap.session_id, null, false);
         setExternalSessionEvent((prev) => ({
           tick: (prev?.tick || 0) + 1,
@@ -687,10 +700,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     async (snap: RunSnapshotItem) => {
       setSnapshotActionBusy(true);
       try {
-        const res =
-          snap.is_preview || snap.status === "preview"
-            ? await xcnApi.forkSession(snap.session_id, { from_preview_snapshot: true })
-            : await xcnApi.forkSession(snap.session_id, { from_snapshot_id: snap.id });
+        const res = await xcnApi.forkSession(snap.session_id, { from_snapshot_id: snap.id });
         showToast(`已分叉新会话「${res.session.title}」`);
         await refreshProjectsAndSessions();
         if (res.session.project_id) setActiveProjectId(res.session.project_id);
@@ -824,6 +834,17 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     void refreshProjectsAndSessions();
   }, [isOpen, openSeq, refreshMeta, refreshComfyRuntime, refreshProjectsAndSessions]);
 
+  const lastRealtimeEventRef = React.useRef<{ key: string; ts: number }>({ key: "", ts: 0 });
+  const isDuplicateRealtimeEvent = React.useCallback((key: string, windowMs = 200) => {
+    const now = Date.now();
+    const prev = lastRealtimeEventRef.current;
+    if (prev.key === key && now - prev.ts < windowMs) {
+      return true;
+    }
+    lastRealtimeEventRef.current = { key, ts: now };
+    return false;
+  }, []);
+
   // Live SSE listener for Echo / MCP / external session updates
   React.useEffect(() => {
     if (!isOpen || typeof EventSource === "undefined") return;
@@ -836,6 +857,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           const sid = String(data.session_id || "").trim();
           const reason = String(data.reason || "").trim();
           const nextSessionId = String(data.next_session_id || "").trim() || undefined;
+          if (isDuplicateRealtimeEvent(`session|${sid}|${reason}`)) return;
           if (reason === "delete_session" || !sid || sid === activeSessionIdRef.current) {
             setExternalSessionEvent((prev) => ({
               tick: (prev?.tick || 0) + 1,
@@ -860,18 +882,24 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       );
       es.addEventListener("session_updated", (ev) => onSessionUpdated((ev as MessageEvent).data));
       es.addEventListener("xcn.projects_updated", () => {
+        if (isDuplicateRealtimeEvent("projects")) return;
         void refreshProjectsAndSessions();
       });
       es.addEventListener("xcn.snapshot_updated", (ev) => {
-        setSnapshotRefreshTick((t) => t + 1);
+        let evSid = "";
+        let evReason = "";
         try {
           const parsed = JSON.parse((ev as MessageEvent).data || "{}") as Record<string, unknown>;
-          const evSid = String(parsed.session_id || "").trim();
-          if (evSid) {
-            void loadSessionSnapshots(evSid);
-          }
+          evSid = String(parsed.session_id || "").trim();
+          evReason = String(parsed.reason || "").trim();
         } catch {
           // ignore
+        }
+        if (isDuplicateRealtimeEvent(`snapshot|${evSid}|${evReason}`)) return;
+        if (evSid) {
+          void loadSessionSnapshots(evSid, true);
+        } else {
+          setSnapshotRefreshTick((t) => t + 1);
         }
         void refreshProjectsAndSessions();
       });
@@ -885,7 +913,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         // ignore
       }
     };
-  }, [isOpen, refreshProjectsAndSessions]);
+  }, [isOpen, refreshProjectsAndSessions, loadSessionSnapshots, isDuplicateRealtimeEvent]);
 
   // Live ComfyUI WebSocket for queue / node progress / completion
   React.useEffect(() => {
@@ -944,6 +972,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         const sid = String(data.session_id || "").trim();
         const reason = String(data.reason || "").trim();
         const nextSessionId = String(data.next_session_id || "").trim() || undefined;
+        if (isDuplicateRealtimeEvent(`session|${sid}|${reason}`)) return;
         if (reason === "delete_session" || !sid || sid === activeSessionIdRef.current) {
           setExternalSessionEvent((prev) => ({
             tick: (prev?.tick || 0) + 1,
@@ -955,10 +984,18 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         void refreshProjectsAndSessions();
       },
       onXcnProjectsUpdated: () => {
+        if (isDuplicateRealtimeEvent("projects")) return;
         void refreshProjectsAndSessions();
       },
-      onXcnSnapshotUpdated: () => {
-        setSnapshotRefreshTick((t) => t + 1);
+      onXcnSnapshotUpdated: (data) => {
+        const evSid = String(data?.session_id || "").trim();
+        const evReason = String(data?.reason || "").trim();
+        if (isDuplicateRealtimeEvent(`snapshot|${evSid}|${evReason}`)) return;
+        if (evSid) {
+          void loadSessionSnapshots(evSid, true);
+        } else {
+          setSnapshotRefreshTick((t) => t + 1);
+        }
         void refreshProjectsAndSessions();
       },
     });
@@ -969,7 +1006,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         comfyRefreshTimerRef.current = null;
       }
     };
-  }, [isOpen, scheduleComfyRefresh, refreshProjectsAndSessions]);
+  }, [isOpen, scheduleComfyRefresh, refreshProjectsAndSessions, loadSessionSnapshots, isDuplicateRealtimeEvent]);
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -1011,10 +1048,39 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     writeBoolPref("xcn_bind_session", v);
   }, []);
 
-  const handleRandomizeSeedChange = React.useCallback((v: boolean) => {
-    setRandomizeSeed(v);
-    writeBoolPref("xcn_randomize_seed", v);
-  }, []);
+  const handleSeedChange = React.useCallback(
+    (nextSeed: number) => {
+      const clean = Number.isFinite(nextSeed) ? Math.max(0, Math.floor(nextSeed)) : 0;
+      setSeed(clean);
+      seedRef.current = clean;
+      try {
+        window.localStorage.setItem("xcn_seed", String(clean));
+      } catch {
+        // ignore
+      }
+      if (binding?.setState) {
+        binding.setState({ seed: clean });
+      }
+    },
+    [binding]
+  );
+
+  const handleSeedControlChange = React.useCallback(
+    (nextMode: SeedControlMode) => {
+      const clean = normalizeSeedControlMode(nextMode);
+      setSeedControl(clean);
+      seedControlRef.current = clean;
+      try {
+        window.localStorage.setItem("xcn_seed_control", clean);
+      } catch {
+        // ignore
+      }
+      if (binding?.setState) {
+        binding.setState({ control_after_generate: clean });
+      }
+    },
+    [binding]
+  );
 
   const handleImportWorkflowFile = React.useCallback(async (file: File) => {
     try {
@@ -1093,7 +1159,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
         if (!targetPrompt && activeProject?.disconnected) {
           showToast(
-            `项目「${activeProject.name}」对应的工作流文件已失联，请先在左侧栏重绑工作流`,
+            `工作流「${activeProject.name}」对应的文件已失联，请先在左侧栏重绑工作流`,
             true
           );
           return;
@@ -1119,7 +1185,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             const inspected = inspectApiPrompt(pRes.project?.cached_api_prompt);
             if (inspected.valid && inspected.prompt) {
               targetPrompt = inspected.prompt;
-              runLabel = `项目缓存 · ${activeProject.name}`;
+              runLabel = `工作流缓存 · ${activeProject.name}`;
             }
           } catch {
             // fallback to loadedWorkflow below
@@ -1141,11 +1207,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           return;
         }
 
+        const runSeed = seedRef.current;
         const res = await submitComfyPrompt(targetPrompt, {
           clientId: COMFY_CLIENT_ID,
           sessionId: activeSessionIdRef.current || "default",
           bindSession,
-          randomizeSeed,
+          seed: runSeed,
+          syncUnwiredSeeds: true,
           snapshotFix:
             activeSnapshotRef !== null
               ? {
@@ -1156,12 +1224,19 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               : null,
           extraWorkflow,
         });
+        // Mirror ComfyUI native control_after_generate: execute ONCE on submit after using the displayed seed
+        if (!(activeSnapshotRef !== null && !activeSnapshotUnlockSeed)) {
+          const nextSeed = computeNextSeedAfterRun(runSeed, seedControlRef.current);
+          if (nextSeed !== runSeed) {
+            handleSeedChange(nextSeed);
+          }
+        }
         const fixHint =
           activeSnapshotRef !== null
             ? activeSnapshotUnlockSeed
-              ? ` · 固定${activeSnapshotRef === "preview" ? "临时试抽" : `快照 #${activeSnapshotRef}`}（换新种子）`
-              : ` · 复现${activeSnapshotRef === "preview" ? "临时试抽" : `快照 #${activeSnapshotRef}`}`
-            : "";
+              ? ` · 固定快照 #${activeSnapshotRef}（seed ${runSeed}）`
+              : ` · 复现快照 #${activeSnapshotRef}`
+            : ` · seed ${runSeed}`;
         showToast(
           `已提交运行${runLabel ? `（${runLabel}）` : ""}${fixHint} · #${res.number ?? res.prompt_id.slice(0, 8)}`
         );
@@ -1179,7 +1254,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       loadedWorkflow,
       comfySubmitting,
       bindSession,
-      randomizeSeed,
+      handleSeedChange,
       activeSnapshotRef,
       activeSnapshotUnlockSeed,
       selectedSnapshotObject,
@@ -1297,24 +1372,10 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button
-              size="icon"
-              variant="ghost"
-              onClick={handleToggleSidebar}
-              title={sidebarOpen ? "收起项目与会话栏" : "展开项目与会话栏"}
-              aria-label={sidebarOpen ? "收起项目与会话栏" : "展开项目与会话栏"}
-              className="h-6.5 w-6.5"
-            >
-              {sidebarOpen ? (
-                <PanelLeftClose className="h-3.5 w-3.5 text-muted-foreground" />
-              ) : (
-                <PanelLeftOpen className="h-3.5 w-3.5 text-muted-foreground" />
-              )}
-            </Button>
             <h1
               id="xcn-studio-title"
               className="text-xs font-semibold tracking-tight text-foreground"
-              title="XCN Every Prompt · 工作流项目 · 会话编排 · 运行快照"
+              title="XCN Every Prompt · 工作流 · 会话编排 · 运行快照"
             >
               提示词工作台
             </h1>
@@ -1447,15 +1508,15 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 onClick={() => void handleRunWorkflow()}
                 title={
                   activeProject?.disconnected
-                    ? `项目「${activeProject.name}」工作流已失联，请先重绑`
+                    ? `工作流「${activeProject.name}」文件已失联，请先重绑`
                     : activeSnapshotRef !== null
                     ? activeSnapshotUnlockSeed
-                      ? `固定使用${activeSnapshotRef === "preview" ? "临时试抽" : `快照 #${activeSnapshotRef}`}的提示词，解锁换新种子运行`
-                      : `原样复现${activeSnapshotRef === "preview" ? "临时试抽" : `快照 #${activeSnapshotRef}`}（提示词与种子均锁定）`
+                      ? `固定使用快照 #${activeSnapshotRef} 的提示词，以当前显示种子 (${seed}) 运行`
+                      : `原样复现快照 #${activeSnapshotRef}（提示词与种子均锁定）`
                     : usingLiveCanvas && activeCanvasTab
                     ? `直接运行激活画布：${activeCanvasTab.workflowName}`
                     : activeProject?.has_cached_api_prompt
-                    ? `使用项目缓存运行：${activeProject.name}`
+                    ? `使用工作流缓存运行：${activeProject.name}`
                     : loadedWorkflow
                     ? `运行工作流：${loadedWorkflow.label}`
                     : "请保持 ComfyUI 画布打开，或在「运行历史」中选择模板"
@@ -1552,6 +1613,50 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             </Button>
           )}
 
+          <div
+            role="group"
+            aria-label="左右栏展开与收起"
+            className="inline-flex h-7 items-center gap-0.5 rounded-md border border-border bg-background/70 p-0.5"
+          >
+            <button
+              type="button"
+              onClick={handleToggleSidebar}
+              aria-pressed={sidebarOpen}
+              title={sidebarOpen ? "收起左侧工作流栏" : "展开左侧工作流栏"}
+              aria-label={sidebarOpen ? "收起左侧工作流栏" : "展开左侧工作流栏"}
+              className={cn(
+                "flex h-5.5 w-6 items-center justify-center rounded-[4px] transition-colors",
+                sidebarOpen
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+              )}
+            >
+              <PanelLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeTab !== "compose") {
+                  switchTab("compose");
+                  if (!outputPaneOpen) handleToggleOutputPane();
+                  return;
+                }
+                handleToggleOutputPane();
+              }}
+              aria-pressed={outputPaneOpen}
+              title={outputPaneOpen ? "收起右侧输出栏" : "展开右侧输出栏"}
+              aria-label={outputPaneOpen ? "收起右侧输出栏" : "展开右侧输出栏"}
+              className={cn(
+                "flex h-5.5 w-6 items-center justify-center rounded-[4px] transition-colors",
+                outputPaneOpen
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+              )}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
           {mode === "dialog" && onRequestClose && (
             <Button
               size="icon"
@@ -1580,8 +1685,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               <ResizablePanel
                 id="workspace-sidebar"
                 defaultSize="22%"
-                minSize="14%"
-                maxSize="42%"
+                minSize="200px"
+                maxSize="40%"
                 className="min-h-0 min-w-0 overflow-hidden"
               >
                 <ProjectSidebar
@@ -1592,7 +1697,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   activeSnapshotRef={activeSnapshotRef}
                   activeSnapshotUnlockSeed={activeSnapshotUnlockSeed}
                   snapshotsBySession={snapshotsBySession}
-                  previewReplayBusySessionId={previewReplayBusySessionId}
                   liveCanvasTabs={canvasTabs}
                   portalContainer={portalContainer}
                   loading={projectsLoading}
@@ -1609,21 +1713,25 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     if (proj) setActiveProjectId(proj.id);
                     else if (sess.project_id) setActiveProjectId(sess.project_id);
                     handleActiveSessionChange(sess.id);
-                    const curUnlock =
-                      sess.id === activeSessionId && snapRef === activeSnapshotRef
+                    const rawCurRef = sess.replay_config?.active_snapshot_id;
+                    const existingRef: number | null =
+                      typeof rawCurRef === "number" && rawCurRef > 0 ? rawCurRef : null;
+                    const existingUnlock = Boolean(sess.replay_config?.snapshot_unlock_seed);
+                    const nextUnlock =
+                      snapRef !== null && sess.id === activeSessionId && snapRef === activeSnapshotRef
                         ? activeSnapshotUnlockSeed
                         : false;
-                    void updateSessionSnapshotFix(sess.id, snapRef, curUnlock);
+                    if (existingRef !== snapRef || (snapRef !== null && existingUnlock !== nextUnlock)) {
+                      void updateSessionSnapshotFix(sess.id, snapRef, nextUnlock);
+                    }
                     if (snapRef !== null) {
                       void loadSessionSnapshots(sess.id);
                     }
                     switchTab("compose");
                   }}
                   onLoadSessionSnapshots={loadSessionSnapshots}
-                  onRunPreviewReplay={handleRunPreviewReplay}
                   onToggleSnapshotPin={handleToggleSnapshotPin}
                   onDeleteSnapshot={handleDeleteSnapshot}
-                  onClearPreviewSnapshot={handleClearPreviewSnapshot}
                   onPruneUnpinnedSnapshots={handlePruneUnpinnedSnapshots}
                   onSelectProject={(proj) => {
                     setActiveProjectId(proj.id);
@@ -1687,11 +1795,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 selectedSnapshot={selectedSnapshotObject}
                 snapshotUnlockSeed={activeSnapshotUnlockSeed}
                 snapshotActionBusy={snapshotActionBusy}
-                previewReplayBusy={previewReplayBusySessionId === activeSessionId}
-                onRunPreviewReplay={() => {
-                  const s = activeSessionRecord || (activeSessionId ? { id: activeSessionId, title: activeSessionId } as ChatSession : null);
-                  if (s) void handleRunPreviewReplay(s);
-                }}
+                seed={seed}
+                seedControl={seedControl}
+                outputPaneOpen={outputPaneOpen}
+                onSeedChange={handleSeedChange}
+                onSeedControlChange={handleSeedControlChange}
                 onToggleSnapshotUnlockSeed={(nextUnlock) => {
                   if (activeSessionId && activeSnapshotRef !== null) {
                     void updateSessionSnapshotFix(activeSessionId, activeSnapshotRef, nextUnlock);
@@ -1703,7 +1811,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   }
                 }}
                 onToggleSelectedSnapshotPin={
-                  selectedSnapshotObject && !selectedSnapshotObject.is_preview
+                  selectedSnapshotObject
                     ? () => handleToggleSnapshotPin(selectedSnapshotObject)
                     : undefined
                 }
@@ -1719,14 +1827,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 }
                 onDeleteSelectedSnapshot={
                   selectedSnapshotObject
-                    ? () =>
-                        selectedSnapshotObject.is_preview || selectedSnapshotObject.status === "preview"
-                          ? handleClearPreviewSnapshot(selectedSnapshotObject.session_id)
-                          : handleDeleteSnapshot(selectedSnapshotObject)
+                    ? () => handleDeleteSnapshot(selectedSnapshotObject)
                     : undefined
                 }
                 onPinSelectedSnapshotEcho={
-                  selectedSnapshotObject && !selectedSnapshotObject.is_preview
+                  selectedSnapshotObject
                     ? (mediaIdx) => handlePinSnapshotEcho(selectedSnapshotObject, mediaIdx)
                     : undefined
                 }
@@ -1758,9 +1863,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             loading={comfyLoading}
             submitting={comfySubmitting}
             bindSession={bindSession}
-            randomizeSeed={randomizeSeed}
+            seed={seed}
+            seedControl={seedControl}
             onBindSessionChange={handleBindSessionChange}
-            onRandomizeSeedChange={handleRandomizeSeedChange}
+            onSeedChange={handleSeedChange}
+            onSeedControlChange={handleSeedControlChange}
             onSelectCanvasTab={handleSelectCanvasTab}
             onUseLiveCanvas={handleUseLiveCanvas}
             onPingCanvasTabs={handlePingCanvasTabs}

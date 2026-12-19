@@ -6,7 +6,6 @@ import {
   Check,
   CheckCircle2,
   Copy,
-  Dices,
   ExternalLink,
   FileCode2,
   GitFork,
@@ -43,7 +42,6 @@ export interface SnapshotInspectViewProps {
   onForkSession: () => Promise<void> | void;
   onDeleteOrClear: () => Promise<void> | void;
   onPinEchoMedia?: (mediaIdx: number) => Promise<void> | void;
-  onRerunPreview?: () => Promise<void> | void;
 }
 
 function formatTs(ts?: number): string {
@@ -72,14 +70,6 @@ function extractStringOutputs(snap: RunSnapshotItem): Array<{ name: string; valu
 }
 
 function renderStatusPill(snap: RunSnapshotItem) {
-  if (snap.is_preview || snap.status === "preview") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-warning/45 bg-warning/15 px-2 py-0.5 text-[10.5px] font-medium text-warning">
-        <Dices className="h-3 w-3" />
-        临时试抽
-      </span>
-    );
-  }
   const st = String(snap.status || "completed").toLowerCase();
   if (st === "running") {
     return (
@@ -124,9 +114,7 @@ export const SnapshotInspectView: React.FC<SnapshotInspectViewProps> = ({
   onForkSession,
   onDeleteOrClear,
   onPinEchoMedia,
-  onRerunPreview,
 }) => {
-  const isPreview = Boolean(snapshot.is_preview || snapshot.status === "preview");
   const stringOutputs = React.useMemo(() => extractStringOutputs(snapshot), [snapshot]);
   const replayedMsgs = snapshot.replayed_messages || [];
   const echoMedia = snapshot.echo_media || [];
@@ -197,25 +185,13 @@ export const SnapshotInspectView: React.FC<SnapshotInspectViewProps> = ({
     [imageMediaEntries]
   );
 
-  const snapLabel = isPreview ? "临时试抽" : `快照 #${snapshot.id}`;
-  const sourceLabel =
-    snapshot.source_snapshot_id === "preview"
-      ? "复现自 临时试抽"
-      : snapshot.source_snapshot_id
-      ? `复现自 #${snapshot.source_snapshot_id}`
-      : "";
+  const snapLabel = `快照 #${snapshot.id}`;
+  const sourceLabel = snapshot.source_snapshot_id ? `复现自 #${snapshot.source_snapshot_id}` : "";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
       {/* Top Snapshot Fix Control Bar */}
-      <div
-        className={cn(
-          "flex shrink-0 flex-col gap-2 rounded-xl border px-3 py-2.5",
-          isPreview
-            ? "border-warning/50 bg-warning/8"
-            : "border-primary/40 bg-primary/6"
-        )}
-      >
+      <div className="flex shrink-0 flex-col gap-2 rounded-xl border border-primary/40 bg-primary/6 px-3 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -275,20 +251,7 @@ export const SnapshotInspectView: React.FC<SnapshotInspectViewProps> = ({
           </label>
 
           <div className="flex flex-wrap items-center gap-1">
-            {isPreview && onRerunPreview && (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={busy}
-                onClick={() => void onRerunPreview()}
-                title="重新试抽一次（覆盖当前临时试抽）"
-                className="h-6.5 gap-1 px-2 text-[11px]"
-              >
-                <Dices className="h-3 w-3" />
-                再试抽
-              </Button>
-            )}
-            {!isPreview && onTogglePin && (
+            {onTogglePin && (
               <Button
                 size="xs"
                 variant={snapshot.pinned ? "secondary" : "outline"}
@@ -331,8 +294,8 @@ export const SnapshotInspectView: React.FC<SnapshotInspectViewProps> = ({
               size="icon"
               variant="ghost"
               disabled={busy}
-              aria-label={isPreview ? "清除临时试抽" : "删除快照"}
-              title={isPreview ? "清除临时试抽并回到实时会话" : "删除此快照"}
+              aria-label="删除快照"
+              title="删除此快照"
               onClick={() => void onDeleteOrClear()}
               className="h-6.5 w-6.5 text-muted-foreground hover:text-destructive"
             >

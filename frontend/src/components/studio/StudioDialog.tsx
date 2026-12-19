@@ -9,6 +9,7 @@ import type {
   SnapshotMode,
 } from "@/lib/api";
 import type { StudioTabId } from "@/components/composer/PromptComposer";
+import type { SeedControlMode } from "@/lib/comfy-runtime";
 import { StudioWorkspace, resolveStudioRoute } from "./StudioWorkspace";
 
 export { resolveStudioRoute };
@@ -17,7 +18,7 @@ export interface ComposerStateData {
   project_id?: string;
   workflow_key?: string;
   session_id?: string;
-  active_snapshot_id?: number | "preview" | null;
+  active_snapshot_id?: number | null;
   snapshot_unlock_seed?: boolean;
   snapshot_mode?: SnapshotMode;
   final_snapshot?: FinalOutputSnapshot | null;
@@ -61,6 +62,7 @@ export interface NodeStateSnapshot {
   llm_task: string;
   queue_mode: "frozen" | "live";
   seed: number;
+  control_after_generate?: SeedControlMode;
   auto_archive: boolean;
   composer_state: ComposerStateData;
   assembled?: AssembledOutput;

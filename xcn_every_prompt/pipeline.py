@@ -1191,6 +1191,7 @@ class PromptPipeline:
         seed: int = 0,
         external_text: str = "",
         messages_override: Optional[List[Dict[str, Any]]] = None,
+        use_trial_cache: bool = False,
     ) -> Dict[str, Any]:
         """Evaluate all outputs O(String, j) = F_j(S) and O(Image, k) = F_k(S) for session S."""
         state = parse_composer_state(composer_state)
@@ -1275,6 +1276,22 @@ class PromptPipeline:
                 "outputs": resolved_pure_outputs,
                 "session": None,
             }
+
+        if use_trial_cache and messages_override is None:
+            rev = self.db.compute_session_revision(session_id)
+            trial = self.db.get_session_trial(
+                session_id,
+                seed=seed,
+                revision=rev,
+                external_text=external_text or "",
+                rules_enabled=bool(state.get("rules_enabled", True)),
+            )
+            if trial is not None and isinstance(trial.get("assembled"), dict):
+                cached_asm = dict(trial["assembled"])
+                cached_asm["session"] = self.db.get_session(session_id) or cached_asm.get("session")
+                cached_asm["trial_cached"] = True
+                cached_asm["trial_seed"] = int(seed)
+                return cached_asm
 
         session = self.db.ensure_session(session_id)
         messages = list(messages_override) if messages_override is not None else self.db.list_messages(session_id)
@@ -3189,6 +3206,7 @@ class PromptPipeline:
             }
 
         # Priority 2: Any unlocked & replayable message -> ignore queue_mode, run replay_session_pipeline
+        # (First check WYSIWYG seed-keyed trial cache so previewed LLM/wildcard results execute verbatim!)
         messages = self.db.list_messages(sid)
         has_unlocked_replayable = any(
             not m.get("locked", True)
@@ -3200,6 +3218,44 @@ class PromptPipeline:
             for m in messages
         )
         if has_unlocked_replayable:
+            rev = self.db.compute_session_revision(sid)
+            trial_hit = self.db.get_session_trial(
+                sid,
+                seed=seed,
+                revision=rev,
+                external_text=external_text or "",
+                rules_enabled=bool(state.get("rules_enabled", True)),
+            )
+            if trial_hit is not None and (wired_image is None or not trial_hit.get("uses_wired_image")):
+                assembled = dict(trial_hit.get("assembled") or {})
+                assembled["trial_cached"] = True
+                assembled["trial_seed"] = int(seed)
+                history_entry = None
+                if auto_archive and assembled.get("prompt"):
+                    history_entry = self.db.record_history(
+                        final_prompt=str(assembled.get("prompt") or ""),
+                        negative_prompt=str(assembled.get("negative") or ""),
+                        raw_prompt=str(assembled.get("raw_prompt") or ""),
+                        source_mode=f"trial_hit:{','.join(str(s) for s in (trial_hit.get('replayed_seqs') or []))}",
+                        llm_mode="off",
+                        llm_profile="",
+                        seed=seed,
+                    )
+                return {
+                    "turn": None,
+                    "replayed_seqs": list(trial_hit.get("replayed_seqs") or []),
+                    "fallback_seqs": list(trial_hit.get("fallback_seqs") or []),
+                    "replayed_messages": list(trial_hit.get("replayed_messages") or []),
+                    "dependency_notices": dict(trial_hit.get("dependency_notices") or {}),
+                    "assembled": assembled,
+                    "prompt": str(trial_hit.get("prompt") or assembled.get("prompt") or ""),
+                    "negative": str(trial_hit.get("negative") or assembled.get("negative") or ""),
+                    "raw_prompt": str(trial_hit.get("raw_prompt") or assembled.get("raw_prompt") or ""),
+                    "engine_used": "trial_cache",
+                    "model_used": f"所见即所得复用 (seed {int(seed)})",
+                    "used_vision": False,
+                    "history_id": history_entry["id"] if history_entry else None,
+                }
             replay_res = self.replay_session_pipeline(
                 sid,
                 seed=seed,

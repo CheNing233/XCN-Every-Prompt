@@ -1882,7 +1882,7 @@ def register_routes(
             session_obj = db.get_session(session_obj["id"])
             restored_action = "restored_final_temp"
         elif bool(body.get("create_initial_session", True)):
-            session_obj = db.create_session(title="临时会话 #1", project_id=proj["id"])
+            session_obj = db.create_session(title="会话 #1", project_id=proj["id"])
             restored_action = "created_temp"
 
         proj_refreshed = _enrich_project_item(request, db.get_project(proj["id"]) or proj)
@@ -2030,7 +2030,7 @@ def register_routes(
             selected_sess = db.get_session(selected_sess["id"])
             action = "restored_temp_final_only"
         else:
-            selected_sess = db.create_session(title="临时会话 #1", project_id=proj["id"])
+            selected_sess = db.create_session(title="会话 #1", project_id=proj["id"])
             action = "created_temp_draft"
 
         temp_sessions = db.list_sessions_with_focus(
@@ -2296,7 +2296,6 @@ def register_routes(
         body = await _read_json(request)
         up_to_mid = body.get("up_to_message_id")
         from_snap_id = body.get("from_snapshot_id")
-        from_preview = bool(body.get("from_preview_snapshot", False))
         target_pid = body.get("target_project_id")
         try:
             forked = get_database().fork_session(
@@ -2304,7 +2303,6 @@ def register_routes(
                 title=str(body.get("title") or ""),
                 up_to_message_id=int(up_to_mid) if up_to_mid is not None else None,
                 from_snapshot_id=int(from_snap_id) if from_snap_id is not None else None,
-                from_preview_snapshot=from_preview,
                 target_project_id=str(target_pid).strip() if target_pid is not None else None,
             )
             broadcast_event(
@@ -2689,40 +2687,42 @@ def register_routes(
         body = await _read_json(request)
         commit_flag = bool(body.get("commit", False))
         req_seed = int(body.get("seed") or 0)
+        ext_txt = str(body.get("external_text") or "")
+        cstate_body = body.get("composer_state")
+        rules_flag = True
+        if isinstance(cstate_body, dict) and "rules_enabled" in cstate_body:
+            rules_flag = bool(cstate_body.get("rules_enabled", True))
         try:
             res = await asyncio.to_thread(
                 pipe.replay_session_pipeline,
                 sid,
                 seed=req_seed,
-                external_text=str(body.get("external_text") or ""),
-                composer_state=body.get("composer_state"),
+                external_text=ext_txt,
+                composer_state=cstate_body,
                 fallback_policy_default=body.get("fallback_policy_default"),
                 max_images_override=body.get("max_images_override"),
                 commit_to_session=commit_flag,
             )
-            preview_snap = None
+            trial_rev = ""
             if not commit_flag:
-                assembled = res.get("assembled") or {}
-                preview_snap = db.upsert_preview_snapshot(
-                    session_id=sid,
+                trial_rev = db.compute_session_revision(sid)
+                db.set_session_trial(
+                    sid,
                     seed=req_seed,
-                    replayed_seqs=res.get("replayed_seqs") or [],
-                    replayed_messages=res.get("replayed_messages") or [],
-                    outputs=assembled.get("outputs") or [],
-                    snapshot={
-                        "output": {
-                            "prompt": res.get("prompt") or "",
-                            "negative": res.get("negative") or "",
-                            "raw_prompt": res.get("raw_prompt") or "",
-                            "outputs": assembled.get("outputs") or [],
-                        }
-                    },
+                    revision=trial_rev,
+                    result=res,
+                    external_text=ext_txt,
+                    rules_enabled=rules_flag,
+                    uses_wired_image=False,
                 )
-                broadcast_event(
-                    "xcn.snapshot_updated",
-                    {"session_id": sid, "reason": "preview_replay", "is_preview": True},
-                )
+                if isinstance(res.get("assembled"), dict):
+                    res["assembled"] = {
+                        **res["assembled"],
+                        "trial_cached": True,
+                        "trial_seed": req_seed,
+                    }
             else:
+                db.clear_session_trial(sid)
                 broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "replay"})
             if not _remote_can_read_post(request):
                 return web.json_response({
@@ -2733,7 +2733,9 @@ def register_routes(
             return web.json_response({
                 "ok": True,
                 **res,
-                "preview_snapshot": preview_snap,
+                "trial_cached": not commit_flag,
+                "trial_seed": req_seed,
+                "trial_revision": trial_rev,
                 "turns": db.list_turns(sid),
                 "images": db.list_session_images(sid),
                 "lifecycle": get_lifecycle_manager().status(),
@@ -2770,45 +2772,7 @@ def register_routes(
             limit = 30
         is_local = _is_local_host_client(request)
         items = db.list_run_snapshots(sid, limit=limit, exclude_final_only=not is_local)
-        preview_snap = db.get_preview_snapshot(sid)
-        if preview_snap is not None and not is_local and _is_session_final_only(db.get_session(sid)):
-            preview_snap = None
-        return web.json_response({"ok": True, "preview_snapshot": preview_snap, "items": items})
-
-    @routes.delete("/xcn_every_prompt/sessions/{session_id}/preview_snapshot")
-    async def ep_session_preview_snapshot_clear(request):
-        denied = _deny_remote_admin(request)
-        if denied is not None:
-            return denied
-        sid = _resolve_sid(request.match_info["session_id"])
-        cleared = get_database().clear_preview_snapshot(sid)
-        if cleared:
-            broadcast_event("xcn.snapshot_updated", {"session_id": sid, "reason": "clear_preview"})
-        return web.json_response({"ok": True, "cleared": cleared})
-
-    @routes.post("/xcn_every_prompt/sessions/{session_id}/preview_snapshot/apply")
-    async def ep_session_preview_snapshot_apply(request):
-        denied = _deny_remote_admin(request)
-        if denied is not None:
-            return denied
-        sid = _resolve_sid(request.match_info["session_id"])
-        db = get_database()
-        pipe = get_pipeline()
-        try:
-            res = db.apply_preview_snapshot_to_session(sid)
-            broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "apply_preview_snapshot"})
-            return web.json_response(
-                {
-                    "ok": True,
-                    **res,
-                    "session": db.get_session(sid),
-                    "messages": db.list_messages(sid),
-                    "turns": db.list_turns(sid),
-                    "assembled": pipe.assemble_session_output(sid),
-                }
-            )
-        except KeyError as e:
-            return _json_err(str(e), status=404)
+        return web.json_response({"ok": True, "items": items})
 
     @routes.post("/xcn_every_prompt/sessions/{session_id}/run_snapshots/prune")
     async def ep_session_run_snapshots_prune(request):
@@ -3320,6 +3284,7 @@ def register_routes(
                 draft_prompt=str(body.get("draft_prompt") or ""),
                 seed=int(body.get("seed") or 0),
                 external_text=str(body.get("external_text") or ""),
+                use_trial_cache=True,
             )
             return web.json_response({"ok": True, "assembled": assembled})
         except ValueError as e:

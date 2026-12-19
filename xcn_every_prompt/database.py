@@ -28,17 +28,15 @@ from .workflows_fs import normalize_workflow_key, workflow_display_name
 
 logger = logging.getLogger("xcn_every_prompt.database")
 
-def normalize_active_snapshot_ref(val: Any) -> Optional[Union[int, str]]:
-    """Normalize an active snapshot Fix reference: None | 'preview' | positive snapshot int ID."""
+def normalize_active_snapshot_ref(val: Any) -> Optional[int]:
+    """Normalize an active snapshot Fix reference: None | positive snapshot int ID."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, int):
         return val if val > 0 else None
     raw = str(val).strip()
-    if not raw or raw in ("0", "none", "null", "live"):
+    if not raw or raw.lower() in ("0", "none", "null", "live", "preview"):
         return None
-    if raw.lower() == "preview":
-        return "preview"
     try:
         parsed = int(raw)
         return parsed if parsed > 0 else None
@@ -176,7 +174,7 @@ class PromptDatabase:
         self._rules_dir_sig: Optional[Tuple[Tuple[str, int, int], ...]] = None
         self._prompts_dir_sig: Optional[Tuple[Tuple[str, int, int], ...]] = None
         self._mem_tx_depth = 0
-        self._preview_snapshots: Dict[str, Dict[str, Any]] = {}
+        self._trial_cache: Dict[str, Dict[str, Any]] = {}
         self._mem_conn = sqlite3.connect(":memory:", timeout=30.0, check_same_thread=False)
         self._mem_conn.row_factory = sqlite3.Row
         self._mem_conn.execute("PRAGMA foreign_keys=ON")
@@ -2750,7 +2748,7 @@ class PromptDatabase:
             ).fetchall()
             deleted_sids = [str(r["id"]) for r in sess_rows]
             for sid in deleted_sids:
-                self._preview_snapshots.pop(sid, None)
+                self._trial_cache.pop(sid, None)
                 conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
                 conn.execute("DELETE FROM chat_turns WHERE session_id = ?", (sid,))
                 conn.execute("DELETE FROM run_snapshots WHERE session_id = ?", (sid,))
@@ -2764,7 +2762,7 @@ class PromptDatabase:
             p_rows = conn.execute("SELECT id FROM workflow_projects").fetchall()
             s_rows = conn.execute("SELECT id FROM chat_sessions").fetchall()
             for r in s_rows:
-                self._preview_snapshots.pop(str(r["id"]), None)
+                self._trial_cache.pop(str(r["id"]), None)
             conn.execute("DELETE FROM run_snapshots")
             conn.execute("DELETE FROM chat_messages")
             conn.execute("DELETE FROM chat_turns")
@@ -3097,15 +3095,13 @@ class PromptDatabase:
                 ).fetchone()[0]
                 final_project = self._row_to_project(prow_final, is_temporary=False, session_count=scnt_final)
 
-            # 4) Migrate any in-memory preview snapshots to new promoted session IDs & remove temp project
+            # 4) Migrate any in-memory seed trial cache to new promoted session IDs & remove temp project
             for old_sid, new_sid in session_id_map.items():
-                prev_snap = self._preview_snapshots.pop(old_sid, None)
-                if prev_snap is not None:
-                    self._preview_snapshots[new_sid] = {
-                        **prev_snap,
+                trial_entry = self._trial_cache.pop(old_sid, None)
+                if trial_entry is not None:
+                    self._trial_cache[new_sid] = {
+                        **trial_entry,
                         "session_id": new_sid,
-                        "project_id": final_project["id"],
-                        "is_temporary": False,
                     }
             self.delete_project(tpid)
             return {
@@ -3162,8 +3158,6 @@ class PromptDatabase:
             snapshot_count=scnt,
             running_snapshot_count=rcnt,
         )
-        with self._lock:
-            out["has_preview_snapshot"] = sid in self._preview_snapshots
         return out
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -3790,10 +3784,9 @@ class PromptDatabase:
         title: str = "",
         up_to_message_id: Optional[int] = None,
         from_snapshot_id: Optional[int] = None,
-        from_preview_snapshot: bool = False,
         target_project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Fork a session (optionally truncated to a message, or materialized from a run/preview snapshot)."""
+        """Fork a session (optionally truncated to a message, or materialized from a run snapshot)."""
         src_sid = str(source_session_id or "").strip()
         src = self.get_session(src_sid)
         if src is None:
@@ -3803,15 +3796,11 @@ class PromptDatabase:
         if is_tmp and not is_temp_project_id(dest_pid):
             dest_pid = str(src.get("project_id") or "")
         if not is_tmp and is_temp_project_id(dest_pid):
-            raise ValueError("持久会话不能 Fork 到临时项目中。")
+            raise ValueError("持久会话不能 Fork 到临时工作流中。")
 
         src_msgs = self.list_messages(src_sid)
         snap_obj: Optional[Dict[str, Any]] = None
-        if from_preview_snapshot:
-            snap_obj = self.get_preview_snapshot(src_sid)
-            if snap_obj is None:
-                raise KeyError("当前会话没有临时试抽快照。")
-        elif from_snapshot_id is not None:
+        if from_snapshot_id is not None:
             snap_obj = self.get_run_snapshot(int(from_snapshot_id))
             if snap_obj is None or snap_obj.get("session_id") != src_sid:
                 raise KeyError(f"快照不存在或不属于该会话: {from_snapshot_id}")
@@ -3840,8 +3829,6 @@ class PromptDatabase:
         base_title = str(src.get("title") or src_sid).strip()
         if title.strip():
             new_title = title.strip()
-        elif from_preview_snapshot and snap_obj is not None:
-            new_title = f"{base_title} (试抽分叉)"
         elif snap_obj is not None:
             new_title = f"{base_title} (快照 #{snap_obj['id']} 分叉)"
         else:
@@ -3853,7 +3840,7 @@ class PromptDatabase:
             parent_session_id=src_sid,
             parent_snapshot_id=(
                 int(snap_obj["id"])
-                if (snap_obj is not None and not from_preview_snapshot and int(snap_obj["id"]) > 0)
+                if (snap_obj is not None and int(snap_obj["id"]) > 0)
                 else None
             ),
         )
@@ -3943,7 +3930,7 @@ class PromptDatabase:
 
     def delete_session(self, session_id: str) -> bool:
         with self._lock:
-            self._preview_snapshots.pop(session_id, None)
+            self._trial_cache.pop(session_id, None)
         with self._tx(temp=is_temp_session_id(session_id)) as conn:
             conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM chat_turns WHERE session_id = ?", (session_id,))
@@ -3951,56 +3938,122 @@ class PromptDatabase:
             cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
             return cur.rowcount > 0
 
-    # --- Single-Slot Ephemeral Preview Snapshot (Out-of-ComfyRun Studio Replay / Dry-Run) ---
+    # --- Seed-Keyed In-Memory Trial Cache (WYSIWYG Studio Trial -> ComfyRun Reuse) ---
 
-    def upsert_preview_snapshot(
-        self,
-        *,
-        session_id: str,
-        seed: int = 0,
-        replayed_seqs: Optional[List[int]] = None,
-        replayed_messages: Optional[List[Dict[str, Any]]] = None,
-        outputs: Optional[List[Dict[str, Any]]] = None,
-        snapshot: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """Overwrite the single in-memory preview snapshot slot for `session_id` (always at most 1 per session)."""
+    def compute_session_revision(self, session_id: str) -> str:
+        """Compute deterministic content revision hash for a session (ignores Echo messages & Snapshot Fix toggle)."""
         sid = str(session_id or "").strip()
+        if not sid:
+            return ""
         sess = self.get_session(sid)
-        now = _now_ts()
+        if sess is None:
+            return ""
+        rcfg = dict(sess.get("replay_config") or {})
+        rcfg.pop("active_snapshot_id", None)
+        rcfg.pop("snapshot_unlock_seed", None)
+        msgs = self.list_messages(sid)
+        msg_payload: List[Dict[str, Any]] = []
+        for m in msgs:
+            actor = m.get("actor") or {}
+            if str(actor.get("origin") or "").lower() == "echo" or str(actor.get("protocol") or "").upper() == "ECHO":
+                continue
+            msg_payload.append(
+                {
+                    "id": m.get("id"),
+                    "seq": m.get("seq"),
+                    "locked": bool(m.get("locked", True)),
+                    "muted": bool(m.get("muted_from_ctx", False)),
+                    "pin": m.get("pinned_order"),
+                    "raw": m.get("raw_text", ""),
+                    "rendered": m.get("rendered_text", ""),
+                    "text": m.get("text", ""),
+                    "actor": actor,
+                    "ib": m.get("input_binding"),
+                    "meta": m.get("meta"),
+                    "atts": m.get("attachments"),
+                }
+            )
+        digest_src = json.dumps(
+            {
+                "join_mode": sess.get("join_mode", "newline"),
+                "append_latest": bool(sess.get("append_latest", False)),
+                "outputs": sess.get("outputs") or [],
+                "rcfg": rcfg,
+                "messages": msg_payload,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha1(digest_src.encode("utf-8", errors="ignore")).hexdigest()
+
+    def set_session_trial(
+        self,
+        session_id: str,
+        *,
+        seed: int,
+        revision: str,
+        result: Dict[str, Any],
+        external_text: str = "",
+        rules_enabled: bool = True,
+        uses_wired_image: bool = False,
+    ) -> Dict[str, Any]:
+        """Store the latest seed-keyed WYSIWYG trial computation for `session_id` (memory-only, auto-overwritten)."""
+        sid = str(session_id or "").strip()
+        assembled = dict(result.get("assembled") or {})
         entry: Dict[str, Any] = {
-            "id": -1,
             "session_id": sid,
-            "project_id": str((sess or {}).get("project_id") or ""),
-            "prompt_id": "",
-            "status": "preview",
-            "is_preview": True,
-            "pinned": False,
-            "cached_from_prev": False,
-            "is_temporary": True,
             "seed": int(seed),
-            "trigger_source": "preview_replay",
-            "replayed_seqs": list(replayed_seqs or []),
-            "replayed_messages": list(replayed_messages or []),
-            "outputs": list(outputs or []),
-            "echo_media": [],
-            "snapshot": dict(snapshot or {}),
-            "error_node_id": "",
-            "error_message": "",
-            "started_at": now,
-            "finished_at": now,
-            "created_at": now,
+            "revision": str(revision or ""),
+            "external_text": str(external_text or ""),
+            "rules_enabled": bool(rules_enabled),
+            "uses_wired_image": bool(uses_wired_image),
+            "prompt": str(result.get("prompt") or assembled.get("prompt") or ""),
+            "negative": str(result.get("negative") or assembled.get("negative") or ""),
+            "raw_prompt": str(result.get("raw_prompt") or assembled.get("raw_prompt") or ""),
+            "assembled": assembled,
+            "replayed_seqs": list(result.get("replayed_seqs") or []),
+            "fallback_seqs": list(result.get("fallback_seqs") or []),
+            "replayed_messages": list(result.get("replayed_messages") or []),
+            "dependency_notices": dict(result.get("dependency_notices") or {}),
+            "created_at": _now_ts(),
         }
         with self._lock:
-            self._preview_snapshots[sid] = entry
+            self._trial_cache[sid] = entry
             return dict(entry)
 
-    def get_preview_snapshot(self, session_id: str) -> Optional[Dict[str, Any]]:
+    def get_session_trial(
+        self,
+        session_id: str,
+        *,
+        seed: Optional[int] = None,
+        revision: Optional[str] = None,
+        external_text: Optional[str] = None,
+        rules_enabled: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Lookup cached WYSIWYG trial output; returns hit ONLY when seed, revision & inputs match."""
         sid = str(session_id or "").strip()
         if not sid:
             return None
         with self._lock:
-            snap = self._preview_snapshots.get(sid)
-            return dict(snap) if snap is not None else None
+            entry = self._trial_cache.get(sid)
+            if entry is None:
+                return None
+            if seed is not None and int(entry.get("seed", 0)) != int(seed):
+                return None
+            if revision is not None and str(entry.get("revision") or "") != str(revision):
+                return None
+            if external_text is not None and str(entry.get("external_text") or "") != str(external_text):
+                return None
+            if rules_enabled is not None and bool(entry.get("rules_enabled", True)) != bool(rules_enabled):
+                return None
+            return dict(entry)
+
+    def clear_session_trial(self, session_id: str) -> bool:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            return self._trial_cache.pop(sid, None) is not None
 
     def _clear_dangling_active_snapshot_locked(
         self,
@@ -4034,7 +4087,7 @@ class PromptDatabase:
         self,
         session_id: str,
         composer_state: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[Optional[Dict[str, Any]], bool, Optional[Union[int, str]]]:
+    ) -> Tuple[Optional[Dict[str, Any]], bool, Optional[int]]:
         """Resolve `(fixed_snapshot, unlock_seed, requested_ref)` for Snapshot Fix replay mode.
 
         Precedence:
@@ -4047,7 +4100,7 @@ class PromptDatabase:
         sess = self.get_session(sid) if sid else None
         rcfg = (sess or {}).get("replay_config") if isinstance((sess or {}).get("replay_config"), dict) else {}
 
-        requested_ref: Optional[Union[int, str]] = None
+        requested_ref: Optional[int] = None
         unlock_seed = False
 
         if "active_snapshot_override" in state:
@@ -4062,61 +4115,10 @@ class PromptDatabase:
 
         if requested_ref is None:
             return None, False, None
-        if requested_ref == "preview":
-            return self.get_preview_snapshot(sid), unlock_seed, "preview"
         snap = self.get_run_snapshot(int(requested_ref))
         if snap is not None and sid and str(snap.get("session_id") or "") != sid:
             return None, unlock_seed, requested_ref
         return snap, unlock_seed, requested_ref
-
-    def clear_preview_snapshot(self, session_id: str) -> bool:
-        sid = str(session_id or "").strip()
-        if not sid:
-            return False
-        with self._lock:
-            existed = self._preview_snapshots.pop(sid, None) is not None
-        with self._tx(temp=is_temp_session_id(sid)) as conn:
-            self._clear_dangling_active_snapshot_locked(conn, sid, {"preview"})
-        return existed
-
-    def apply_preview_snapshot_to_session(self, session_id: str) -> Dict[str, Any]:
-        """Explicit user action: commit the session's preview snapshot replayed outputs back into the static session."""
-        sid = str(session_id or "").strip()
-        snap = self.get_preview_snapshot(sid)
-        if snap is None:
-            raise KeyError("当前会话没有可应用的临时试抽快照。")
-        replayed_msgs = snap.get("replayed_messages") or []
-        now = _now_ts()
-        updated_seqs: List[int] = []
-        with self._tx(temp=is_temp_session_id(sid)) as conn:
-            for rm in replayed_msgs:
-                if not isinstance(rm, dict) or rm.get("seq") is None:
-                    continue
-                seq = int(rm["seq"])
-                row = conn.execute(
-                    "SELECT * FROM chat_messages WHERE session_id = ? AND seq = ?",
-                    (sid, seq),
-                ).fetchone()
-                if not row:
-                    continue
-                new_rendered = str(rm.get("rendered_text", row["rendered_text"]))
-                new_text = str(rm.get("text", row["text"]))
-                new_atts = (
-                    json.dumps([dict(a) for a in rm["attachments"] if isinstance(a, dict)], ensure_ascii=False)
-                    if isinstance(rm.get("attachments"), list)
-                    else row["attachments_json"]
-                )
-                conn.execute(
-                    """
-                    UPDATE chat_messages
-                    SET rendered_text = ?, text = ?, attachments_json = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_rendered, new_text, new_atts, now, int(row["id"])),
-                )
-                updated_seqs.append(seq)
-            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
-        return {"session_id": sid, "updated_seqs": updated_seqs}
 
     # --- Run Snapshots (Bound to ComfyUI full run prompt_id; Option A: frozen + bounded retention) ---
 

@@ -1,11 +1,14 @@
 import * as React from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
   ChevronDown,
   ChevronRight,
   Clock,
-  Dices,
+  Copy,
+  Download,
+  Eraser,
   FolderKanban,
   FolderPlus,
   GitFork,
@@ -48,7 +51,6 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 export interface SessionSnapshotsBucket {
-  preview: RunSnapshotItem | null;
   items: RunSnapshotItem[];
   loading?: boolean;
   loaded?: boolean;
@@ -59,24 +61,21 @@ export interface ProjectSidebarProps {
   sessions: ChatSession[];
   activeProjectId: string;
   activeSessionId: string;
-  activeSnapshotRef?: number | "preview" | null;
+  activeSnapshotRef?: number | null;
   activeSnapshotUnlockSeed?: boolean;
   snapshotsBySession?: Record<string, SessionSnapshotsBucket>;
-  previewReplayBusySessionId?: string | null;
   liveCanvasTabs?: CanvasTabInfo[];
   portalContainer?: HTMLElement | null;
   loading?: boolean;
   onSelectSession: (session: ChatSession, project?: WorkflowProject | null) => void;
   onSelectSnapshot?: (
     session: ChatSession,
-    snapRef: number | "preview" | null,
+    snapRef: number | null,
     project?: WorkflowProject | null
   ) => void;
   onLoadSessionSnapshots?: (sessionId: string) => Promise<void> | void;
-  onRunPreviewReplay?: (session: ChatSession) => Promise<void> | void;
   onToggleSnapshotPin?: (snap: RunSnapshotItem) => Promise<void> | void;
   onDeleteSnapshot?: (snap: RunSnapshotItem) => Promise<void> | void;
-  onClearPreviewSnapshot?: (sessionId: string) => Promise<void> | void;
   onPruneUnpinnedSnapshots?: (sessionId: string) => Promise<void> | void;
   onSelectProject: (project: WorkflowProject) => void;
   onRefreshAll: () => Promise<void> | void;
@@ -122,17 +121,14 @@ export function ProjectSidebar({
   activeSnapshotRef = null,
   activeSnapshotUnlockSeed = false,
   snapshotsBySession = {},
-  previewReplayBusySessionId = null,
   liveCanvasTabs = [],
   portalContainer,
   loading = false,
   onSelectSession,
   onSelectSnapshot,
   onLoadSessionSnapshots,
-  onRunPreviewReplay,
   onToggleSnapshotPin,
   onDeleteSnapshot,
-  onClearPreviewSnapshot,
   onPruneUnpinnedSnapshots,
   onSelectProject,
   onRefreshAll,
@@ -145,11 +141,11 @@ export function ProjectSidebar({
   const [expandedSessions, setExpandedSessions] = React.useState<Record<string, boolean>>({});
   const [showAllSnapsBySession, setShowAllSnapsBySession] = React.useState<Record<string, boolean>>({});
 
-  // Auto-expand active session once it has snapshots or a preview snapshot (unless user explicitly collapsed it)
+  // Auto-expand active session once it has run snapshots (unless user explicitly collapsed it)
   React.useEffect(() => {
     if (!activeSessionId) return;
     const bucket = snapshotsBySession[activeSessionId];
-    const hasAny = Boolean(bucket?.preview || (bucket?.items?.length || 0) > 0 || activeSnapshotRef !== null);
+    const hasAny = Boolean((bucket?.items?.length || 0) > 0 || activeSnapshotRef !== null);
     if (!hasAny) return;
     setExpandedSessions((prev) => {
       if (activeSessionId in prev) return prev;
@@ -182,6 +178,97 @@ export function ProjectSidebar({
   // Rename project dialog
   const [renameProject, setRenameProject] = React.useState<WorkflowProject | null>(null);
   const [renameProjectDraft, setRenameProjectDraft] = React.useState("");
+
+  // Rename session dialog (triggered from right-click / "..." menu)
+  const [renameSession, setRenameSession] = React.useState<ChatSession | null>(null);
+  const [renameSessionDraft, setRenameSessionDraft] = React.useState("");
+
+  // Right-click context menu for session rows
+  const [sessionCtxMenu, setSessionCtxMenu] = React.useState<{
+    sess: ChatSession;
+    proj?: WorkflowProject | null;
+    isOrphan?: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const ctxMenuRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!sessionCtxMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (ctxMenuRef.current && ctxMenuRef.current.contains(e.target as Node)) return;
+      setSessionCtxMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setSessionCtxMenu(null);
+      }
+    };
+    const onDismiss = () => setSessionCtxMenu(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onDismiss, true);
+    window.addEventListener("resize", onDismiss);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onDismiss, true);
+      window.removeEventListener("resize", onDismiss);
+    };
+  }, [sessionCtxMenu]);
+
+  React.useLayoutEffect(() => {
+    if (!sessionCtxMenu || !ctxMenuRef.current) return;
+    const rect = ctxMenuRef.current.getBoundingClientRect();
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+    const nextX = Math.max(pad, Math.min(sessionCtxMenu.x, maxX));
+    const nextY = Math.max(pad, Math.min(sessionCtxMenu.y, maxY));
+    if (nextX !== sessionCtxMenu.x || nextY !== sessionCtxMenu.y) {
+      setSessionCtxMenu((prev) => (prev ? { ...prev, x: nextX, y: nextY } : null));
+    }
+  }, [sessionCtxMenu]);
+
+  const handleConfirmRenameSession = async () => {
+    if (!renameSession || !renameSessionDraft.trim()) return;
+    setBusy(true);
+    try {
+      await xcnApi.updateSession(renameSession.id, { title: renameSessionDraft.trim() });
+      showToast("已更新会话名称");
+      setRenameSession(null);
+      await onRefreshAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重命名会话失败", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportSessionZip = (sess: ChatSession) => {
+    try {
+      const url = xcnApi.getSessionExportHandoffUrl(sess.id);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast(`正在导出会话「${sess.title || sess.id}」`);
+    } catch {
+      showToast("导出会话包失败", true);
+    }
+  };
+
+  const handleCopySessionId = async (sess: ChatSession) => {
+    try {
+      await navigator.clipboard.writeText(sess.id);
+      showToast(`已复制会话 ID：${sess.id}`);
+    } catch {
+      showToast("复制失败", true);
+    }
+  };
 
   // Delete project confirmation dialog
   const [deleteProjectTarget, setDeleteProjectTarget] = React.useState<WorkflowProject | null>(null);
@@ -279,7 +366,7 @@ export function ProjectSidebar({
           name: customProjectName.trim() || undefined,
           create_initial_session: true,
         });
-        showToast(`已创建项目「${res.project.name}」`);
+        showToast(`已绑定工作流「${res.project.name}」`);
         setBindDialogMode(null);
         await onRefreshAll();
         if (res.session) {
@@ -307,7 +394,7 @@ export function ProjectSidebar({
   const handleCreateSessionInProject = async (proj: WorkflowProject, e?: React.MouseEvent) => {
     e?.stopPropagation();
     if (proj.disconnected) {
-      showToast("该项目的工作流文件已失联，请先重绑工作流", true);
+      showToast("该工作流文件已失联，请先重绑工作流", true);
       return;
     }
     setBusy(true);
@@ -330,7 +417,7 @@ export function ProjectSidebar({
     setBusy(true);
     try {
       await xcnApi.updateProject(renameProject.id, { name: renameProjectDraft.trim() });
-      showToast("已更新项目名称");
+      showToast("已更新工作流名称");
       setRenameProject(null);
       await onRefreshAll();
     } catch (err) {
@@ -354,11 +441,11 @@ export function ProjectSidebar({
     setBusy(true);
     try {
       await xcnApi.deleteProject(deleteProjectTarget.id);
-      showToast(`已删除项目「${deleteProjectTarget.name}」`);
+      showToast(`已删除工作流「${deleteProjectTarget.name}」`);
       setDeleteProjectTarget(null);
       await onRefreshAll();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "删除项目失败", true);
+      showToast(err instanceof Error ? err.message : "删除工作流失败", true);
     } finally {
       setBusy(false);
     }
@@ -368,11 +455,11 @@ export function ProjectSidebar({
     setBusy(true);
     try {
       await xcnApi.clearTempProjects();
-      showToast("已清空全部临时项目");
+      showToast("已清空全部临时工作流");
       setClearTempOpen(false);
       await onRefreshAll();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "清空临时项目失败", true);
+      showToast(err instanceof Error ? err.message : "清空临时工作流失败", true);
     } finally {
       setBusy(false);
     }
@@ -430,7 +517,7 @@ export function ProjectSidebar({
     try {
       const res = await xcnApi.moveSessionToProject(moveSessionTarget.id, moveDestProjectId);
       const destProj = persistentProjects.find((p) => p.id === moveDestProjectId) || null;
-      showToast(`已移入项目「${destProj?.name || moveDestProjectId}」`);
+      showToast(`已移入工作流「${destProj?.name || moveDestProjectId}」`);
       setMoveSessionTarget(null);
       await onRefreshAll();
       onSelectSession(res.session, destProj);
@@ -458,16 +545,12 @@ export function ProjectSidebar({
     const isLiveSelected = isActive && activeSnapshotRef === null;
     const bucket = snapshotsBySession[sess.id];
     const snapItems = bucket?.items || [];
-    const previewSnap = bucket?.preview || null;
     const snapCnt = bucket?.loaded ? snapItems.length : sess.snapshot_count || 0;
-    const hasPreview = bucket?.loaded ? Boolean(previewSnap) : Boolean(sess.has_preview_snapshot);
-    const totalSnapBadge = snapCnt + (hasPreview ? 1 : 0);
     const runningCnt = bucket?.loaded
       ? snapItems.filter((s) => s.status === "running").length
       : sess.running_snapshot_count || 0;
     const isExpanded = Boolean(expandedSessions[sess.id]);
     const showAllSnaps = Boolean(showAllSnapsBySession[sess.id]);
-    const previewBusy = previewReplayBusySessionId === sess.id;
 
     // Show all pinned + newest unpinned up to 5 by default
     const DEFAULT_VISIBLE_SNAPS = 5;
@@ -479,44 +562,217 @@ export function ProjectSidebar({
       (s) => !s.pinned && s.status !== "running"
     ).length;
 
+    const handleSessionRowClick = () => {
+      const next = !isExpanded;
+      setExpandedSessions((prev) => ({ ...prev, [sess.id]: next }));
+      if (next) {
+        void onLoadSessionSnapshots?.(sess.id);
+      }
+      if (onSelectSnapshot) {
+        onSelectSnapshot(sess, null, proj);
+      } else {
+        onSelectSession(sess, proj);
+      }
+    };
+
+    const renderSessionActionItems = (closeMenu?: () => void) => (
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            closeMenu?.();
+            const next = !isExpanded;
+            setExpandedSessions((prev) => ({ ...prev, [sess.id]: next }));
+            if (next) void onLoadSessionSnapshots?.(sess.id);
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+        >
+          {isExpanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+          )}
+          {isExpanded ? "收起运行快照" : "展开运行快照"}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            closeMenu?.();
+            setRenameSession(sess);
+            setRenameSessionDraft(sess.title || "");
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+        >
+          <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+          重命名会话
+        </button>
+        {!opts?.isOrphan && (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu?.();
+              void handleForkSession(sess, proj);
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+          >
+            <GitFork className="h-3.5 w-3.5 text-muted-foreground" />
+            分叉为新会话
+          </button>
+        )}
+        {!opts?.isOrphan && (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu?.();
+              void handleToggleSessionPin(sess);
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+          >
+            {sess.pinned ? (
+              <PinOff className="h-3.5 w-3.5 text-muted-foreground" />
+            ) : (
+              <Pin className="h-3.5 w-3.5 text-muted-foreground" />
+            )}
+            {sess.pinned ? "取消置顶" : "置顶会话"}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            closeMenu?.();
+            handleExportSessionZip(sess);
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+        >
+          <Download className="h-3.5 w-3.5 text-muted-foreground" />
+          导出会话包
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            closeMenu?.();
+            void handleCopySessionId(sess);
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+        >
+          <Copy className="h-3.5 w-3.5 text-muted-foreground" />
+          复制会话 ID
+        </button>
+
+        <div className="my-1 border-t border-border/60" />
+
+        {!sess.is_temporary && persistentProjects.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu?.();
+              setMoveSessionTarget(sess);
+              const firstAvail = persistentProjects.find((p) => p.id !== sess.project_id);
+              setMoveDestProjectId(firstAvail?.id || persistentProjects[0]?.id || "");
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+          >
+            <MoveRight className="h-3.5 w-3.5 text-muted-foreground" />
+            移入工作流
+          </button>
+        )}
+        {!opts?.isOrphan && (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu?.();
+              void handleToggleSessionArchive(sess);
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+          >
+            <Archive className="h-3.5 w-3.5 text-muted-foreground" />
+            {sess.archived ? "取消归档" : "归档折叠"}
+          </button>
+        )}
+        {onPruneUnpinnedSnapshots && snapCnt > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu?.();
+              void onPruneUnpinnedSnapshots(sess.id);
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+          >
+            <Eraser className="h-3.5 w-3.5 text-muted-foreground" />
+            清理未固定快照
+          </button>
+        )}
+
+        <div className="my-1 border-t border-border/60" />
+
+        <button
+          type="button"
+          onClick={() => {
+            closeMenu?.();
+            void handleDeleteSession(sess);
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          删除会话
+        </button>
+      </>
+    );
+
     return (
       <div key={sess.id} className="min-w-0">
         <div
           role="button"
           tabIndex={0}
-          onClick={() => {
-            if (onSelectSnapshot) {
-              onSelectSnapshot(sess, null, proj);
-            } else {
-              onSelectSession(sess, proj);
-            }
+          onClick={handleSessionRowClick}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setSessionCtxMenu({
+              sess,
+              proj,
+              isOrphan: opts?.isOrphan,
+              x: e.clientX,
+              y: e.clientY,
+            });
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              if (onSelectSnapshot) {
-                onSelectSnapshot(sess, null, proj);
-              } else {
-                onSelectSession(sess, proj);
-              }
+              handleSessionRowClick();
             }
           }}
           className={cn(
-            "group flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-colors",
+            "group/sess relative flex min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-md px-1.5 py-1.5 text-[12px] transition-colors",
             isLiveSelected
-              ? "bg-primary/12 text-foreground ring-1 ring-primary/35"
+              ? "bg-primary/12 font-medium text-foreground"
               : isActive
-              ? "bg-accent/55 text-foreground"
-              : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+              ? "bg-accent/55 font-medium text-foreground"
+              : "text-muted-foreground hover:bg-accent/55 hover:text-foreground"
           )}
         >
+          {isActive && (
+            <span
+              aria-hidden="true"
+              className={cn(
+                "pointer-events-none absolute top-1 bottom-1 left-0 w-[2.5px] rounded-full",
+                isLiveSelected ? "bg-primary" : "bg-primary/50"
+              )}
+            />
+          )}
+
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <button
               type="button"
               aria-label={isExpanded ? "收起运行快照" : "展开运行快照"}
               title={isExpanded ? "收起此会话的运行快照" : "展开查看运行快照"}
               onClick={(e) => toggleSessionExpand(sess, e)}
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground/80 hover:bg-background/70 hover:text-foreground"
+              className={cn(
+                "flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors hover:bg-background/70 hover:text-foreground",
+                snapCnt > 0 || isExpanded
+                  ? "text-muted-foreground"
+                  : "text-muted-foreground/40"
+              )}
             >
               {isExpanded ? (
                 <ChevronDown className="h-3 w-3" />
@@ -530,58 +786,37 @@ export function ProjectSidebar({
                 title="有运行中的快照"
               />
             ) : sess.pinned ? (
-              <Pin className="h-3 w-3 shrink-0 text-primary" />
-            ) : (
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/40" />
-            )}
-            <span className="truncate font-medium" title={sess.title || sess.id}>
+              <Pin className="h-2.5 w-2.5 shrink-0 text-primary" />
+            ) : null}
+            <span className="truncate leading-tight" title={sess.title || sess.id}>
               {sess.title || sess.id}
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
-            {totalSnapBadge > 0 && (
-              <button
-                type="button"
-                onClick={(e) => toggleSessionExpand(sess, e)}
-                className={cn(
-                  "rounded px-1 py-0.5 font-mono text-[10px] tabular-nums transition-colors",
-                  hasPreview
-                    ? "bg-warning/18 text-warning hover:bg-warning/25"
-                    : "bg-muted text-muted-foreground hover:text-foreground"
-                )}
-                title={`${snapCnt} 条运行快照${hasPreview ? " + 1 条临时试抽" : ""}`}
-              >
-                {totalSnapBadge}
-              </button>
-            )}
-            {onRunPreviewReplay && (
-              <button
-                type="button"
-                disabled={previewBusy}
-                aria-label="试抽重放"
-                title="脱离队列直接试抽一次（生成唯一临时试抽，不改写静态会话）"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setExpandedSessions((prev) => ({ ...prev, [sess.id]: true }));
-                  void onRunPreviewReplay(sess);
-                }}
-                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-warning group-hover:opacity-100 focus:opacity-100"
-              >
-                {previewBusy ? (
-                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
-                ) : (
-                  <Dices className="h-3 w-3" />
-                )}
-              </button>
-            )}
+          {snapCnt > 0 && (
+            <button
+              type="button"
+              onClick={(e) => toggleSessionExpand(sess, e)}
+              className={cn(
+                "shrink-0 rounded-full px-1.5 py-px font-mono text-[10px] leading-tight tabular-nums transition-opacity group-hover/sess:opacity-0 group-focus-within/sess:opacity-0",
+                isActive
+                  ? "bg-primary/18 text-primary"
+                  : "bg-muted/85 text-muted-foreground"
+              )}
+              title={`${snapCnt} 条运行快照`}
+            >
+              {snapCnt}
+            </button>
+          )}
+
+          <div className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-popover px-0.5 py-0.5 opacity-0 shadow-sm ring-1 ring-border/75 transition-opacity group-hover/sess:pointer-events-auto group-hover/sess:opacity-100 group-focus-within/sess:pointer-events-auto group-focus-within/sess:opacity-100">
             <Popover>
               <PopoverTrigger asChild>
                 <button
                   type="button"
                   aria-label={`会话 ${sess.title || sess.id} 操作`}
                   onClick={(e) => e.stopPropagation()}
-                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 >
                   <MoreHorizontal className="h-3.5 w-3.5" />
                 </button>
@@ -589,75 +824,10 @@ export function ProjectSidebar({
               <PopoverContent
                 container={portalContainer}
                 align="end"
-                className="w-40 p-1"
+                className="w-44 p-1"
                 onClick={(e) => e.stopPropagation()}
               >
-                {onRunPreviewReplay && (
-                  <button
-                    type="button"
-                    disabled={previewBusy}
-                    onClick={() => {
-                      setExpandedSessions((prev) => ({ ...prev, [sess.id]: true }));
-                      void onRunPreviewReplay(sess);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                  >
-                    <Dices className="h-3.5 w-3.5 text-warning" />
-                    试抽重放
-                  </button>
-                )}
-                {!opts?.isOrphan && (
-                  <button
-                    type="button"
-                    onClick={() => void handleForkSession(sess, proj)}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                  >
-                    <GitFork className="h-3.5 w-3.5 text-muted-foreground" />
-                    分叉为新会话
-                  </button>
-                )}
-                {!opts?.isOrphan && (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleSessionPin(sess)}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                  >
-                    <Pin className="h-3.5 w-3.5 text-muted-foreground" />
-                    {sess.pinned ? "取消置顶" : "置顶会话"}
-                  </button>
-                )}
-                {!opts?.isOrphan && (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleSessionArchive(sess)}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                  >
-                    <Archive className="h-3.5 w-3.5 text-muted-foreground" />
-                    {sess.archived ? "取消归档" : "归档折叠"}
-                  </button>
-                )}
-                {!sess.is_temporary && persistentProjects.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoveSessionTarget(sess);
-                      const firstAvail = persistentProjects.find((p) => p.id !== sess.project_id);
-                      setMoveDestProjectId(firstAvail?.id || persistentProjects[0]?.id || "");
-                    }}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
-                  >
-                    <MoveRight className="h-3.5 w-3.5 text-muted-foreground" />
-                    移入项目
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteSession(sess)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  删除会话
-                </button>
+                {renderSessionActionItems()}
               </PopoverContent>
             </Popover>
           </div>
@@ -665,29 +835,16 @@ export function ProjectSidebar({
 
         {/* 3rd-Tier Nested Run Snapshots under this Session */}
         {isExpanded && (
-          <div className="mb-1 ml-3 mt-0.5 space-y-0.5 border-l border-border/70 pl-2">
-            {/* Compact snapshot micro-toolbar */}
-            <div className="flex items-center justify-between gap-1 px-1 py-0.5 text-[10.5px] text-muted-foreground">
-              <div className="flex items-center gap-1">
-                {onRunPreviewReplay && (
-                  <button
-                    type="button"
-                    disabled={previewBusy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void onRunPreviewReplay(sess);
-                    }}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-                    title="试抽一次（覆盖唯一临时试抽槽位，不改写静态会话）"
-                  >
-                    {previewBusy ? (
-                      <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
-                    ) : (
-                      <Dices className="h-2.5 w-2.5 text-warning" />
-                    )}
-                    试抽
-                  </button>
-                )}
+          <div className="mb-1 ml-2.5 mt-0.5 space-y-0.5 border-l border-border/50 pl-2">
+            {/* Compact snapshot micro-header */}
+            {(snapItems.length > 0 || bucket?.loading) && (
+              <div className="flex items-center justify-between gap-1 px-1 py-0.5 text-[10px] text-muted-foreground/75">
+                <div className="flex min-w-0 items-center gap-1">
+                  <span className="whitespace-nowrap font-medium">
+                    运行快照{snapItems.length > 0 ? ` · ${snapItems.length}` : ""}
+                  </span>
+                  {bucket?.loading && <Loader2 className="h-2.5 w-2.5 shrink-0 motion-safe:animate-spin" />}
+                </div>
                 {onPruneUnpinnedSnapshots && unpinnedFinishedCount > 0 && (
                   <button
                     type="button"
@@ -695,71 +852,14 @@ export function ProjectSidebar({
                       e.stopPropagation();
                       void onPruneUnpinnedSnapshots(sess.id);
                     }}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive"
+                    className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive"
                     title={`清理本会话 ${unpinnedFinishedCount} 条未固定快照`}
                   >
-                    清理({unpinnedFinishedCount})
+                    清理
                   </button>
                 )}
               </div>
-              {bucket?.loading && <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />}
-            </div>
-
-            {/* Ephemeral single-slot Preview Snapshot */}
-            {previewSnap && (() => {
-              const isSelectedPreview = isActive && activeSnapshotRef === "preview";
-              const previewPrompt = extractSnapSummary(previewSnap);
-              return (
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectSnapshot?.(sess, "preview", proj)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelectSnapshot?.(sess, "preview", proj);
-                    }
-                  }}
-                  title={previewPrompt ? `临时试抽 · seed ${previewSnap.seed}\n${previewPrompt.slice(0, 140)}` : `临时试抽 · seed ${previewSnap.seed}`}
-                  className={cn(
-                    "group/snap flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-md border border-dashed px-1.5 py-1 text-[11px] transition-colors",
-                    isSelectedPreview
-                      ? "border-warning/70 bg-warning/15 text-foreground"
-                      : "border-warning/35 bg-warning/5 text-muted-foreground hover:bg-warning/12 hover:text-foreground"
-                  )}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    {isSelectedPreview ? (
-                      activeSnapshotUnlockSeed ? (
-                        <Unlock className="h-3 w-3 shrink-0 text-warning" />
-                      ) : (
-                        <Lock className="h-3 w-3 shrink-0 text-warning" />
-                      )
-                    ) : (
-                      <Dices className="h-3 w-3 shrink-0 text-warning" />
-                    )}
-                    <span className="truncate font-medium text-warning">临时试抽</span>
-                    <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
-                      #{previewSnap.seed}
-                    </span>
-                  </div>
-                  {onClearPreviewSnapshot && (
-                    <button
-                      type="button"
-                      aria-label="清除临时试抽"
-                      title="清除临时试抽"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onClearPreviewSnapshot(sess.id);
-                      }}
-                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-destructive group-hover/snap:opacity-100"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  )}
-                </div>
-              );
-            })()}
+            )}
 
             {/* Formal ComfyUI Run Snapshots */}
             {visibleSnaps.map((snap) => {
@@ -772,7 +872,7 @@ export function ProjectSidebar({
               const tipParts = [
                 `快照 #${snap.id} · seed ${snap.seed}`,
                 snap.source_snapshot_id
-                  ? `复现自 ${snap.source_snapshot_id === "preview" ? "临时试抽" : `#${snap.source_snapshot_id}`}${snap.seed_unlocked ? "（换种）" : ""}`
+                  ? `复现自 #${snap.source_snapshot_id}${snap.seed_unlocked ? "（换种）" : ""}`
                   : "",
                 summaryText ? summaryText.slice(0, 140) : "",
               ].filter(Boolean);
@@ -791,12 +891,22 @@ export function ProjectSidebar({
                   }}
                   title={tipParts.join("\n")}
                   className={cn(
-                    "group/snap flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-md px-1.5 py-1 text-[11px] transition-colors",
+                    "group/snap relative flex min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-md px-1.5 py-1 text-[11px] transition-colors",
                     isSelectedSnap
-                      ? "bg-primary/15 text-foreground ring-1 ring-primary/45"
-                      : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                      ? "bg-primary/14 font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-accent/55 hover:text-foreground"
                   )}
                 >
+                  {isSelectedSnap && (
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "pointer-events-none absolute top-1 bottom-1 left-0 w-[2px] rounded-full",
+                        activeSnapshotUnlockSeed ? "bg-warning" : "bg-primary"
+                      )}
+                    />
+                  )}
+
                   <div className="flex min-w-0 flex-1 items-center gap-1.5">
                     {isSelectedSnap ? (
                       activeSnapshotUnlockSeed ? (
@@ -818,61 +928,66 @@ export function ProjectSidebar({
                         )}
                       />
                     )}
-                    <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums">
+                    <span className="shrink-0 font-mono text-[10.5px] font-semibold tabular-nums text-foreground/90">
                       #{snap.id}
                     </span>
-                    <span className="truncate font-mono text-[10px] opacity-80 tabular-nums">
-                      {snap.source_snapshot_id
-                        ? `↳${snap.source_snapshot_id === "preview" ? "试" : snap.source_snapshot_id} · `
-                        : ""}
+                    {snap.source_snapshot_id && (
+                      <span className="shrink-0 font-mono text-[9.5px] text-primary/80 tabular-nums">
+                        ↳{snap.source_snapshot_id === "preview" ? "试" : snap.source_snapshot_id}
+                      </span>
+                    )}
+                    <span className="truncate font-mono text-[10px] text-muted-foreground/75 tabular-nums">
                       {formatSnapShortTime(snap.finished_at || snap.created_at) || `s:${snap.seed}`}
                     </span>
                     {snap.pinned && (
-                      <Pin className="h-2.5 w-2.5 shrink-0 text-primary" />
+                      <Pin className="h-2.5 w-2.5 shrink-0 text-primary/85" />
                     )}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    {firstImg && (
-                      <img
-                        src={firstImg.url}
-                        alt=""
-                        className="h-4 w-4 shrink-0 rounded-[3px] border border-border/70 object-cover"
-                      />
-                    )}
-                    {onToggleSnapshotPin && (
-                      <button
-                        type="button"
-                        aria-label={snap.pinned ? "取消固定" : "固定快照"}
-                        title={snap.pinned ? "取消固定" : "固定留存"}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onToggleSnapshotPin(snap);
-                        }}
-                        className="hidden h-4 w-4 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground group-hover/snap:flex"
-                      >
-                        {snap.pinned ? (
-                          <PinOff className="h-2.5 w-2.5" />
-                        ) : (
-                          <Pin className="h-2.5 w-2.5" />
-                        )}
-                      </button>
-                    )}
-                    {onDeleteSnapshot && (
-                      <button
-                        type="button"
-                        aria-label="删除快照"
-                        title="删除快照"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onDeleteSnapshot(snap);
-                        }}
-                        className="hidden h-4 w-4 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-destructive group-hover/snap:flex"
-                      >
-                        <Trash2 className="h-2.5 w-2.5" />
-                      </button>
-                    )}
-                  </div>
+                  {firstImg && (
+                    <img
+                      src={firstImg.url}
+                      alt=""
+                      className="h-[18px] w-[18px] shrink-0 rounded-[3px] border border-border/70 object-cover transition-opacity group-hover/snap:opacity-0"
+                    />
+                  )}
+
+                  {(onToggleSnapshotPin || onDeleteSnapshot) && (
+                    <div className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded bg-popover px-0.5 py-0.5 opacity-0 shadow-sm ring-1 ring-border/75 transition-opacity group-hover/snap:pointer-events-auto group-hover/snap:opacity-100 group-focus-within/snap:pointer-events-auto group-focus-within/snap:opacity-100">
+                      {onToggleSnapshotPin && (
+                        <button
+                          type="button"
+                          aria-label={snap.pinned ? "取消固定" : "固定快照"}
+                          title={snap.pinned ? "取消固定" : "固定留存"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onToggleSnapshotPin(snap);
+                          }}
+                          className="flex h-4 w-4 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          {snap.pinned ? (
+                            <PinOff className="h-2.5 w-2.5" />
+                          ) : (
+                            <Pin className="h-2.5 w-2.5" />
+                          )}
+                        </button>
+                      )}
+                      {onDeleteSnapshot && (
+                        <button
+                          type="button"
+                          aria-label="删除快照"
+                          title="删除快照"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onDeleteSnapshot(snap);
+                          }}
+                          className="flex h-4 w-4 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-destructive"
+                        >
+                          <Trash2 className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -884,7 +999,7 @@ export function ProjectSidebar({
                   e.stopPropagation();
                   setShowAllSnapsBySession((prev) => ({ ...prev, [sess.id]: true }));
                 }}
-                className="w-full rounded px-1.5 py-0.5 text-left text-[10.5px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                className="w-full rounded px-1.5 py-0.5 text-left text-[10.5px] text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground"
               >
                 展开其余 {hiddenSnapCount} 条快照
               </button>
@@ -896,15 +1011,15 @@ export function ProjectSidebar({
                   e.stopPropagation();
                   setShowAllSnapsBySession((prev) => ({ ...prev, [sess.id]: false }));
                 }}
-                className="w-full rounded px-1.5 py-0.5 text-left text-[10.5px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                className="w-full rounded px-1.5 py-0.5 text-left text-[10.5px] text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground"
               >
                 收起历史快照
               </button>
             )}
 
-            {!bucket?.loading && !previewSnap && snapItems.length === 0 && (
-              <div className="px-1.5 py-1 text-[10.5px] text-muted-foreground/75">
-                暂无快照，运行或点「试抽」生成
+            {!bucket?.loading && snapItems.length === 0 && (
+              <div className="px-1.5 py-1 text-[10px] text-muted-foreground/70">
+                暂无运行快照，运行工作流后自动沉淀
               </div>
             )}
           </div>
@@ -930,17 +1045,14 @@ export function ProjectSidebar({
     const isActiveProj = proj.id === activeProjectId;
 
     return (
-      <div
-        key={proj.id}
-        className={cn(
-          "rounded-xl border transition-colors",
-          isActiveProj
-            ? "border-primary/30 bg-card/90"
-            : "border-transparent bg-transparent hover:border-border/70"
-        )}
-      >
+      <div key={proj.id} className="space-y-0.5">
         <div
-          className="group flex items-center justify-between gap-1 px-2 py-1.5"
+          className={cn(
+            "group/proj relative flex cursor-pointer items-center justify-between gap-1.5 rounded-md px-1.5 py-1.5 transition-colors",
+            isActiveProj
+              ? "bg-accent/45 text-foreground"
+              : "text-foreground/85 hover:bg-accent/40 hover:text-foreground"
+          )}
           onClick={() => onSelectProject(proj)}
         >
           <button
@@ -952,9 +1064,9 @@ export function ProjectSidebar({
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             {isCollapsed ? (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/75" />
             ) : (
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/75" />
             )}
             {proj.disconnected ? (
               <AlertTriangle
@@ -962,36 +1074,50 @@ export function ProjectSidebar({
                 aria-label="工作流文件已失联"
               />
             ) : proj.is_temporary ? (
-              <Clock className="h-3.5 w-3.5 shrink-0 text-warning" />
+              <span title="临时工作流（未保存，重启 ComfyUI 后清除）" className="flex shrink-0 items-center">
+                <Clock className="h-3 w-3 shrink-0 text-warning" />
+              </span>
             ) : (
               <span
                 className={cn(
-                  "h-2 w-2 shrink-0 rounded-full",
-                  isOnline ? "bg-success" : "bg-muted-foreground/35"
+                  "shrink-0 rounded-full",
+                  isOnline
+                    ? "h-2 w-2 bg-success ring-2 ring-success/20"
+                    : "h-1.5 w-1.5 bg-muted-foreground/40"
                 )}
                 title={isOnline ? "ComfyUI 画布在线" : `工作流：${proj.workflow_key}`}
               />
             )}
             <span
-              className="truncate text-xs font-semibold text-foreground"
-              title={proj.is_temporary ? `${proj.name}（临时，重启丢失）` : `${proj.name} (${proj.workflow_key})`}
+              className="truncate text-[12px] font-semibold tracking-tight"
+              title={proj.is_temporary ? `${proj.name}（临时工作流，重启丢失）` : `${proj.name} (${proj.workflow_key})`}
             >
               {proj.name}
             </span>
           </button>
 
-          <div className="flex shrink-0 items-center gap-0.5">
-            {proj.disconnected && (
-              <Badge variant="destructive" className="px-1 py-0 text-[10px]">
+          <div className="flex shrink-0 items-center gap-1 transition-opacity group-hover/proj:opacity-0 group-focus-within/proj:opacity-0">
+            {proj.disconnected ? (
+              <Badge variant="destructive" className="h-4 px-1 py-0 text-[9.5px]">
                 失联
               </Badge>
+            ) : (
+              <>
+                {proj.pinned && <Pin className="h-2.5 w-2.5 text-primary/80" />}
+                <span className="font-mono text-[10px] tabular-nums text-muted-foreground/65">
+                  {activeItems.length}
+                </span>
+              </>
             )}
+          </div>
+
+          <div className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-popover px-0.5 py-0.5 opacity-0 shadow-sm ring-1 ring-border/75 transition-opacity group-hover/proj:pointer-events-auto group-hover/proj:opacity-100 group-focus-within/proj:pointer-events-auto group-focus-within/proj:opacity-100">
             {!proj.disconnected && (
               <button
                 type="button"
                 title={`在「${proj.name}」中新建会话`}
                 onClick={(e) => void handleCreateSessionInProject(proj, e)}
-                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
@@ -1000,9 +1126,9 @@ export function ProjectSidebar({
               <PopoverTrigger asChild>
                 <button
                   type="button"
-                  aria-label={`项目 ${proj.name} 菜单`}
+                  aria-label={`工作流 ${proj.name} 菜单`}
                   onClick={(e) => e.stopPropagation()}
-                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 >
                   <MoreHorizontal className="h-3.5 w-3.5" />
                 </button>
@@ -1024,7 +1150,7 @@ export function ProjectSidebar({
                       className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
                     >
                       <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
-                      重命名项目
+                      重命名工作流
                     </button>
                     <button
                       type="button"
@@ -1032,7 +1158,7 @@ export function ProjectSidebar({
                       className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
                     >
                       <Pin className="h-3.5 w-3.5 text-muted-foreground" />
-                      {proj.pinned ? "取消置顶" : "置顶项目"}
+                      {proj.pinned ? "取消置顶" : "置顶工作流"}
                     </button>
                     <button
                       type="button"
@@ -1046,7 +1172,7 @@ export function ProjectSidebar({
                 )}
                 {proj.is_temporary && (
                   <div className="px-2 py-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                    临时项目仅存内存，重启 ComfyUI 后丢失。在 ComfyUI 中保存该工作流后将自动持久化。
+                    临时工作流仅存内存，重启 ComfyUI 后丢失。在 ComfyUI 中保存后将自动持久化。
                   </div>
                 )}
                 <button
@@ -1055,7 +1181,7 @@ export function ProjectSidebar({
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  {proj.is_temporary ? "删除临时项目" : "删除项目"}
+                  {proj.is_temporary ? "删除临时工作流" : "删除工作流"}
                 </button>
               </PopoverContent>
             </Popover>
@@ -1063,9 +1189,9 @@ export function ProjectSidebar({
         </div>
 
         {!isCollapsed && (
-          <div className="space-y-0.5 px-1.5 pb-1.5 pl-4">
+          <div className="ml-2.5 space-y-0.5 border-l border-border/50 pb-1 pl-2 pt-0.5">
             {activeItems.length === 0 && archivedItems.length === 0 ? (
-              <div className="flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
+              <div className="flex items-center justify-between px-1.5 py-1 text-[11px] text-muted-foreground/80">
                 <span>暂无会话</span>
                 {!proj.disconnected && (
                   <button
@@ -1073,7 +1199,7 @@ export function ProjectSidebar({
                     onClick={(e) => void handleCreateSessionInProject(proj, e)}
                     className="text-primary hover:underline"
                   >
-                    新建
+                    + 新建
                   </button>
                 )}
               </div>
@@ -1087,7 +1213,7 @@ export function ProjectSidebar({
                       onClick={() =>
                         setShowArchivedByProject((prev) => ({ ...prev, [proj.id]: !showArch }))
                       }
-                      className="flex w-full items-center gap-1 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+                      className="flex w-full items-center gap-1 rounded px-1.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground"
                     >
                       {showArch ? (
                         <ChevronDown className="h-3 w-3" />
@@ -1120,135 +1246,174 @@ export function ProjectSidebar({
     );
   }, [sessionsByProject.orphans, q]);
 
+  const unifiedWorkflows = React.useMemo(
+    () => [...persistentProjects, ...tempProjects],
+    [persistentProjects, tempProjects]
+  );
+
+  const visibleWorkflowCount = React.useMemo(
+    () =>
+      unifiedWorkflows.filter((p) =>
+        filterProjectSessions(p, sessionsByProject.map.get(p.id) || []).visible
+      ).length,
+    [unifiedWorkflows, filterProjectSessions, sessionsByProject.map]
+  );
+
+  const hasAnySearchMatch = visibleWorkflowCount + filteredOrphans.length > 0;
+
   return (
-    <aside className="flex h-full min-h-0 flex-col bg-card/50">
-      {/* Top bar: Search + Bind Persisted Workflow */}
-      <div className="flex shrink-0 flex-col gap-2 border-b border-border p-2.5">
+    <aside className="flex h-full min-h-0 flex-col bg-card/45">
+      {/* Top bar: Compact Title + Refresh / Bind + Sleek Search */}
+      <div className="flex shrink-0 flex-col gap-2 border-b border-border/65 px-2.5 py-2.5">
         <div className="flex min-w-0 items-center justify-between gap-1.5">
-          <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
+          <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold tracking-tight text-foreground">
             <FolderKanban className="h-3.5 w-3.5 shrink-0 text-primary" />
-            <span className="truncate whitespace-nowrap">工作流项目</span>
+            <span className="truncate whitespace-nowrap">工作流</span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <Button
               size="icon"
               variant="ghost"
-              title="刷新项目与会话"
+              title="刷新工作流与会话"
               disabled={loading}
               onClick={() => void onRefreshAll()}
-              className="h-6.5 w-6.5 shrink-0"
+              className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+              <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
             </Button>
             <Button
               size="xs"
               variant="outline"
-              title="从 ComfyUI 已保存工作流创建 XCN 项目"
+              title="绑定 ComfyUI 已保存工作流"
               onClick={() => void openBindWorkflowDialog({ type: "create" })}
-              className="shrink-0 whitespace-nowrap"
+              className="h-6 shrink-0 gap-1 whitespace-nowrap px-2 text-[11px]"
             >
-              <FolderPlus className="h-3.5 w-3.5" />
-              绑定工作流
+              <FolderPlus className="h-3 w-3 text-primary/90" />
+              绑定
             </Button>
           </div>
         </div>
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Search className="pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-muted-foreground/75" />
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索项目或会话"
-            className="h-7 pl-7 text-xs"
+            placeholder="搜索工作流或会话"
+            className={cn(
+              "h-7 rounded-md border-border/70 bg-background/60 pl-7 text-[11.5px]",
+              search ? "pr-6" : "pr-2"
+            )}
           />
-        </div>
-      </div>
-
-      {/* Scrollable tree */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-2">
-        {/* Persistent Projects */}
-        <div className="space-y-1">
-          {persistentProjects.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-              <p className="m-0">暂无已绑定工作流的项目</p>
-              <p className="mt-1 mb-2.5 text-[11px] opacity-80">
-                在 ComfyUI 中保存工作流，或点击上方「绑定工作流」登记项目。
-              </p>
-              <Button
-                size="xs"
-                variant="secondary"
-                onClick={() => void openBindWorkflowDialog({ type: "create" })}
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-                绑定已保存工作流
-              </Button>
-            </div>
-          ) : (
-            persistentProjects.map((p) => renderProjectGroup(p))
+          {search && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => setSearch("")}
+              className="absolute top-1/2 right-1.5 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <X className="h-3 w-3" />
+            </button>
           )}
         </div>
+      </div>
 
-        {/* Ephemeral Temporary Projects (Memory-only, lost on restart) */}
-        {tempProjects.length > 0 && (
-          <div className="space-y-1 border-t border-border pt-2.5">
-            <div className="flex items-center justify-between px-1.5">
-              <span
-                className="flex items-center gap-1 text-[11px] font-medium text-warning"
-                title="未保存工作流与拖入图片归为临时项目，重启 ComfyUI 后自动清除"
-              >
-                <Clock className="h-3 w-3" />
-                临时项目 ({tempProjects.length})
-              </span>
-              <Popover open={clearTempOpen} onOpenChange={setClearTempOpen}>
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    className="text-[11px] text-muted-foreground hover:text-destructive"
-                  >
-                    清空临时
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent container={portalContainer} align="end" className="w-56 space-y-2 p-2.5">
-                  <div className="text-xs font-medium text-foreground">清空全部临时项目</div>
-                  <p className="m-0 text-[11px] text-muted-foreground">
-                    将清除内存中所有临时项目、临时会话与临时快照，不影响正式项目。
+      {/* Scrollable unified 3-tier tree: Workflow -> Session -> Run Snapshot */}
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2 py-2">
+        {q && !hasAnySearchMatch ? (
+          <div className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-[11.5px] text-muted-foreground">
+            <p className="m-0">未找到匹配「{search}」的工作流或会话</p>
+            <button
+              type="button"
+              onClick={() => setSearch("")}
+              className="mt-2 text-[11px] font-medium text-primary hover:underline"
+            >
+              清除筛选
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1">
+              {unifiedWorkflows.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-border/75 px-3 py-4 text-center text-xs text-muted-foreground">
+                  <p className="m-0 font-medium text-foreground/85">暂无工作流</p>
+                  <p className="mt-1 mb-2.5 text-[11px] leading-relaxed opacity-80">
+                    在 ComfyUI 中保存工作流，或点上方「绑定」添加。
                   </p>
-                  <div className="flex justify-end gap-1.5">
-                    <Button size="xs" variant="ghost" onClick={() => setClearTempOpen(false)}>
-                      取消
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="destructive"
-                      disabled={busy}
-                      onClick={() => void handleClearTempProjects()}
-                    >
-                      确认清空
-                    </Button>
-                  </div>
-                </PopoverContent>
-              </Popover>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => void openBindWorkflowDialog({ type: "create" })}
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                    绑定已保存工作流
+                  </Button>
+                </div>
+              ) : (
+                unifiedWorkflows.map((p) => renderProjectGroup(p))
+              )}
             </div>
-            {tempProjects.map((p) => renderProjectGroup(p))}
-          </div>
-        )}
 
-        {/* Legacy Orphan Sessions (Read-only staging area until moved or deleted) */}
-        {filteredOrphans.length > 0 && (
-          <div className="space-y-1 border-t border-border pt-2.5">
-            <div className="px-1.5">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                待归属历史会话 ({filteredOrphans.length})
+            {/* Legacy Orphan Sessions (Read-only staging area until moved or deleted) */}
+            {filteredOrphans.length > 0 && (
+              <div className="space-y-1 border-t border-border/55 pt-2.5">
+                <div className="px-1.5 pb-0.5">
+                  <div className="text-[10.5px] font-medium text-muted-foreground">
+                    待归属会话 · {filteredOrphans.length}
+                  </div>
+                  <p className="mt-0.5 mb-0 text-[10px] text-muted-foreground/75">
+                    移入已保存工作流，或删除不再需要的旧会话。
+                  </p>
+                </div>
+                <div className="space-y-0.5">
+                  {filteredOrphans.map((s) => renderSessionRow(s, null, { isOrphan: true }))}
+                </div>
               </div>
-              <p className="mt-0.5 mb-1 text-[10px] text-muted-foreground/80">
-                移入已绑定工作流的项目，或删除不再需要的旧会话。
-              </p>
-            </div>
-            <div className="space-y-0.5">
-              {filteredOrphans.map((s) => renderSessionRow(s, null, { isOrphan: true }))}
-            </div>
-          </div>
+            )}
+          </>
         )}
       </div>
+
+      {/* Subtle footer for clearing memory-only temporary workflows when present */}
+      {tempProjects.length > 0 && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/55 px-2.5 py-1.5 text-[10.5px] text-muted-foreground">
+          <span
+            className="flex min-w-0 items-center gap-1"
+            title="带时钟图标的为未保存临时工作流，重启 ComfyUI 后自动清除"
+          >
+            <Clock className="h-3 w-3 shrink-0 text-warning/85" />
+            <span className="truncate tabular-nums">{tempProjects.length} 个临时工作流</span>
+          </span>
+          <Popover open={clearTempOpen} onOpenChange={setClearTempOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+              >
+                清空
+              </button>
+            </PopoverTrigger>
+            <PopoverContent container={portalContainer} align="end" className="w-56 space-y-2 p-2.5">
+              <div className="text-xs font-medium text-foreground">清空全部临时工作流</div>
+              <p className="m-0 text-[11px] text-muted-foreground">
+                将清除内存中所有未保存的临时工作流及其会话与快照，不影响已保存工作流。
+              </p>
+              <div className="flex justify-end gap-1.5">
+                <Button size="xs" variant="ghost" onClick={() => setClearTempOpen(false)}>
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => void handleClearTempProjects()}
+                >
+                  确认清空
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        </div>
+      )}
 
       {/* Bind / Rebind Persisted ComfyUI Workflow Dialog */}
       <Dialog open={bindDialogMode !== null} onOpenChange={(open) => !open && setBindDialogMode(null)}>
@@ -1260,7 +1425,7 @@ export function ProjectSidebar({
                 : "绑定 ComfyUI 已保存工作流"}
             </DialogTitle>
             <DialogDescription>
-              持久项目必须强归属 ComfyUI 磁盘上已保存的工作流（isPersisted）。
+              持久化工作流必须对应 ComfyUI 磁盘上已保存的工作流文件（isPersisted）。
               {workflowsDir ? ` 当前扫描目录：${workflowsDir}` : ""}
             </DialogDescription>
           </DialogHeader>
@@ -1328,7 +1493,7 @@ export function ProjectSidebar({
 
             {selectedWfKey && (
               <div className="space-y-1">
-                <label className="text-[11px] text-muted-foreground">项目显示名称</label>
+                <label className="text-[11px] text-muted-foreground">工作流显示名称</label>
                 <Input
                   value={customProjectName}
                   onChange={(e) => setCustomProjectName(e.target.value)}
@@ -1348,17 +1513,17 @@ export function ProjectSidebar({
               disabled={!selectedWfKey || busy}
               onClick={() => void handleConfirmBindWorkflow()}
             >
-              {bindDialogMode?.type === "rebind" ? "确认重绑" : "创建项目"}
+              {bindDialogMode?.type === "rebind" ? "确认重绑" : "确认绑定"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Rename Project Dialog */}
+      {/* Rename Workflow Dialog */}
       <Dialog open={renameProject !== null} onOpenChange={(open) => !open && setRenameProject(null)}>
         <DialogContent container={portalContainer} className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>重命名项目</DialogTitle>
+            <DialogTitle>重命名工作流</DialogTitle>
             <DialogDescription>
               仅修改 XCN 显示名称，不会更改 ComfyUI 磁盘工作流文件名。
             </DialogDescription>
@@ -1369,7 +1534,7 @@ export function ProjectSidebar({
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleConfirmRenameProject();
             }}
-            placeholder="输入项目名称"
+            placeholder="输入工作流名称"
           />
           <DialogFooter>
             <Button size="sm" variant="ghost" onClick={() => setRenameProject(null)}>
@@ -1386,7 +1551,7 @@ export function ProjectSidebar({
         </DialogContent>
       </Dialog>
 
-      {/* Delete Project Confirmation Dialog */}
+      {/* Delete Workflow Confirmation Dialog */}
       <Dialog
         open={deleteProjectTarget !== null}
         onOpenChange={(open) => !open && setDeleteProjectTarget(null)}
@@ -1394,10 +1559,10 @@ export function ProjectSidebar({
         <DialogContent container={portalContainer} className="max-w-sm">
           <DialogHeader>
             <DialogTitle>
-              删除{deleteProjectTarget?.is_temporary ? "临时项目" : "项目"}「{deleteProjectTarget?.name}」
+              删除{deleteProjectTarget?.is_temporary ? "临时工作流" : "工作流"}「{deleteProjectTarget?.name}」
             </DialogTitle>
             <DialogDescription>
-              将一并删除该项目下全部会话与运行快照。
+              将一并删除该工作流下全部会话与运行快照。
               {!deleteProjectTarget?.is_temporary
                 ? "不会删除 ComfyUI 磁盘上的工作流 .json 文件。"
                 : ""}
@@ -1419,16 +1584,16 @@ export function ProjectSidebar({
         </DialogContent>
       </Dialog>
 
-      {/* Move Session to Persistent Project Dialog */}
+      {/* Move Session to Persisted Workflow Dialog */}
       <Dialog
         open={moveSessionTarget !== null}
         onOpenChange={(open) => !open && setMoveSessionTarget(null)}
       >
         <DialogContent container={portalContainer} className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>移入工作流项目</DialogTitle>
+            <DialogTitle>移入工作流</DialogTitle>
             <DialogDescription>
-              将会话「{moveSessionTarget?.title || moveSessionTarget?.id}」及其运行快照归属到目标项目。
+              将会话「{moveSessionTarget?.title || moveSessionTarget?.id}」及其运行快照归属到目标工作流。
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-52 space-y-1 overflow-y-auto rounded-lg border border-border p-1.5">
@@ -1467,6 +1632,218 @@ export function ProjectSidebar({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Rename Session Dialog */}
+      <Dialog open={renameSession !== null} onOpenChange={(open) => !open && setRenameSession(null)}>
+        <DialogContent container={portalContainer} className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>重命名会话</DialogTitle>
+            <DialogDescription>
+              修改会话在左侧栏与工作台中的显示名称。
+            </DialogDescription>
+          </DialogHeader>
+          <Input
+            value={renameSessionDraft}
+            onChange={(e) => setRenameSessionDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleConfirmRenameSession();
+            }}
+            placeholder="输入会话名称"
+            autoFocus
+          />
+          <DialogFooter>
+            <Button size="sm" variant="ghost" onClick={() => setRenameSession(null)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              disabled={!renameSessionDraft.trim() || busy}
+              onClick={() => void handleConfirmRenameSession()}
+            >
+              保存名称
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Right-click Context Menu for Session Rows */}
+      {sessionCtxMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const { sess, proj, isOrphan, x, y } = sessionCtxMenu;
+            const bucket = snapshotsBySession[sess.id];
+            const snapItems = bucket?.items || [];
+            const snapCnt = bucket?.loaded ? snapItems.length : sess.snapshot_count || 0;
+            const isExpanded = Boolean(expandedSessions[sess.id]);
+            const close = () => setSessionCtxMenu(null);
+            return (
+              <div
+                ref={ctxMenuRef}
+                role="menu"
+                aria-label={`会话 ${sess.title || sess.id} 右键菜单`}
+                style={{ left: `${x}px`, top: `${y}px` }}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[9999] w-44 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+              >
+                <div className="truncate px-2 py-1 text-[10.5px] font-medium text-muted-foreground">
+                  {sess.title || sess.id}
+                </div>
+                <div className="mb-1 border-t border-border/60" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    const next = !isExpanded;
+                    setExpandedSessions((prev) => ({ ...prev, [sess.id]: next }));
+                    if (next) void onLoadSessionSnapshots?.(sess.id);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                >
+                  {isExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                  )}
+                  {isExpanded ? "收起运行快照" : "展开运行快照"}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    setRenameSession(sess);
+                    setRenameSessionDraft(sess.title || "");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                >
+                  <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                  重命名会话
+                </button>
+                {!isOrphan && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      close();
+                      void handleForkSession(sess, proj);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <GitFork className="h-3.5 w-3.5 text-muted-foreground" />
+                    分叉为新会话
+                  </button>
+                )}
+                {!isOrphan && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      close();
+                      void handleToggleSessionPin(sess);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    {sess.pinned ? (
+                      <PinOff className="h-3.5 w-3.5 text-muted-foreground" />
+                    ) : (
+                      <Pin className="h-3.5 w-3.5 text-muted-foreground" />
+                    )}
+                    {sess.pinned ? "取消置顶" : "置顶会话"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    handleExportSessionZip(sess);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                >
+                  <Download className="h-3.5 w-3.5 text-muted-foreground" />
+                  导出会话包
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    void handleCopySessionId(sess);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                >
+                  <Copy className="h-3.5 w-3.5 text-muted-foreground" />
+                  复制会话 ID
+                </button>
+
+                <div className="my-1 border-t border-border/60" />
+
+                {!sess.is_temporary && persistentProjects.length > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      close();
+                      setMoveSessionTarget(sess);
+                      const firstAvail = persistentProjects.find((p) => p.id !== sess.project_id);
+                      setMoveDestProjectId(firstAvail?.id || persistentProjects[0]?.id || "");
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <MoveRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    移入工作流
+                  </button>
+                )}
+                {!isOrphan && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      close();
+                      void handleToggleSessionArchive(sess);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <Archive className="h-3.5 w-3.5 text-muted-foreground" />
+                    {sess.archived ? "取消归档" : "归档折叠"}
+                  </button>
+                )}
+                {onPruneUnpinnedSnapshots && snapCnt > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      close();
+                      void onPruneUnpinnedSnapshots(sess.id);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent"
+                  >
+                    <Eraser className="h-3.5 w-3.5 text-muted-foreground" />
+                    清理未固定快照
+                  </button>
+                )}
+
+                <div className="my-1 border-t border-border/60" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    void handleDeleteSession(sess);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除会话
+                </button>
+              </div>
+            );
+          })(),
+          portalContainer || document.body
+        )}
     </aside>
   );
 }

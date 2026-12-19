@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  Clock,
   Copy,
   Dices,
   Download,
@@ -229,7 +230,6 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const [deleteSessionOpen, setDeleteSessionOpen] = React.useState(false);
   const [deletingSession, setDeletingSession] = React.useState(false);
   const [nodeRunSnapshots, setNodeRunSnapshots] = React.useState<RunSnapshotItem[]>([]);
-  const [nodePreviewSnapshot, setNodePreviewSnapshot] = React.useState<RunSnapshotItem | null>(null);
   const [snapshotPickerOpen, setSnapshotPickerOpen] = React.useState(false);
   const [snapshotFixBusy, setSnapshotFixBusy] = React.useState(false);
 
@@ -509,8 +509,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (chosenSid) {
           await loadSessionData(chosenSid, { allowCreate: false, projectId: proj.id });
           if (res.action === "restored_temp_from_import" || res.action === "restored_temp_final_only") {
-            showToast(`已导入至临时项目「${proj.name}」（保存工作流后持久化）`);
-            setStatus(`临时项目 · 已还原会话`, "ok");
+            showToast(`已导入至临时工作流「${proj.name}」（保存工作流后持久化）`);
+            setStatus(`临时工作流 · 已还原会话`, "ok");
           }
         } else {
           setActiveSession({ ...DEFAULT_SESSION, id: "", title: "暂无会话", project_id: proj.id });
@@ -518,7 +518,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           setActiveTurns([]);
           setSessionImages([]);
           setAssembled(null);
-          setStatus(`项目「${proj.name}」暂无会话，点击「+ 新会话」创建`, "");
+          setStatus(`工作流「${proj.name}」暂无会话，点击「+ 新会话」创建`, "");
         }
       } catch (err) {
         // Fallback if backend project route unavailable
@@ -527,7 +527,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           activeSessionIdRef.current = fallbackSid;
           await loadSessionData(fallbackSid, { allowCreate: false });
         } else {
-          setStatus(`项目绑定失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+          setStatus(`工作流绑定失败: ${err instanceof Error ? err.message : String(err)}`, "error");
         }
       }
     })();
@@ -608,13 +608,18 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         await refreshAssemblyOnly();
       },
       reloadSession: async (sessionId?: string | null) => {
+        const curState = bridge.getSnapshot().composer_state || {};
         const target =
-          sessionId || String(bridge.getSnapshot().composer_state?.session_id || "");
+          sessionId || String(curState.session_id || "");
         if (deletingPortCountRef.current > 0) {
           deferredReloadRef.current = target;
           return;
         }
         if (target) {
+          activeSessionIdRef.current = target;
+          if (curState.project_id) {
+            activeProjectIdRef.current = String(curState.project_id);
+          }
           await loadSessionData(target);
         }
       },
@@ -786,6 +791,18 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   React.useEffect(() => {
     setOutputUndoStack([]);
   }, [activeSid]);
+
+  const lastNodeSeedRef = React.useRef<number>(Number(snap.seed || 0));
+  React.useEffect(() => {
+    const curSeed = Number(snap.seed || 0);
+    if (curSeed === lastNodeSeedRef.current) return;
+    lastNodeSeedRef.current = curSeed;
+    if (!activeSid || isPureFinalMode) return;
+    const timer = window.setTimeout(() => {
+      void refreshAssemblyOnly(activeSid);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [snap.seed, activeSid, isPureFinalMode, refreshAssemblyOnly]);
 
   const handlePromptChange = React.useCallback(
     (nextPrompt: string) => {
@@ -1865,13 +1882,11 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     const targetSid = String(sidOverride ?? activeSessionIdRef.current ?? "").trim();
     if (!targetSid || isPureFinalMode) {
       setNodeRunSnapshots([]);
-      setNodePreviewSnapshot(null);
       return;
     }
     try {
       const res = await xcnApi.listSessionRunSnapshots(targetSid, 20);
       if (activeSessionIdRef.current === targetSid) {
-        setNodePreviewSnapshot(res.preview_snapshot ?? null);
         setNodeRunSnapshots(res.items || []);
       }
     } catch {
@@ -1882,7 +1897,6 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   React.useEffect(() => {
     if (!activeSid || isPureFinalMode) {
       setNodeRunSnapshots([]);
-      setNodePreviewSnapshot(null);
       return;
     }
     void loadNodeSnapshots(activeSid);
@@ -1900,11 +1914,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     return () => window.removeEventListener("xcn:snapshot-updated", onSnapEv);
   }, [loadNodeSnapshots]);
 
-  const activeNodeSnapshotRef: number | "preview" | null = React.useMemo(() => {
+  const activeNodeSnapshotRef: number | null = React.useMemo(() => {
     const raw =
       activeSession.replay_config?.active_snapshot_id ??
       composerState.active_snapshot_id;
-    if (raw === "preview") return "preview";
     if (typeof raw === "number" && raw > 0) return raw;
     return null;
   }, [activeSession.replay_config?.active_snapshot_id, composerState.active_snapshot_id]);
@@ -1916,9 +1929,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
   const selectedNodeSnapshot = React.useMemo<RunSnapshotItem | null>(() => {
     if (activeNodeSnapshotRef === null) return null;
-    if (activeNodeSnapshotRef === "preview") return nodePreviewSnapshot;
     return nodeRunSnapshots.find((s) => s.id === activeNodeSnapshotRef) || null;
-  }, [activeNodeSnapshotRef, nodePreviewSnapshot, nodeRunSnapshots]);
+  }, [activeNodeSnapshotRef, nodeRunSnapshots]);
 
   const fixedNodeResolvedOutputs = React.useMemo<ResolvedOutput[] | undefined>(() => {
     if (
@@ -1966,7 +1978,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   }, [selectedNodeSnapshot]);
 
   const handleSetNodeSnapshotFix = React.useCallback(
-    async (snapRef: number | "preview" | null, unlockSeed: boolean) => {
+    async (snapRef: number | null, unlockSeed: boolean) => {
       if (!activeSid || snapshotFixBusy) return;
       const effUnlock = snapRef !== null ? Boolean(unlockSeed) : false;
       setSnapshotFixBusy(true);
@@ -1994,9 +2006,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (snapRef === null) {
           setStatus("已切回实时会话模式", "ok");
         } else {
-          const tag = snapRef === "preview" ? "临时试抽" : `快照 #${snapRef}`;
           setStatus(
-            effUnlock ? `已固定${tag}（单独解锁种子）` : `已固定复现${tag}`,
+            effUnlock ? `已固定快照 #${snapRef}（单独解锁种子）` : `已固定复现快照 #${snapRef}`,
             "ok"
           );
         }
@@ -2009,37 +2020,29 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     [activeSid, snapshotFixBusy, bridge, setStatus]
   );
 
-  const handleNodeQuickPreviewReplay = React.useCallback(async () => {
+  const handleNodeQuickTrial = React.useCallback(async () => {
     if (!activeSid || snapshotFixBusy) return;
     setSnapshotFixBusy(true);
     try {
-      const freshSeed = Math.floor(Math.random() * 2147483647) + 1;
-      const res = await xcnApi.replaySessionPreview(activeSid, { seed: freshSeed });
-      if (res.preview_snapshot) {
-        setNodePreviewSnapshot(res.preview_snapshot);
-        const cur = bridge.getSnapshot().composer_state || {};
-        bridge.setSnapshot({
-          composer_state: {
-            ...cur,
-            active_snapshot_id: "preview",
-            snapshot_unlock_seed: false,
-          },
-        });
-        const upd = await xcnApi.updateSession(activeSid, {
-          replay_config: { active_snapshot_id: "preview", snapshot_unlock_seed: false },
-        });
-        if (upd.session) setActiveSession(upd.session);
-        setSnapshotPickerOpen(false);
-        setStatus(`试抽完成（seed ${res.preview_snapshot.seed} · 已锁定复现）`, "ok");
+      const curSnap = bridge.getSnapshot();
+      const targetSeed = Number(curSnap.seed || 0);
+      const res = await xcnApi.runSessionTrial(activeSid, {
+        seed: targetSeed,
+        composer_state: curSnap.composer_state,
+      });
+      if (res.assembled) {
+        updateOutputPreview(res.assembled, activeSid);
       }
+      setSnapshotPickerOpen(false);
+      setStatus(`试算完成（seed ${targetSeed} · 运行所见即所得）`, "ok");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "试抽重放失败", true);
+      showToast(err instanceof Error ? err.message : "试算失败", true);
     } finally {
       setSnapshotFixBusy(false);
     }
-  }, [activeSid, snapshotFixBusy, bridge, setStatus]);
+  }, [activeSid, snapshotFixBusy, bridge, updateOutputPreview, setStatus]);
 
-  const totalNodeSnapCount = nodeRunSnapshots.length + (nodePreviewSnapshot ? 1 : 0);
+  const totalNodeSnapCount = nodeRunSnapshots.length;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5 text-foreground">
@@ -2059,23 +2062,24 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-border bg-card px-2 py-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1">
           {activeProject && (
-            <Badge
-              variant={
-                activeProject.disconnected
-                  ? "destructive"
-                  : activeProject.is_temporary
-                  ? "warning"
-                  : "secondary"
-              }
+            <span
               title={
                 activeProject.is_temporary
-                  ? `临时项目「${activeProject.name}」：重启 ComfyUI 后丢失；保存工作流后自动持久化`
-                  : `工作流项目：${activeProject.workflow_key}`
+                  ? `临时工作流「${activeProject.name}」：重启 ComfyUI 后丢失；保存工作流后自动持久化`
+                  : `当前工作流：${activeProject.workflow_key}`
               }
-              className="max-w-[110px] truncate px-1.5 py-0 text-[10px]"
+              className={cn(
+                "inline-flex h-6.5 max-w-[124px] shrink-0 items-center gap-1 overflow-hidden rounded-md border px-2 text-[11px] font-medium",
+                activeProject.disconnected
+                  ? "border-destructive/40 bg-destructive/12 text-destructive"
+                  : activeProject.is_temporary
+                  ? "border-warning/35 bg-warning/10 text-warning"
+                  : "border-border bg-secondary/70 text-secondary-foreground"
+              )}
             >
-              {activeProject.is_temporary ? `临时·${activeProject.name}` : activeProject.name}
-            </Badge>
+              {activeProject.is_temporary && <Clock className="h-3 w-3 shrink-0" />}
+              <span className="min-w-0 flex-1 truncate">{activeProject.name}</span>
+            </span>
           )}
           <Select
             value={isPureFinalMode ? "" : activeSid}
@@ -2083,7 +2087,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           >
             <SelectTrigger
               className="h-6.5 w-[144px] px-2 text-[11px]"
-              aria-label="切换当前项目会话"
+              aria-label="切换当前工作流会话"
             >
               <SelectValue placeholder={isPureFinalMode ? "仅存结果" : "暂无会话"} />
             </SelectTrigger>
@@ -2116,11 +2120,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                   disabled={snapshotFixBusy}
                   title={
                     activeNodeSnapshotRef !== null
-                      ? `当前为快照复现模式（${
-                          activeNodeSnapshotRef === "preview"
-                            ? "临时试抽"
-                            : `#${activeNodeSnapshotRef}`
-                        }${nodeSnapshotUnlockSeed ? " · 种子已解锁" : " · 完全复现"}），点击切换`
+                      ? `当前为快照复现模式（#${activeNodeSnapshotRef}${
+                          nodeSnapshotUnlockSeed ? " · 种子已解锁" : " · 完全复现"
+                        }），点击切换`
                       : "选择该会话的运行快照进行 Fix 复现（默认：实时会话）"
                   }
                   className={cn(
@@ -2147,8 +2149,6 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                       ? totalNodeSnapCount > 0
                         ? `实时 (${totalNodeSnapCount})`
                         : "实时"
-                      : activeNodeSnapshotRef === "preview"
-                      ? "临时试抽"
                       : `#${activeNodeSnapshotRef}`}
                   </span>
                 </Button>
@@ -2166,12 +2166,12 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                     size="xs"
                     variant="outline"
                     disabled={snapshotFixBusy}
-                    onClick={() => void handleNodeQuickPreviewReplay()}
-                    title="试抽一次并锁定复现（不改写静态会话）"
+                    onClick={() => void handleNodeQuickTrial()}
+                    title="使用节点当前显示种子试算输出（运行将原样复用，所见即所得）"
                     className="h-6 gap-1 px-1.5 text-[10.5px]"
                   >
                     <Dices className="h-3 w-3 text-warning" />
-                    试抽
+                    试算
                   </Button>
                 </div>
 
@@ -2211,33 +2211,6 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                       <span className="text-[10px] text-primary">当前</span>
                     )}
                   </button>
-
-                  {nodePreviewSnapshot && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSnapshotPickerOpen(false);
-                        void handleSetNodeSnapshotFix(
-                          "preview",
-                          activeNodeSnapshotRef === "preview" ? nodeSnapshotUnlockSeed : false
-                        );
-                      }}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-md border border-dashed px-2 py-1.5 text-left text-[11px] transition-colors",
-                        activeNodeSnapshotRef === "preview"
-                          ? "border-warning/70 bg-warning/15 font-medium text-foreground"
-                          : "border-warning/35 bg-warning/5 text-muted-foreground hover:bg-warning/12 hover:text-foreground"
-                      )}
-                    >
-                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                        <Dices className="h-3 w-3 shrink-0 text-warning" />
-                        <span className="truncate text-warning">临时试抽</span>
-                      </span>
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums">
-                        seed {nodePreviewSnapshot.seed}
-                      </span>
-                    </button>
-                  )}
 
                   {nodeRunSnapshots.map((sn) => {
                     const isPicked = activeNodeSnapshotRef === sn.id;
@@ -2290,9 +2263,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                     );
                   })}
 
-                  {!nodePreviewSnapshot && nodeRunSnapshots.length === 0 && (
+                  {nodeRunSnapshots.length === 0 && (
                     <div className="px-2 py-1.5 text-[10.5px] text-muted-foreground">
-                      暂无快照，可点右上「试抽」或运行工作流生成
+                      暂无运行快照，运行工作流后自动沉淀
                     </div>
                   )}
                 </div>
@@ -2505,9 +2478,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                 ) : (
                   <Lock className="h-3 w-3 shrink-0 text-primary" />
                 )}
-                <span className="truncate">
-                  复现{activeNodeSnapshotRef === "preview" ? "临时试抽" : `快照 #${activeNodeSnapshotRef}`}
-                </span>
+                <span className="truncate">复现快照 #{activeNodeSnapshotRef}</span>
                 {selectedNodeSnapshot && (
                   <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
                     {nodeSnapshotUnlockSeed ? "· 换新种子" : `· seed ${selectedNodeSnapshot.seed}`}

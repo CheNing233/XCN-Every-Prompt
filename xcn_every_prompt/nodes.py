@@ -496,8 +496,22 @@ class XCN_EveryPrompt:
 
                 outputs_sig = json.dumps(outputs, ensure_ascii=False, sort_keys=True)
                 rcfg_sig = json.dumps(sess.get("replay_config") or {}, ensure_ascii=False, sort_keys=True)
+                trial_sig = ""
+                try:
+                    rev = db.compute_session_revision(sid)
+                    trial_hit = db.get_session_trial(
+                        sid,
+                        seed=seed,
+                        revision=rev,
+                        external_text=external_text or "",
+                        rules_enabled=bool(state.get("rules_enabled", True)),
+                    )
+                    if trial_hit is not None:
+                        trial_sig = f"trial:{trial_hit.get('seed')}:{trial_hit.get('created_at')}"
+                except Exception:
+                    trial_sig = ""
                 sess_sig = (
-                    f"{sess.get('alias', '')}:{rcfg_sig}:"
+                    f"{sess.get('alias', '')}:{rcfg_sig}:{trial_sig}:"
                     f"{sess['join_mode']}:{sess['append_latest']}:{len(outputs)}:{outputs_sig}:"
                     f"{','.join(img_sig_parts)}:{len(msg_sig_parts)}:{'|'.join(msg_sig_parts)}"
                 )
@@ -570,9 +584,8 @@ class XCN_EveryPrompt:
         if not is_pure_final_early and snapshot_mode_early != "final_only":
             fixed_snap, unlock_seed, requested_snap_ref = self.pipeline.db.resolve_active_fixed_snapshot(sid, state)
             if requested_snap_ref is not None and fixed_snap is None:
-                ref_label = "临时试抽" if requested_snap_ref == "preview" else f"#{requested_snap_ref}"
                 raise ValueError(
-                    f"选中的复现快照「{ref_label}」不存在或已失效，请在工作台或节点顶部切回「实时会话」。"
+                    f"选中的复现快照「#{requested_snap_ref}」不存在或已失效，请在工作台或节点顶部切回「实时会话」。"
                 )
 
         if fixed_snap is not None:

@@ -202,8 +202,8 @@ dialog.xcn-studio-dialog.xcn-scope {
   border-radius: 14px;
   padding: 0;
   margin: auto;
-  width: min(1160px, 94vw);
-  height: min(820px, 90vh);
+  width: min(1320px, 94vw);
+  height: min(860px, 92vh);
   max-width: none;
   max-height: none;
   overflow: hidden;

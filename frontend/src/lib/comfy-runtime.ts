@@ -290,8 +290,32 @@ export async function fetchComfyHistory(maxItems = 40): Promise<ComfyHistoryEntr
   return entries;
 }
 
+export type SeedControlMode = "fixed" | "increment" | "decrement" | "randomize";
+
+export const MAX_SEED = 2147483647;
+
+export function generateRandomSeed(): number {
+  return Math.floor(Math.random() * (MAX_SEED - 1)) + 1;
+}
+
+export function normalizeSeedControlMode(raw: unknown): SeedControlMode {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "fixed" || s === "increment" || s === "decrement" || s === "randomize") {
+    return s;
+  }
+  return "randomize";
+}
+
+export function computeNextSeedAfterRun(currentSeed: number, mode: SeedControlMode): number {
+  const cur = Number.isFinite(currentSeed) ? Math.max(0, Math.floor(currentSeed)) : 0;
+  if (mode === "fixed") return cur;
+  if (mode === "increment") return cur >= MAX_SEED ? 0 : cur + 1;
+  if (mode === "decrement") return cur <= 0 ? MAX_SEED : cur - 1;
+  return generateRandomSeed();
+}
+
 export interface SnapshotFixRunOptions {
-  snapshotId: number | "preview";
+  snapshotId: number;
   unlockSeed: boolean;
   lockedSeed?: number;
 }
@@ -302,15 +326,19 @@ export async function submitComfyPrompt(
     clientId: string;
     sessionId?: string;
     bindSession?: boolean;
-    randomizeSeed?: boolean;
+    seed?: number;
+    syncUnwiredSeeds?: boolean;
     snapshotFix?: SnapshotFixRunOptions | null;
     extraWorkflow?: Record<string, unknown>;
   }
 ): Promise<{ prompt_id: string; number?: number; node_errors?: Record<string, unknown> }> {
   const cloned = JSON.parse(JSON.stringify(apiPrompt)) as ComfyApiPrompt;
-  const freshSeed = Math.floor(Math.random() * 2147483646) + 1;
   const fix = opts.snapshotFix || null;
-  const shouldRandomizeSeeds = fix ? Boolean(fix.unlockSeed) : Boolean(opts.randomizeSeed);
+  const hasExplicitSeed = typeof opts.seed === "number" && Number.isFinite(opts.seed);
+  const runSeed = hasExplicitSeed ? Math.max(0, Math.floor(opts.seed as number)) : generateRandomSeed();
+  const shouldSyncDownstreamSeeds = fix
+    ? Boolean(fix.unlockSeed)
+    : Boolean(opts.syncUnwiredSeeds ?? hasExplicitSeed);
 
   for (const spec of Object.values(cloned)) {
     if (!spec || typeof spec !== "object" || !spec.inputs) continue;
@@ -341,6 +369,8 @@ export async function submitComfyPrompt(
         if (typeof spec.inputs.seed === "number") {
           spec.inputs.seed = fix.lockedSeed;
         }
+      } else if (typeof spec.inputs.seed === "number") {
+        spec.inputs.seed = runSeed;
       }
     }
     if (opts.bindSession && opts.sessionId && spec.class_type === "XCN_Echo") {
@@ -349,10 +379,10 @@ export async function submitComfyPrompt(
         spec.inputs.session_id = opts.sessionId;
       }
     }
-    if (shouldRandomizeSeeds) {
+    if (shouldSyncDownstreamSeeds) {
       for (const seedKey of ["seed", "noise_seed"] as const) {
         if (typeof spec.inputs[seedKey] === "number") {
-          spec.inputs[seedKey] = freshSeed;
+          spec.inputs[seedKey] = runSeed;
         }
       }
     }

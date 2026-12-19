@@ -30,7 +30,12 @@ import {
   type CanvasExportResult,
   type CanvasTabInfo,
 } from "@/lib/canvas-bridge";
-import { inspectApiPrompt } from "@/lib/comfy-runtime";
+import {
+  computeNextSeedAfterRun,
+  generateRandomSeed,
+  inspectApiPrompt,
+  normalizeSeedControlMode,
+} from "@/lib/comfy-runtime";
 
 const EXTENSION_NAME = "xcn.every_prompt.ui";
 
@@ -52,7 +57,10 @@ interface LiteGraphWidget {
   element?: HTMLElement;
   inputEl?: HTMLElement;
   computeLayoutSize?: () => { minHeight: number; minWidth: number };
+  callback?: (...args: unknown[]) => unknown;
+  afterQueued?: (...args: unknown[]) => unknown;
   _xcnHidden?: boolean;
+  _xcnSeedHooked?: boolean;
 }
 
 interface LiteGraphInput {
@@ -952,17 +960,22 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
 
   if (!wPrompt || !wEngine || !wState) return;
 
-  // Hide backing widgets cleanly (keep seed & auto_archive accessible above the workbench)
+  // Hide ALL backing LiteGraph widgets cleanly (seed & control_after_generate are managed in Studio/WebUI;
+  // keeping them serialized preserves 100% backward compatibility with saved workflows & native Queue afterQueued)
   hideLiteGraphWidget(wPrompt);
   hideLiteGraphWidget(wEngine);
   hideLiteGraphWidget(wLlmTask);
   hideLiteGraphWidget(wQueueMode);
+  hideLiteGraphWidget(wSeed);
+  hideLiteGraphWidget(wAutoArchive);
   hideLiteGraphWidget(wState);
 
   // Ensure fixed outputs (prompt, session_id, seed) and deterministic STRING green slot styling
   ensureFixedMetaOutputSlots(node);
 
-  // Assign a unique session_id for freshly created nodes (overwritten synchronously by onConfigure on workflow load)
+  let configuredFromWorkflow = false;
+
+  // Assign a unique session_id & initial random seed for freshly created nodes (overwritten synchronously by onConfigure on workflow load)
   const initialParsed = parseJsonSafe(wState.value);
   if (!isPureFinalSnapshot(initialParsed) && !String(initialParsed.session_id || "").trim()) {
     wState.value = JSON.stringify({
@@ -971,6 +984,9 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       snapshot_mode: initialParsed.snapshot_mode === "final_only" ? "final_only" : "session",
       use_context: initialParsed.use_context !== false,
     });
+  }
+  if (wSeed && Number(wSeed.value || 0) === 0) {
+    wSeed.value = generateRandomSeed();
   }
 
   let cachedSessionSnapshot: SessionSnapshotPayload | null = null;
@@ -1000,12 +1016,68 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
     node.setDirtyCanvas?.(true, true);
   };
 
+  const getControlAfterGenerateWidget = (): LiteGraphWidget | undefined =>
+    node.widgets?.find((w) => w.name === "control_after_generate");
+
+  const hookSeedWidgets = () => {
+    hideLiteGraphWidget(wSeed);
+    hideLiteGraphWidget(wAutoArchive);
+    if (wSeed && !wSeed._xcnSeedHooked) {
+      wSeed._xcnSeedHooked = true;
+      const origCb = wSeed.callback;
+      wSeed.callback = function (...args: unknown[]) {
+        const res = origCb?.apply(this, args);
+        notifyListeners();
+        return res;
+      };
+      // Deterministic single-roll afterQueued even while hidden (ComfyUI's built-in handler skips converted-widget)
+      wSeed.afterQueued = function () {
+        const isSeedWired = Boolean(
+          node.inputs?.some((inp) => inp.name === "seed" && inp.link != null)
+        );
+        if (isSeedWired) return;
+        const mode = normalizeSeedControlMode(
+          getControlAfterGenerateWidget()?.value ?? "randomize"
+        );
+        const cur = Number(wSeed.value || 0);
+        const next = computeNextSeedAfterRun(cur, mode);
+        if (next !== cur) {
+          wSeed.value = next;
+          node.setDirtyCanvas?.(true, true);
+          notifyListeners();
+        }
+      };
+    }
+    const wCtrl = getControlAfterGenerateWidget();
+    if (wCtrl) {
+      hideLiteGraphWidget(wCtrl);
+      if (!wCtrl._xcnSeedHooked) {
+        wCtrl._xcnSeedHooked = true;
+        if (!configuredFromWorkflow) {
+          wCtrl.value = "randomize";
+        }
+        const origCb = wCtrl.callback;
+        wCtrl.callback = function (...args: unknown[]) {
+          const res = origCb?.apply(this, args);
+          notifyListeners();
+          return res;
+        };
+        // Prevent double-roll: wSeed.afterQueued owns the single control_after_generate step
+        wCtrl.afterQueued = () => {};
+      }
+    }
+    node.setDirtyCanvas?.(true, true);
+  };
+
   const getSnapshot = (): NodeStateSnapshot => ({
     prompt: String(wPrompt.value ?? ""),
     engine: String(wEngine.value || "direct"),
     llm_task: String(wLlmTask?.value || "auto"),
     queue_mode: wQueueMode?.value === "live" ? "live" : "frozen",
     seed: Number(wSeed?.value || 0),
+    control_after_generate: normalizeSeedControlMode(
+      getControlAfterGenerateWidget()?.value ?? "randomize"
+    ),
     auto_archive: wAutoArchive ? Boolean(wAutoArchive.value) : true,
     composer_state: getComposerState(),
     wired_image_name: getWiredLoadImageFilename(node),
@@ -1022,6 +1094,10 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
     }
   };
 
+  hookSeedWidgets();
+  window.setTimeout(hookSeedWidgets, 0);
+  window.setTimeout(hookSeedWidgets, 80);
+
   const setSnapshot = (patch: Partial<NodeStateSnapshot>): void => {
     if ("prompt" in patch) wPrompt.value = String(patch.prompt ?? "");
     if ("engine" in patch) wEngine.value = String(patch.engine ?? "direct");
@@ -1030,6 +1106,10 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       wQueueMode.value = patch.queue_mode === "live" ? "live" : "frozen";
     }
     if ("seed" in patch && wSeed) wSeed.value = Number(patch.seed ?? 0);
+    if ("control_after_generate" in patch) {
+      const wCtrl = getControlAfterGenerateWidget();
+      if (wCtrl) wCtrl.value = normalizeSeedControlMode(patch.control_after_generate);
+    }
     if ("auto_archive" in patch && wAutoArchive) {
       wAutoArchive.value = Boolean(patch.auto_archive);
     }
@@ -1326,11 +1406,13 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
         }
       }
     }
+    configuredFromWorkflow = true;
     const r = origConfigure?.apply(this, [info]);
     if (wQueueMode && wQueueMode.value !== "frozen" && wQueueMode.value !== "live") {
       wQueueMode.value = "frozen";
     }
     ensureFixedMetaOutputSlots(this);
+    hookSeedWidgets();
     binding.nodeId = this.id;
     binding.nodeTitle = this.title || "";
     notifyListeners();
@@ -1584,7 +1666,7 @@ async function checkAndPromoteTempProjects(): Promise<void> {
           await node._xcnReloadAndSync?.(mappedSid);
         }
       }
-      showToast(`工作流已保存，临时项目已持久化为「${newProj.name}」`);
+      showToast(`工作流已保存，临时工作流已持久化为「${newProj.name}」`);
       if (typeof window !== "undefined") {
         window.dispatchEvent(
           new CustomEvent("xcn:projects-changed", {

@@ -1,12 +1,13 @@
 import * as React from "react";
 import {
   Check,
+  Clock,
   Dices,
   Download,
-  ImagePlus,
   Loader2,
   Lock,
   Pencil,
+  Play,
   Plus,
   Save,
   Trash2,
@@ -60,7 +61,7 @@ import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useX
 import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
 import { PromptComposer, type StudioTabId } from "@/components/composer/PromptComposer";
 import { OutputPatchbay } from "@/components/assembly/OutputPatchbay";
-import { Badge } from "@/components/ui/badge";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
   ResizableHandle,
@@ -87,6 +88,12 @@ import {
 } from "@/components/ui/select";
 import { SnapshotInspectView } from "./SnapshotInspectView";
 import type { CanvasPortInfo, ComposerStateData, NodeBinding } from "./StudioDialog";
+import {
+  MAX_SEED,
+  generateRandomSeed,
+  normalizeSeedControlMode,
+  type SeedControlMode,
+} from "@/lib/comfy-runtime";
 
 export interface PendingComposerInsert {
   seq: number;
@@ -122,8 +129,11 @@ export interface ComposeTabProps {
   selectedSnapshot?: RunSnapshotItem | null;
   snapshotUnlockSeed?: boolean;
   snapshotActionBusy?: boolean;
-  previewReplayBusy?: boolean;
-  onRunPreviewReplay?: () => void;
+  seed: number;
+  seedControl: SeedControlMode;
+  outputPaneOpen?: boolean;
+  onSeedChange: (nextSeed: number) => void;
+  onSeedControlChange: (nextMode: SeedControlMode) => void;
   onToggleSnapshotUnlockSeed?: (nextUnlock: boolean) => void;
   onExitSnapshotFix?: () => void;
   onToggleSelectedSnapshotPin?: () => Promise<void> | void;
@@ -200,8 +210,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   selectedSnapshot = null,
   snapshotUnlockSeed = false,
   snapshotActionBusy = false,
-  previewReplayBusy = false,
-  onRunPreviewReplay,
+  seed,
+  seedControl,
+  outputPaneOpen = true,
+  onSeedChange,
+  onSeedControlChange,
   onToggleSnapshotUnlockSeed,
   onExitSnapshotFix,
   onToggleSelectedSnapshotPin,
@@ -248,6 +261,15 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const [primaryDismissed, setPrimaryDismissed] = React.useState<boolean>(false);
   const [outputUndoStack, setOutputUndoStack] = React.useState<OutputSpec[][]>([]);
   const [isRunning, setIsRunning] = React.useState(false);
+  const [trialBusy, setTrialBusy] = React.useState(false);
+  const [seedDraft, setSeedDraft] = React.useState<string>(() => String(seed));
+  const seedRef = React.useRef<number>(seed);
+  seedRef.current = seed;
+  const lastAssembledSeedRef = React.useRef<number>(seed);
+
+  React.useEffect(() => {
+    setSeedDraft(String(seed));
+  }, [seed]);
 
   // Rename, Delete-Session & Save-to-Library overlays
   const [renameOpen, setRenameOpen] = React.useState(false);
@@ -262,7 +284,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     storage: typeof window !== "undefined" ? window.localStorage : undefined,
   });
 
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const handoffImportRef = React.useRef<HTMLInputElement | null>(null);
   const isPureFinalMode = Boolean(
     composerState.snapshot_mode === "final_only" &&
@@ -287,16 +308,21 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const deletingPortCountRef = React.useRef<number>(0);
   const deferredReloadRef = React.useRef<string | null>(null);
   const deletingSessionRef = React.useRef<boolean>(false);
+  const switchingSessionRef = React.useRef<boolean>(false);
   const deletedSessionIdsRef = React.useRef<Set<string>>(new Set());
+  const onActiveSessionChangeRef = React.useRef(onActiveSessionChange);
+  onActiveSessionChangeRef.current = onActiveSessionChange;
+  const lastReportedSidRef = React.useRef<string>(activeSid);
 
   const lastLoadedExternalTickRef = React.useRef<number>(0);
 
   React.useEffect(() => {
     setOutputUndoStack([]);
-    if (activeSid) {
-      onActiveSessionChange?.(activeSid);
+    if (activeSid && activeSid !== lastReportedSidRef.current) {
+      lastReportedSidRef.current = activeSid;
+      onActiveSessionChangeRef.current?.(activeSid);
     }
-  }, [activeSid, onActiveSessionChange]);
+  }, [activeSid]);
 
   React.useEffect(() => {
     const ev = externalSessionEvent;
@@ -478,7 +504,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             delete nextCstate.final_snapshot;
             delete nextCstate.session_snapshot;
             setComposerState(nextCstate);
-            onActiveSessionChange?.(fallbackSid);
+            lastReportedSidRef.current = fallbackSid;
+            onActiveSessionChangeRef.current?.(fallbackSid);
             if (binding) {
               binding.setState({ composer_state: nextCstate });
             }
@@ -505,7 +532,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         setActiveTurns(turns);
         setSessionImages(images);
 
-        const baseCstate = overrideState ?? composerState;
+        const baseCstate = overrideState ?? composerStateRef.current;
         const cstate: ComposerStateData =
           sess.replay_config?.privacy_mode === "final_only" && baseCstate.snapshot_mode !== "final_only"
             ? { ...baseCstate, snapshot_mode: "final_only" }
@@ -515,9 +542,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         }
         const asmRes = await xcnApi.assembleSession(sid, {
           composer_state: { ...cstate, session_id: sid },
-          draft_prompt: overridePrompt ?? prompt,
-          seed: Number(binding?.getState().seed ?? 0),
+          draft_prompt: overridePrompt ?? promptRef.current,
+          seed: seedRef.current,
         });
+        lastAssembledSeedRef.current = seedRef.current;
         if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== sid) return null;
         const nextAsm = asmRes.assembled || sessRes.assembled || null;
         setAssembled(nextAsm);
@@ -541,7 +569,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         return null;
       }
     },
-    [binding, composerState, onActiveSessionChange, prompt]
+    [binding, activeProject?.id]
   );
 
   // Sync from bound node whenever Studio opens, binding changes, or an async snapshot restore forks session_id
@@ -599,6 +627,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         }).catch(() => {});
       } else {
         const sid = String(nextCstate.session_id || "default");
+        activeSidRef.current = sid;
+        lastReportedSidRef.current = sid;
         void loadSession(sid, nextCstate, nextPrompt);
       }
     };
@@ -610,6 +640,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       if (binding.getCanvasPorts) {
         setCanvasPorts(binding.getCanvasPorts());
       }
+      if (switchingSessionRef.current) return;
       const st = binding.getState();
       const nodeSid = String(st?.composer_state?.session_id || "");
       if (nodeSid && nodeSid !== activeSidRef.current) {
@@ -1407,6 +1438,87 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     [binding, sessionOutputs]
   );
 
+  // Re-assemble live output preview whenever the displayed seed changes (WYSIWYG wildcards & trial cache match)
+  React.useEffect(() => {
+    if (!active || !activeSid || isPureFinalMode || selectedSnapshot) return;
+    if (seed === lastAssembledSeedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (activeSidRef.current !== activeSid) return;
+      lastAssembledSeedRef.current = seed;
+      void xcnApi
+        .assembleSession(activeSid, {
+          composer_state: { ...composerStateRef.current, session_id: activeSid },
+          draft_prompt: promptRef.current,
+          seed,
+        })
+        .then((res) => {
+          if (activeSidRef.current === activeSid && res.assembled) {
+            setAssembled(res.assembled);
+          }
+        })
+        .catch(() => {});
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [active, activeSid, isPureFinalMode, selectedSnapshot, seed]);
+
+  const handleRunTrial = React.useCallback(
+    async (seedOverride?: number) => {
+      const sid = activeSidRef.current;
+      if (!sid || trialBusy || isPureFinalMode) return;
+      const targetSeed =
+        typeof seedOverride === "number" && Number.isFinite(seedOverride)
+          ? Math.max(0, Math.floor(seedOverride))
+          : seedRef.current;
+      setTrialBusy(true);
+      try {
+        const res = await xcnApi.runSessionTrial(sid, {
+          seed: targetSeed,
+          composer_state: { ...composerStateRef.current, session_id: sid },
+        });
+        if (activeSidRef.current !== sid) return;
+        lastAssembledSeedRef.current = targetSeed;
+        if (res.assembled) {
+          setAssembled(res.assembled);
+          await syncToNode({ assembled: res.assembled }, false);
+        }
+        showToast(
+          res.replayed_seqs.length > 0
+            ? `试算完成（seed ${targetSeed} · 重算 ${res.replayed_seqs.length} 步，运行时所见即所得）`
+            : `试算完成（seed ${targetSeed} · 运行时所见即所得）`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "试算失败", true);
+      } finally {
+        setTrialBusy(false);
+      }
+    },
+    [trialBusy, isPureFinalMode, syncToNode]
+  );
+
+  const handleRollSeedAndTrial = React.useCallback(() => {
+    const freshSeed = generateRandomSeed();
+    onSeedChange(freshSeed);
+    void handleRunTrial(freshSeed);
+  }, [onSeedChange, handleRunTrial]);
+
+  const commitSeedDraft = React.useCallback(() => {
+    const trimmed = seedDraft.trim();
+    if (!trimmed) {
+      setSeedDraft(String(seed));
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setSeedDraft(String(seed));
+      return;
+    }
+    const clamped = Math.max(0, Math.min(MAX_SEED, Math.floor(parsed)));
+    setSeedDraft(String(clamped));
+    if (clamped !== seed) {
+      onSeedChange(clamped);
+    }
+  }, [seedDraft, seed, onSeedChange]);
+
   const handleRulesEnabledChange = React.useCallback(
     async (enabled: boolean) => {
       const nextCstate: ComposerStateData = {
@@ -1419,8 +1531,9 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         const res = await xcnApi.assembleSession(activeSid, {
           composer_state: nextCstate,
           draft_prompt: prompt,
-          seed: Number(binding?.getState().seed ?? 0),
+          seed: seedRef.current,
         });
+        lastAssembledSeedRef.current = seedRef.current;
         setAssembled(res.assembled || null);
         await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, false);
       } catch (err) {
@@ -1431,29 +1544,55 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   );
 
   const handleSwitchSession = React.useCallback(
-    async (nextSid: string) => {
-      if (!nextSid || nextSid === activeSid) return;
+    async (nextSid: string, opts?: { fromParent?: boolean }) => {
+      if (!nextSid || nextSid === activeSidRef.current) return;
+      switchingSessionRef.current = true;
       sessionGenRef.current += 1;
       activeSidRef.current = nextSid;
+      lastReportedSidRef.current = nextSid;
       const reqGen = sessionGenRef.current;
       const nextCstate: ComposerStateData = {
-        ...composerState,
+        ...composerStateRef.current,
         session_id: nextSid,
-        snapshot_mode: isPureFinalMode ? "session" : composerState.snapshot_mode || "session",
+        snapshot_mode: isPureFinalMode ? "session" : composerStateRef.current.snapshot_mode || "session",
         context_turn_ids: [],
         context_message_ids: [],
         cached_output_snapshot: null,
       };
       delete nextCstate.final_snapshot;
       delete nextCstate.session_snapshot;
+      delete nextCstate.active_snapshot_id;
+      delete nextCstate.snapshot_unlock_seed;
       setComposerState(nextCstate);
-      const nextAsm = await loadSession(nextSid, nextCstate, prompt);
-      if (activeSidRef.current !== nextSid || sessionGenRef.current !== reqGen || nextAsm === null) {
-        return;
+      if (!opts?.fromParent) {
+        onActiveSessionChangeRef.current?.(nextSid);
       }
-      await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
+      // Sync binding session_id BEFORE loadSession calls binding.syncOutputPorts()
+      // so subscribeState never observes a stale old nodeSid mid-switch!
+      if (binding?.setState) {
+        binding.setState({ composer_state: nextCstate });
+      }
+      try {
+        const nextAsm = await loadSession(nextSid, nextCstate, promptRef.current);
+        if (activeSidRef.current !== nextSid || sessionGenRef.current !== reqGen || nextAsm === null) {
+          return;
+        }
+        const srvSnapRef = nextAsm.session?.replay_config?.active_snapshot_id;
+        const srvUnlock = Boolean(nextAsm.session?.replay_config?.snapshot_unlock_seed);
+        const syncedCstate: ComposerStateData = {
+          ...nextCstate,
+          ...(typeof srvSnapRef === "number" && srvSnapRef > 0
+            ? { active_snapshot_id: srvSnapRef, snapshot_unlock_seed: srvUnlock }
+            : {}),
+        };
+        await syncToNode({ composer_state: syncedCstate, assembled: nextAsm }, true);
+      } finally {
+        if (sessionGenRef.current === reqGen) {
+          switchingSessionRef.current = false;
+        }
+      }
     },
-    [activeSid, composerState, isPureFinalMode, loadSession, prompt, syncToNode]
+    [binding, isPureFinalMode, loadSession, syncToNode]
   );
 
   React.useEffect(() => {
@@ -1461,6 +1600,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     if (!extSid) {
       if (selectedSessionId === "" && activeSidRef.current) {
         activeSidRef.current = "";
+        lastReportedSidRef.current = "";
         setComposerState((prev) => ({ ...prev, session_id: "" }));
         setActiveSession({ ...DEFAULT_SESSION, id: "", title: "暂无会话" });
         setActiveMessages([]);
@@ -1471,7 +1611,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       return;
     }
     if (extSid !== activeSidRef.current) {
-      void handleSwitchSession(extSid);
+      lastReportedSidRef.current = extSid;
+      void handleSwitchSession(extSid, { fromParent: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSessionId]);
@@ -1480,17 +1621,19 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     try {
       const pid = activeProject?.id || activeSession.project_id || undefined;
       if (activeProject?.disconnected) {
-        showToast("当前项目的工作流已失联，请先在左侧栏重绑工作流", true);
+        showToast("当前工作流文件已失联，请先在左侧栏重绑工作流", true);
         return;
       }
+      switchingSessionRef.current = true;
       const res = await xcnApi.createSession("", { project_id: pid });
       const sid = res.session.id;
       deletedSessionIdsRef.current.delete(sid);
       sessionGenRef.current += 1;
       activeSidRef.current = sid;
+      lastReportedSidRef.current = sid;
       const reqGen = sessionGenRef.current;
       const nextCstate: ComposerStateData = {
-        ...composerState,
+        ...composerStateRef.current,
         ...(pid ? { project_id: pid } : {}),
         session_id: sid,
         snapshot_mode: "session",
@@ -1505,7 +1648,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       setPrimaryDismissed(false);
       setEngine("direct");
       setComposerState(nextCstate);
-      const nextAsm = await loadSession(sid, nextCstate, prompt);
+      onActiveSessionChangeRef.current?.(sid);
+      if (binding?.setState) {
+        binding.setState({ engine: "direct", composer_state: nextCstate });
+      }
+      const nextAsm = await loadSession(sid, nextCstate, promptRef.current);
       if (activeSidRef.current === sid && sessionGenRef.current === reqGen && nextAsm !== null) {
         await syncToNode({ engine: "direct", composer_state: nextCstate, assembled: nextAsm }, true);
       }
@@ -1513,12 +1660,15 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       showToast(`已新建会话: ${res.session.title}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      switchingSessionRef.current = false;
     }
-  }, [activeProject, activeSession.project_id, composerState, loadSession, onSessionsChanged, prompt, syncToNode]);
+  }, [activeProject, activeSession.project_id, binding, loadSession, onSessionsChanged, syncToNode]);
 
   const handleDeleteSession = React.useCallback(async () => {
     if (!activeSid || deletingSession || deletingSessionRef.current) return;
     deletingSessionRef.current = true;
+    switchingSessionRef.current = true;
     setDeletingSession(true);
     const targetSid = activeSid;
     deletedSessionIdsRef.current.add(targetSid);
@@ -1544,9 +1694,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       if (nextSid) deletedSessionIdsRef.current.delete(nextSid);
       sessionGenRef.current += 1;
       activeSidRef.current = nextSid;
+      lastReportedSidRef.current = nextSid;
       const reqGen = sessionGenRef.current;
       const nextCstate: ComposerStateData = {
-        ...composerState,
+        ...composerStateRef.current,
         session_id: nextSid,
         context_turn_ids: [],
         context_message_ids: [],
@@ -1556,10 +1707,13 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       delete nextCstate.session_snapshot;
       setSessionsList(surviving);
       setComposerState(nextCstate);
-      onActiveSessionChange?.(nextSid);
+      onActiveSessionChangeRef.current?.(nextSid);
+      if (binding?.setState) {
+        binding.setState({ composer_state: nextCstate });
+      }
       setDeleteSessionOpen(false);
       if (nextSid) {
-        const nextAsm = await loadSession(nextSid, nextCstate, prompt, { allowCreate: false });
+        const nextAsm = await loadSession(nextSid, nextCstate, promptRef.current, { allowCreate: false });
         if (activeSidRef.current === nextSid && sessionGenRef.current === reqGen && nextAsm !== null) {
           await syncToNode({ composer_state: nextCstate, assembled: nextAsm }, true);
         }
@@ -1584,9 +1738,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       deletingSessionRef.current = false;
+      switchingSessionRef.current = false;
       setDeletingSession(false);
     }
-  }, [activeProject, activeSession.project_id, activeSid, composerState, deletingSession, loadSession, onActiveSessionChange, onSessionsChanged, prompt, syncToNode]);
+  }, [activeProject, activeSession.project_id, activeSid, binding, deletingSession, loadSession, onSessionsChanged, syncToNode]);
 
   const handleSnapshotModeChange = React.useCallback(
     async (nextMode: SnapshotMode) => {
@@ -1779,17 +1934,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files?.length) void handleUploadFiles(e.target.files);
-          e.target.value = "";
-        }}
-      />
-      <input
         ref={handoffImportRef}
         type="file"
         accept=".zip,.xcn-session.zip"
@@ -1809,32 +1953,40 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         className="min-h-0 flex-1"
       >
         {/* Left Resizable Pane: Session Header + Timeline + Composer */}
-        <ResizablePanel id="compose-chat" defaultSize="64%" minSize="38%" className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden pr-1">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-2.5 py-2">
-            <div className="flex min-w-[min(260px,100%)] flex-1 items-center gap-1.5">
-              {activeProject && (
-                <Badge
-                  variant={
-                    activeProject.disconnected
-                      ? "destructive"
-                      : activeProject.is_temporary
-                      ? "warning"
-                      : "secondary"
-                  }
-                  className="max-w-[130px] shrink-0 truncate px-1.5 py-0.5 text-[10.5px]"
-                  title={
-                    activeProject.is_temporary
-                      ? `临时项目「${activeProject.name}」（保存工作流后持久化）`
-                      : `所属工作流项目：${activeProject.workflow_key}`
-                  }
-                >
-                  {activeProject.is_temporary ? `临时·${activeProject.name}` : activeProject.name}
-                </Badge>
-              )}
-              <Select value={activeSid} onValueChange={(v) => void handleSwitchSession(v)}>
-                <SelectTrigger className="h-7.5 min-w-0 flex-1 max-w-[230px] text-xs" aria-label="切换会话">
-                  <SelectValue placeholder="暂无会话" />
-                </SelectTrigger>
+        <ResizablePanel
+          id="compose-chat"
+          defaultSize={outputPaneOpen ? "64%" : "100%"}
+          minSize="38%"
+          className={cn(
+            "flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden",
+            outputPaneOpen ? "pr-1" : "pr-0"
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-2">
+            {activeProject && (
+              <span
+                className={cn(
+                  "inline-flex h-7.5 max-w-[148px] shrink-0 items-center gap-1.5 overflow-hidden rounded-md border px-2.5 text-xs font-medium",
+                  activeProject.disconnected
+                    ? "border-destructive/40 bg-destructive/12 text-destructive"
+                    : activeProject.is_temporary
+                    ? "border-warning/35 bg-warning/10 text-warning"
+                    : "border-border bg-secondary/70 text-secondary-foreground"
+                )}
+                title={
+                  activeProject.is_temporary
+                    ? `临时工作流「${activeProject.name}」（保存工作流后持久化）`
+                    : `当前工作流：${activeProject.workflow_key}`
+                }
+              >
+                {activeProject.is_temporary && <Clock className="h-3.5 w-3.5 shrink-0" />}
+                <span className="min-w-0 flex-1 truncate">{activeProject.name}</span>
+              </span>
+            )}
+            <Select value={activeSid} onValueChange={(v) => void handleSwitchSession(v)}>
+              <SelectTrigger className="h-7.5 min-w-[120px] flex-1 max-w-[220px] text-xs" aria-label="切换会话">
+                <SelectValue placeholder="暂无会话" />
+              </SelectTrigger>
               <SelectContent container={portalContainer}>
                 {sessionOptions.map((s) => {
                   const baseTitle = s.alias ? `${s.title} (@${s.alias})` : s.title;
@@ -1917,46 +2069,27 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             >
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {onRunPreviewReplay && activeSid && (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={previewReplayBusy}
-                onClick={() => onRunPreviewReplay()}
-                title="脱离运行队列直接试抽重放（结果存入唯一临时试抽，不改写静态会话）"
-              >
-                {previewReplayBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />
-                ) : (
-                  <Dices className="h-3.5 w-3.5 text-warning" />
-                )}
-                试抽
-              </Button>
-            )}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             <Button
-              size="sm"
+              size="icon"
               variant="outline"
               onClick={handleExportHandoff}
-              title="导出完整会话包（含全部消息、输出配置与图片）"
+              title="导出会话包（含全部消息、输出配置与图片）"
+              aria-label="导出会话包"
+              className="h-7.5 w-7.5 shrink-0"
             >
               <Download className="h-3.5 w-3.5 text-muted-foreground" />
-              导出
             </Button>
             <Button
-              size="sm"
+              size="icon"
               variant="outline"
               onClick={() => handoffImportRef.current?.click()}
               title="导入会话包（还原完整消息、输出配置与图片）"
+              aria-label="导入会话包"
+              className="h-7.5 w-7.5 shrink-0"
             >
               <Upload className="h-3.5 w-3.5 text-muted-foreground" />
-              导入
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()}>
-              <ImagePlus className="h-3.5 w-3.5 text-muted-foreground" />
-              添加图片
             </Button>
           </div>
         </div>
@@ -1973,11 +2106,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             onForkSession={() => onForkSelectedSnapshot?.()}
             onDeleteOrClear={() => onDeleteSelectedSnapshot?.()}
             onPinEchoMedia={onPinSelectedSnapshotEcho}
-            onRerunPreview={
-              selectedSnapshot.is_preview || selectedSnapshot.status === "preview"
-                ? onRunPreviewReplay
-                : undefined
-            }
           />
         ) : (
         <AssistantRuntimeProvider runtime={runtime}>
@@ -2054,11 +2182,13 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         )}
         </ResizablePanel>
 
-        <ResizableHandle withHandle />
+        {outputPaneOpen && (
+          <>
+            <ResizableHandle withHandle />
 
-        {/* Right Resizable Pane: Dedicated Output Patchbay */}
-        <ResizablePanel id="compose-right" defaultSize="36%" minSize="22%" className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden pl-1">
-          {selectedSnapshot && (
+            {/* Right Resizable Pane: WYSIWYG Seed & Trial Strip + Output Patchbay */}
+            <ResizablePanel id="compose-right" defaultSize="36%" minSize="260px" className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden pl-1.5">
+          {selectedSnapshot ? (
             <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/8 px-2.5 py-1.5 text-[11px]">
               <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-foreground">
                 {snapshotUnlockSeed ? (
@@ -2066,13 +2196,87 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 ) : (
                   <Lock className="h-3 w-3 shrink-0 text-primary" />
                 )}
-                <span className="truncate">
-                  输出已锁定自{selectedSnapshot.is_preview ? "临时试抽" : `快照 #${selectedSnapshot.id}`}
-                </span>
+                <span className="truncate">输出已锁定自快照 #{selectedSnapshot.id}</span>
               </span>
               <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                {snapshotUnlockSeed ? "种子已解锁" : `seed ${selectedSnapshot.seed}`}
+                {snapshotUnlockSeed ? `换种 ${seed}` : `seed ${selectedSnapshot.seed}`}
               </span>
+            </div>
+          ) : !isPureFinalMode && (
+            <div className="flex shrink-0 flex-col gap-1.5 rounded-xl border border-border bg-card px-2.5 py-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  disabled={trialBusy || !activeSid}
+                  onClick={handleRollSeedAndTrial}
+                  title="随机换新种子并立即试算"
+                  aria-label="随机换种并试算"
+                  className="h-7.5 w-7.5 shrink-0 text-warning hover:bg-accent hover:text-warning"
+                >
+                  <Dices className="h-3.5 w-3.5" />
+                </Button>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  aria-label="当前运行种子"
+                  title="当前运行种子（运行时先用此种子，提交后按生成后控制更新）"
+                  value={seedDraft}
+                  onChange={(e) => setSeedDraft(e.target.value.replace(/[^\d]/g, ""))}
+                  onBlur={commitSeedDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitSeedDraft();
+                    }
+                  }}
+                  className="h-7.5 min-w-[96px] flex-1 bg-background/60 px-2 font-mono text-xs tabular-nums"
+                />
+                <Select
+                  value={seedControl}
+                  onValueChange={(v) => onSeedControlChange(normalizeSeedControlMode(v))}
+                >
+                  <SelectTrigger
+                    aria-label="生成后控制"
+                    title="生成后控制（与 ComfyUI 原生一致：每次运行提交后执行一次）"
+                    className="h-7.5 w-[72px] shrink-0 px-2 text-xs"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent container={portalContainer}>
+                    <SelectItem value="randomize">随机</SelectItem>
+                    <SelectItem value="fixed">固定</SelectItem>
+                    <SelectItem value="increment">递增</SelectItem>
+                    <SelectItem value="decrement">递减</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={trialBusy || !activeSid}
+                  onClick={() => void handleRunTrial()}
+                  title="使用当前显示种子试算输出（运行将直接复用结果，所见即所得）"
+                  className="h-7.5 shrink-0 gap-1 px-2.5 text-xs"
+                >
+                  {trialBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5 text-primary" />
+                  )}
+                  试算
+                </Button>
+              </div>
+              {assembled?.trial_cached && Number(assembled.trial_seed) === seed && (
+                <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px] text-success">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
+                    <span className="truncate">已试算 · 所见即所得</span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
+                    seed {seed}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -2209,7 +2413,9 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             </Popover>
           </div>
         </div>
-        </ResizablePanel>
+            </ResizablePanel>
+          </>
+        )}
       </ResizablePanelGroup>
 
       <Dialog

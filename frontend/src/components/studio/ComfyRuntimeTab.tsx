@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Dices,
   ExternalLink,
   FileCode2,
   Film,
@@ -25,18 +26,30 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { openImagePreview, type ImagePreviewItem } from "@/components/ui/ImagePreviewModal";
+import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { copyPluginImage } from "@/lib/image-copy";
 import { cn } from "@/lib/utils";
 import type { CanvasTabInfo } from "@/lib/canvas-bridge";
-import type {
-  ComfyApiPrompt,
-  ComfyHistoryEntry,
-  ComfyHistoryMediaItem,
-  ComfyLiveProgress,
-  ComfyLoadedWorkflow,
-  ComfyQueueSnapshot,
+import {
+  MAX_SEED,
+  generateRandomSeed,
+  normalizeSeedControlMode,
+  type ComfyApiPrompt,
+  type ComfyHistoryEntry,
+  type ComfyHistoryMediaItem,
+  type ComfyLiveProgress,
+  type ComfyLoadedWorkflow,
+  type ComfyQueueSnapshot,
+  type SeedControlMode,
 } from "@/lib/comfy-runtime";
 
 export interface ComfyRuntimeTabProps {
@@ -57,9 +70,11 @@ export interface ComfyRuntimeTabProps {
   loading: boolean;
   submitting: boolean;
   bindSession: boolean;
-  randomizeSeed: boolean;
+  seed: number;
+  seedControl: SeedControlMode;
   onBindSessionChange: (v: boolean) => void;
-  onRandomizeSeedChange: (v: boolean) => void;
+  onSeedChange: (nextSeed: number) => void;
+  onSeedControlChange: (nextMode: SeedControlMode) => void;
   onSelectCanvasTab: (tabId: string) => void;
   onUseLiveCanvas: () => void;
   onPingCanvasTabs: () => void;
@@ -104,9 +119,11 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
   loading,
   submitting,
   bindSession,
-  randomizeSeed,
+  seed,
+  seedControl,
   onBindSessionChange,
-  onRandomizeSeedChange,
+  onSeedChange,
+  onSeedControlChange,
   onSelectCanvasTab,
   onUseLiveCanvas,
   onPingCanvasTabs,
@@ -381,17 +398,60 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                   </span>
                 </span>
               </label>
-              <div className="inline-flex items-center gap-1">
-                <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-muted-foreground">
-                  <Switch checked={randomizeSeed} onCheckedChange={onRandomizeSeedChange} />
-                  <span>随机化种子</span>
-                </label>
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                <span className="text-[11.5px] text-muted-foreground">种子</span>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  onClick={() => onSeedChange(generateRandomSeed())}
+                  title="随机生成一个新种子"
+                  aria-label="随机生成新种子"
+                  className="h-6.5 w-6.5 text-warning hover:bg-accent"
+                >
+                  <Dices className="h-3.5 w-3.5" />
+                </Button>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  aria-label="运行种子"
+                  value={String(seed)}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/[^\d]/g, "");
+                    if (!digits) {
+                      onSeedChange(0);
+                      return;
+                    }
+                    const parsed = Number(digits);
+                    if (Number.isFinite(parsed)) {
+                      onSeedChange(Math.max(0, Math.min(MAX_SEED, Math.floor(parsed))));
+                    }
+                  }}
+                  className="h-6.5 w-32 bg-background/60 px-2 font-mono text-[11px] tabular-nums"
+                />
+                <Select
+                  value={seedControl}
+                  onValueChange={(v) => onSeedControlChange(normalizeSeedControlMode(v))}
+                >
+                  <SelectTrigger
+                    aria-label="生成后控制"
+                    title="生成后控制"
+                    className="h-6.5 w-[116px] px-2 text-[11px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent container={portalContainer}>
+                    <SelectItem value="randomize">生成后随机</SelectItem>
+                    <SelectItem value="fixed">生成后固定</SelectItem>
+                    <SelectItem value="increment">生成后递增</SelectItem>
+                    <SelectItem value="decrement">生成后递减</SelectItem>
+                  </SelectContent>
+                </Select>
                 <Popover>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      aria-label="随机化种子说明与兼容性问题"
-                      title="随机化种子说明与兼容性问题"
+                      aria-label="种子与生成后控制说明"
+                      title="种子与生成后控制说明"
                       className="inline-flex h-4 w-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <HelpCircle className="h-3.5 w-3.5" />
@@ -403,27 +463,20 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                     side="top"
                     className="w-[min(23rem,88vw)] space-y-2 p-3 text-xs leading-relaxed"
                   >
-                    <div className="font-semibold text-foreground">随机化种子 · 说明与兼容性提示</div>
+                    <div className="font-semibold text-foreground">种子与生成后控制 · 所见即所得</div>
                     <ul className="m-0 list-disc space-y-1 pl-4 text-[11.5px] text-muted-foreground">
                       <li>
-                        <strong className="text-foreground">工作原理</strong>：提交工作流时，临时把副本中所有数值类型的{" "}
+                        <strong className="text-foreground">先用再换</strong>：点击运行时严格使用当前显示的种子（若已在右侧点过「试算」，将原样复用试算结果）；提交入队后，再按「生成后控制」更新一次，与 ComfyUI 原生行为一致。
+                      </li>
+                      <li>
+                        <strong className="text-foreground">固定复现</strong>：将生成后控制设为「固定」即可在多次运行间保持同一数值种子。
+                      </li>
+                      <li>
+                        <strong className="text-foreground">下游节点同步</strong>：提交时同步写入工作流中未连线的数值{" "}
                         <code className="font-mono text-foreground/90">seed</code> /{" "}
-                        <code className="font-mono text-foreground/90">noise_seed</code> 替换为新随机整数（不会改动原画布节点数值），避免直接调{" "}
-                        <code className="font-mono text-foreground/90">/prompt</code> 时命中缓存出同一张图。
-                      </li>
-                      <li>
-                        <strong className="text-foreground">不跟随画布「生成后控制」</strong>：开启后会覆盖本次提交中所有静态数字种子，即使节点在画布上设为{" "}
-                        <code className="font-mono text-foreground/90">fixed</code> 也会被随机化。
-                      </li>
-                      <li>
-                        <strong className="text-foreground">自定义节点与连线兼容</strong>：使用非标准参数名（非{" "}
-                        <code className="font-mono text-foreground/90">seed</code> /{" "}
-                        <code className="font-mono text-foreground/90">noise_seed</code>）的第三方节点不会被覆盖；若下游节点连自{" "}
-                        <code className="font-mono text-foreground/90">XCN Every Prompt</code> 的固定{" "}
-                        <code className="font-mono text-foreground/90">seed</code> 输出端口，则统一跟随上游连线种子。
-                      </li>
-                      <li>
-                        <strong className="text-foreground">何时关闭</strong>：需要固定种子复现历史图或做 A/B 提示词对比时请关闭此开关。
+                        <code className="font-mono text-foreground/90">noise_seed</code>；若下游连自{" "}
+                        <code className="font-mono text-foreground/90">XCN Every Prompt</code> 的{" "}
+                        <code className="font-mono text-foreground/90">seed</code> 输出口，则自动跟随上游连线。
                       </li>
                     </ul>
                   </PopoverContent>

@@ -473,14 +473,14 @@ def test_comfy_full_run_5step_snapshot_lifecycle_readonly_replay_and_retention(t
     assert settled["finished_at"] > 0
 
 
-def test_studio_preview_replay_single_overwriteable_snapshot(tmp_path: Path, monkeypatch):
+def test_wysiwyg_seed_trial_cache_and_comfy_run_reuse(tmp_path: Path, monkeypatch):
     cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
-    wf_file = wf_dir / "studio-preview.json"
+    wf_file = wf_dir / "studio-trial.json"
     wf_file.write_text('{"nodes": []}', encoding="utf-8")
     (cfg_mgr.wildcards_dir / "mood.txt").write_text("calm\nhappy\ndramatic\n", encoding="utf-8")
 
-    proj = db.create_project(workflow_key="studio-preview.json", name="试抽测试项目")
-    sess = db.create_session(title="试抽会话", project_id=proj["id"])
+    proj = db.create_project(workflow_key="studio-trial.json", name="试算工作流")
+    sess = db.create_session(title="试算会话", project_id=proj["id"])
     sid = sess["id"]
     msg = db.add_message(
         session_id=sid,
@@ -494,61 +494,108 @@ def test_studio_preview_replay_single_overwriteable_snapshot(tmp_path: Path, mon
         meta={"engine": "direct", "replayable": True},
     )
 
-    app, _srv, _lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+    app, _srv, lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_database", lambda: db)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_pipeline", lambda: pipe)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_config_manager", lambda: cfg_mgr)
+
+    replay_calls: list[int] = []
+    orig_replay = pipe.replay_session_pipeline
+
+    def _spy_replay(*args, **kwargs):
+        replay_calls.append(int(kwargs.get("seed") or 0))
+        return orig_replay(*args, **kwargs)
+
+    monkeypatch.setattr(pipe, "replay_session_pipeline", _spy_replay)
+
+    trial_prompt_holder: list[str] = []
 
     async def _run():
         async with TestClient(TestServer(app)) as client:
-            # Replay 3 times out of ComfyRun with different seeds
-            for seed_val in (11, 22, 33):
-                r = await client.post(
-                    f"/xcn_every_prompt/sessions/{sid}/replay",
-                    json={"seed": seed_val},
-                )
-                assert r.status == 200
-                body = await r.json()
-                assert body["ok"] is True
-                assert body["preview_snapshot"] is not None
-                assert body["preview_snapshot"]["is_preview"] is True
-                assert body["preview_snapshot"]["seed"] == seed_val
-
-            # Static session MUST remain untouched!
+            # 1. Run Studio trial with displayed seed=33 (does NOT mutate static session or create run_snapshots)
+            r = await client.post(f"/xcn_every_prompt/sessions/{sid}/replay", json={"seed": 33})
+            assert r.status == 200
+            body = await r.json()
+            assert body["ok"] is True
+            assert body["trial_cached"] is True
+            assert body["trial_seed"] == 33
+            trial_prompt = body["prompt"]
+            trial_prompt_holder.append(trial_prompt)
+            assert "seed=" in trial_prompt
             assert db.get_message(msg["id"])["text"] == "STATIC_BASE"
+            assert replay_calls == [33]
 
-            # Formal ComfyRun snapshot list is untouched (0 items); preview_snapshot holds only the latest (seed=33)
+            # 2. run_snapshots list stays pure (0 items, no preview_snapshot slot)
             r_snaps = await client.get(f"/xcn_every_prompt/sessions/{sid}/run_snapshots")
             assert r_snaps.status == 200
             snaps_data = await r_snaps.json()
             assert snaps_data["items"] == []
-            assert snaps_data["preview_snapshot"]["seed"] == 33
-            assert "seed=" in snaps_data["preview_snapshot"]["outputs"][0]["value"]
+            assert "preview_snapshot" not in snaps_data
 
-            # Fork directly from preview snapshot
-            r_fork = await client.post(
-                f"/xcn_every_prompt/sessions/{sid}/fork",
-                json={"from_preview_snapshot": True},
-            )
-            assert r_fork.status == 200
-            forked_sid = (await r_fork.json())["session"]["id"]
-            forked_msgs = db.list_messages(forked_sid)
-            assert "seed=" in forked_msgs[0]["text"]
-            assert db.get_message(msg["id"])["text"] == "STATIC_BASE"
+            # 3. /assemble with matching seed=33 returns the cached trial output (WYSIWYG)
+            r_asm_hit = await client.post(f"/xcn_every_prompt/sessions/{sid}/assemble", json={"seed": 33})
+            assert r_asm_hit.status == 200
+            asm_hit = (await r_asm_hit.json())["assembled"]
+            assert asm_hit["prompt"] == trial_prompt
+            assert asm_hit.get("trial_cached") is True
 
-            # Apply preview snapshot explicitly back to static session
-            r_apply = await client.post(f"/xcn_every_prompt/sessions/{sid}/preview_snapshot/apply", json={})
-            assert r_apply.status == 200
-            assert "seed=" in db.get_message(msg["id"])["text"]
-
-            # Preview snapshot is ephemeral: fresh PromptDatabase (restart) has no preview snapshot
-            db_restarted = PromptDatabase(db_path=cfg_mgr.db_path, config_manager=cfg_mgr)
-            assert db_restarted.get_preview_snapshot(sid) is None
-
-            # Manual clear works
-            r_clear = await client.delete(f"/xcn_every_prompt/sessions/{sid}/preview_snapshot")
-            assert r_clear.status == 200
-            assert (await r_clear.json())["cleared"] is True
-            assert db.get_preview_snapshot(sid) is None
+            # 4. /assemble with a different seed=44 misses trial cache
+            r_asm_miss = await client.post(f"/xcn_every_prompt/sessions/{sid}/assemble", json={"seed": 44})
+            assert r_asm_miss.status == 200
+            asm_miss = (await r_asm_miss.json())["assembled"]
+            assert not asm_miss.get("trial_cached")
 
     asyncio.run(_run())
+
+    # 5. ComfyUI run with exact same displayed seed=33 REUSES the trial cache (0 extra replay_session_pipeline calls!)
+    node = XCN_EveryPrompt(pipeline=pipe)
+    cstate = json.dumps({"session_id": sid, "project_id": proj["id"]}, ensure_ascii=False)
+    prompt_graph = {"1": {"class_type": "XCN_EveryPrompt", "inputs": {"composer_state": cstate, "seed": 33}}}
+
+    lc.on_execution_start("run-wysiwyg-33", prompt_graph=prompt_graph, pipeline=pipe)
+    res_hit = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=33,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    lc.on_execution_end("run-wysiwyg-33", status="completed", pipeline=pipe)
+    assert res_hit["result"][2] == 33
+    assert res_hit["result"][0] == trial_prompt_holder[0]
+    assert replay_calls == [33]  # ZERO duplicate replay!
+    assert len(db.list_run_snapshots(sid)) == 1  # Settled into a normal formal Run Snapshot #1
+
+    # 6. Rolling to next seed=34 (after control_after_generate) misses cache & runs fresh replay
+    lc.on_execution_start("run-next-34", prompt_graph=prompt_graph, pipeline=pipe)
+    res_next = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=34,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    lc.on_execution_end("run-next-34", status="completed", pipeline=pipe)
+    assert res_next["result"][2] == 34
+    assert "seed=" in res_next["result"][0]
+    assert res_next["result"][0] != trial_prompt_holder[0]
+    assert replay_calls == [33, 34]
+
+    # 7. Editing static session invalidates cached trial for seed=33
+    db.update_message(msg["id"], {"raw_text": "2girls, __mood__, seed={{ seed }}"})
+    assert db.get_session_trial(sid, seed=33, revision=db.compute_session_revision(sid)) is None
+
+    # 8. Trial cache is memory-only (fresh DB after restart has no stale trial cache)
+    db_restarted = PromptDatabase(db_path=cfg_mgr.db_path, config_manager=cfg_mgr)
+    assert db_restarted.get_session_trial(sid, seed=33) is None
 
 
 def test_snapshot_fix_mode_and_separate_seed_unlock(tmp_path: Path, monkeypatch):
@@ -693,34 +740,7 @@ def test_snapshot_fix_mode_and_separate_seed_unlock(tmp_path: Path, monkeypatch)
     assert snap3["seed_unlocked"] is True
     assert snap3["seed"] == 888
 
-    # 4. Fixing to ephemeral "preview" snapshot works and clearing preview resets replay_config cleanly
-    preview_snap = db.upsert_preview_snapshot(
-        session_id=sid,
-        seed=4242,
-        outputs=[{"id": "out_prompt", "name": "prompt", "kind": "string", "value": "PREVIEW_FROZEN_PROMPT"}],
-    )
-    assert preview_snap["seed"] == 4242
-    db.update_session(sid, {"replay_config": {"active_snapshot_id": "preview", "snapshot_unlock_seed": False}})
-    res4 = node.execute(
-        prompt="",
-        engine="direct",
-        llm_task="auto",
-        queue_mode="frozen",
-        seed=1234,
-        auto_archive=False,
-        composer_state=cstate,
-        _xcn_prompt_graph=prompt_graph,
-        _xcn_unique_id="1",
-    )
-    assert res4["result"][0] == "PREVIEW_FROZEN_PROMPT"
-    assert res4["result"][2] == 4242
-
-    assert db.clear_preview_snapshot(sid) is True
-    sess_after_clear = db.get_session(sid)
-    assert sess_after_clear is not None
-    assert "active_snapshot_id" not in (sess_after_clear.get("replay_config") or {})
-
-    # 5. Deleting a currently selected snapshot auto-resets replay_config back to live mode
+    # 4. Deleting a currently selected snapshot auto-resets replay_config back to live mode
     db.update_session(sid, {"replay_config": {"active_snapshot_id": snap2["id"], "snapshot_unlock_seed": True}})
     assert db.delete_run_snapshot(snap2["id"]) is True
     sess_after_del = db.get_session(sid)

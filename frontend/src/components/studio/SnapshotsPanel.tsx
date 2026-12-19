@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Dices,
   ExternalLink,
   GitFork,
   History,
@@ -17,7 +16,6 @@ import {
   RefreshCw,
   RotateCcw,
   Trash2,
-  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -36,12 +34,10 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 
 export interface SnapshotsPanelProps {
   sessionId: string;
-  previewSnapshot?: RunSnapshotItem | null;
   snapshots: RunSnapshotItem[];
   loading?: boolean;
   portalContainer?: HTMLElement | null;
   onRefresh: () => Promise<void> | void;
-  onPreviewSnapshotChange?: (snap: RunSnapshotItem | null) => void;
   onSessionUpdated?: () => Promise<void> | void;
   onForkedSession?: (session: ChatSession) => void;
   onPreviewImage?: (item: SnapshotEchoMedia) => void;
@@ -103,85 +99,17 @@ function statusMeta(status?: string) {
 
 export function SnapshotsPanel({
   sessionId,
-  previewSnapshot = null,
   snapshots,
   loading = false,
   portalContainer,
   onRefresh,
-  onPreviewSnapshotChange,
   onSessionUpdated,
   onForkedSession,
   onPreviewImage,
 }: SnapshotsPanelProps) {
   const [expandedIds, setExpandedIds] = React.useState<Record<number, boolean>>({});
   const [busyId, setBusyId] = React.useState<number | null>(null);
-  const [previewRunning, setPreviewRunning] = React.useState(false);
-  const [previewExpanded, setPreviewExpanded] = React.useState(false);
   const [pruneOpen, setPruneOpen] = React.useState(false);
-
-  const handlePreviewReplay = async () => {
-    if (!sessionId || previewRunning) return;
-    setPreviewRunning(true);
-    try {
-      const nextSeed = Math.floor(Math.random() * 2_000_000_000) + 1;
-      const res = await xcnApi.replaySessionPreview(sessionId, { seed: nextSeed });
-      onPreviewSnapshotChange?.(res.preview_snapshot || null);
-      showToast(
-        res.replayed_seqs.length > 0
-          ? `试抽完成（重放 ${res.replayed_seqs.length} 步 · seed ${res.seed}）`
-          : `试抽完成（seed ${res.seed}）`
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "试抽重放失败", true);
-    } finally {
-      setPreviewRunning(false);
-    }
-  };
-
-  const handleClearPreview = async () => {
-    if (!sessionId) return;
-    setBusyId(-1);
-    try {
-      await xcnApi.clearPreviewSnapshot(sessionId);
-      onPreviewSnapshotChange?.(null);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "清除失败", true);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleApplyPreview = async () => {
-    if (!sessionId) return;
-    setBusyId(-1);
-    try {
-      const res = await xcnApi.applyPreviewSnapshotToSession(sessionId);
-      showToast(
-        res.updated_seqs.length > 0
-          ? `已将试抽的 ${res.updated_seqs.length} 步结果应用回静态会话`
-          : "本次试抽无动态重放差异可写回"
-      );
-      await onSessionUpdated?.();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "应用失败", true);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleForkFromPreview = async () => {
-    if (!sessionId) return;
-    setBusyId(-1);
-    try {
-      const res = await xcnApi.forkSession(sessionId, { from_preview_snapshot: true });
-      showToast(`已从临时试抽分叉新会话「${res.session.title}」`);
-      onForkedSession?.(res.session);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "分叉失败", true);
-    } finally {
-      setBusyId(null);
-    }
-  };
 
   const pinnedCount = React.useMemo(
     () => snapshots.filter((s) => Boolean(s.pinned)).length,
@@ -310,20 +238,6 @@ export function SnapshotsPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <Button
-            size="xs"
-            variant="secondary"
-            disabled={!sessionId || previewRunning}
-            onClick={() => void handlePreviewReplay()}
-            title="脱离 ComfyUI 运行队列直接试抽重放（生成唯一临时快照，再次试抽将覆盖，不改写静态会话）"
-          >
-            {previewRunning ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Dices className="h-3 w-3" />
-            )}
-            试抽重放
-          </Button>
           <Popover open={pruneOpen} onOpenChange={setPruneOpen}>
             <PopoverTrigger asChild>
               <Button
@@ -364,140 +278,7 @@ export function SnapshotsPanel({
 
       {/* Snapshot list */}
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
-        {/* Single-slot overwriteable ephemeral preview snapshot (out-of-ComfyRun Studio replay) */}
-        {previewSnapshot && (() => {
-          const previewPrompt = extractPrimaryPrompt(previewSnapshot);
-          const previewDeltas = previewSnapshot.replayed_messages || [];
-          const isPreviewBusy = busyId === -1 || previewRunning;
-          return (
-            <div className="rounded-xl border border-dashed border-warning/60 bg-warning/5 p-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 rounded-full border border-warning/45 bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">
-                    <Dices className="h-3 w-3" />
-                    临时试抽
-                  </span>
-                  <span className="font-mono text-[10px] text-muted-foreground">
-                    seed {previewSnapshot.seed}
-                  </span>
-                  {previewSnapshot.replayed_seqs && previewSnapshot.replayed_seqs.length > 0 && (
-                    <Badge variant="secondary" className="px-1 py-0 text-[10px]">
-                      重放 {previewSnapshot.replayed_seqs.length} 步
-                    </Badge>
-                  )}
-                  <span className="text-[10px] text-muted-foreground">
-                    唯一槽位 · 再抽覆盖
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <span className="mr-1 text-[10px] text-muted-foreground">
-                    {formatTs(previewSnapshot.created_at)}
-                  </span>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    disabled={isPreviewBusy}
-                    title="清除临时试抽快照"
-                    onClick={() => void handleClearPreview()}
-                    className="h-6 w-6 text-muted-foreground hover:text-destructive"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-
-              {previewPrompt && (
-                <div className="mt-2 rounded-lg border border-border/70 bg-background/80 p-2">
-                  <div className="flex items-start justify-between gap-1.5">
-                    <p
-                      className={cn(
-                        "m-0 min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground/90",
-                        !previewExpanded && "line-clamp-4"
-                      )}
-                    >
-                      {previewPrompt}
-                    </p>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      title="复制试抽提示词"
-                      onClick={() => void handleCopyText(previewPrompt)}
-                      className="h-6 w-6 shrink-0"
-                    >
-                      <Copy className="h-3 w-3" />
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {previewDeltas.length > 0 && (
-                <div className="mt-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewExpanded((v) => !v)}
-                    className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-                  >
-                    {previewExpanded ? (
-                      <ChevronDown className="h-3 w-3" />
-                    ) : (
-                      <ChevronRight className="h-3 w-3" />
-                    )}
-                    查看试抽重放步骤 ({previewDeltas.length})
-                  </button>
-                  {previewExpanded && (
-                    <div className="mt-1 space-y-1 rounded-lg border border-border/60 bg-background/70 p-2">
-                      {previewDeltas.map((rm) => (
-                        <div key={`prev_${rm.id}_${rm.seq}`} className="text-[11px]">
-                          <div className="font-medium text-foreground">
-                            #{rm.seq} {rm.actor?.name || rm.kind}
-                            {rm.fallback_used ? "（缓存回退）" : ""}
-                          </div>
-                          <div className="mt-0.5 whitespace-pre-wrap break-words font-mono text-[10px] text-muted-foreground">
-                            {rm.text || rm.rendered_text || "(空)"}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  disabled={isPreviewBusy}
-                  onClick={() => void handlePreviewReplay()}
-                >
-                  <Dices className="h-3 w-3" />
-                  再试抽
-                </Button>
-                {previewDeltas.length > 0 && (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={isPreviewBusy}
-                    onClick={() => void handleApplyPreview()}
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    应用回会话
-                  </Button>
-                )}
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={isPreviewBusy}
-                  onClick={() => void handleForkFromPreview()}
-                >
-                  <GitFork className="h-3 w-3" />
-                  分叉会话
-                </Button>
-              </div>
-            </div>
-          );
-        })()}
-
-        {snapshots.length === 0 && !previewSnapshot ? (
+        {snapshots.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border px-3 py-8 text-center text-xs text-muted-foreground">
             <p className="m-0 font-medium text-foreground/80">暂无运行快照</p>
             <p className="mt-1 mb-0 text-[11px]">
@@ -779,7 +560,7 @@ export function SnapshotsPanel({
                     size="xs"
                     variant="outline"
                     disabled={isBusy}
-                    title="基于此快照状态在当前项目下分叉出新会话"
+                    title="基于此快照状态在当前工作流下分叉出新会话"
                     onClick={() => void handleForkFromSnapshot(item)}
                   >
                     <GitFork className="h-3 w-3" />

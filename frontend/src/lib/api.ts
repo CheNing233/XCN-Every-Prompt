@@ -524,7 +524,7 @@ export interface ChatSession {
     default_fallback_policy?: "fail_fast" | "fallback_to_cache";
     max_images?: number;
     privacy_mode?: SnapshotMode;
-    active_snapshot_id?: number | "preview" | null;
+    active_snapshot_id?: number | null;
     snapshot_unlock_seed?: boolean;
   };
   privacy_mode?: SnapshotMode;
@@ -534,7 +534,6 @@ export interface ChatSession {
   message_count?: number;
   snapshot_count?: number;
   running_snapshot_count?: number;
-  has_preview_snapshot?: boolean;
 }
 
 export interface ChatActor {
@@ -663,6 +662,8 @@ export interface AssembledOutput {
   core_text: string;
   final_prompt: string;
   negative_prompt: string;
+  trial_cached?: boolean;
+  trial_seed?: number;
   [key: string]: unknown;
 }
 
@@ -1565,7 +1566,6 @@ export const xcnApi = {
       title?: string;
       up_to_message_id?: number;
       from_snapshot_id?: number;
-      from_preview_snapshot?: boolean;
       target_project_id?: string;
     } = {}
   ) =>
@@ -2067,12 +2067,12 @@ export const xcnApi = {
     );
   },
   listSessionRunSnapshots: (sessionId: string, limit = 30) =>
-    request<{ ok: boolean; preview_snapshot?: RunSnapshotItem | null; items: RunSnapshotItem[] }>(
+    request<{ ok: boolean; items: RunSnapshotItem[] }>(
       `/sessions/${encodeURIComponent(sessionId)}/run_snapshots?limit=${encodeURIComponent(String(limit))}`
     ),
-  replaySessionPreview: (
+  runSessionTrial: (
     sessionId: string,
-    payload: { seed?: number; external_text?: string; composer_state?: Record<string, unknown> } = {}
+    payload: { seed: number; external_text?: string; composer_state?: Record<string, unknown> }
   ) =>
     request<{
       ok: boolean;
@@ -2083,29 +2083,13 @@ export const xcnApi = {
       raw_prompt: string;
       replayed_seqs: number[];
       fallback_seqs: number[];
-      preview_snapshot: RunSnapshotItem | null;
+      trial_cached?: boolean;
+      trial_seed?: number;
+      trial_revision?: string;
       assembled: AssembledOutput;
     }>(`/sessions/${encodeURIComponent(sessionId)}/replay`, {
       method: "POST",
       body: JSON.stringify({ ...payload, commit: false }),
-    }),
-  clearPreviewSnapshot: (sessionId: string) =>
-    request<{ ok: boolean; cleared: boolean }>(
-      `/sessions/${encodeURIComponent(sessionId)}/preview_snapshot`,
-      { method: "DELETE" }
-    ),
-  applyPreviewSnapshotToSession: (sessionId: string) =>
-    request<{
-      ok: boolean;
-      session_id: string;
-      updated_seqs: number[];
-      session: ChatSession;
-      messages: ChatMessage[];
-      turns: ChatTurn[];
-      assembled: AssembledOutput;
-    }>(`/sessions/${encodeURIComponent(sessionId)}/preview_snapshot/apply`, {
-      method: "POST",
-      body: JSON.stringify({}),
     }),
   setRunSnapshotPinned: (snapshotId: number, pinned: boolean) =>
     request<{ ok: boolean; snapshot: RunSnapshotItem }>(`/run_snapshots/${snapshotId}`, {
