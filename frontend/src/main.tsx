@@ -23,6 +23,12 @@ import {
   type OutputSpec,
   type SessionSnapshotPayload,
 } from "@/lib/api";
+import {
+  startCanvasBridgeHost,
+  type CanvasExportResult,
+  type CanvasTabInfo,
+} from "@/lib/canvas-bridge";
+import { inspectApiPrompt } from "@/lib/comfy-runtime";
 
 const EXTENSION_NAME = "xcn.every_prompt.ui";
 
@@ -110,7 +116,21 @@ interface ComfyApp {
     default_connection_color_byType?: Record<string, string>;
   };
   queuePrompt?: (number?: number, batchCount?: number) => Promise<unknown>;
+  graphToPrompt?: () => Promise<{
+    output?: Record<string, unknown>;
+    workflow?: Record<string, unknown>;
+  }>;
+  extensionManager?: {
+    workflow?: {
+      activeWorkflow?: {
+        filename?: string;
+        path?: string;
+        key?: string;
+      };
+    };
+  };
   graph?: {
+    _nodes?: Array<{ id?: number | string; type?: string; mode?: number }>;
     links?: Record<
       number,
       { origin_id: number; target_id?: number; target_slot?: number }
@@ -120,6 +140,7 @@ interface ComfyApp {
   registerExtension: (ext: {
     name: string;
     setup?: () => Promise<void> | void;
+    afterConfigureGraph?: () => Promise<void> | void;
     beforeRegisterNodeDef?: (
       nodeType: LiteGraphNodeType,
       nodeData: { name: string }
@@ -1301,11 +1322,115 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
   node._xcnBinding = binding;
 }
 
+function getActiveWorkflowName(): string {
+  try {
+    const wf = comfyApp.extensionManager?.workflow?.activeWorkflow;
+    const rawName = String(wf?.filename || wf?.key || "").trim();
+    if (rawName) return rawName.replace(/\.json$/i, "");
+  } catch {
+    // ignore
+  }
+  if (typeof document !== "undefined") {
+    const title = String(document.title || "").trim();
+    if (title && title.toLowerCase() !== "comfyui") {
+      return title.replace(/\s*[-|·]\s*ComfyUI$/i, "").trim() || "当前画布工作流";
+    }
+  }
+  return "当前画布工作流";
+}
+
+function collectCanvasTabInfo(): CanvasTabInfo {
+  const rawNodes = Array.isArray(comfyApp.graph?._nodes) ? comfyApp.graph._nodes : [];
+  const activeNodes = rawNodes.filter((n) => n && n.mode !== 2);
+  const xcnNodeIds: string[] = [];
+  const echoNodeIds: string[] = [];
+  for (const n of activeNodes) {
+    const idStr = n.id != null ? String(n.id) : "";
+    if (!idStr) continue;
+    if (n.type === "XCN_EveryPrompt") xcnNodeIds.push(idStr);
+    if (n.type === "XCN_Echo") echoNodeIds.push(idStr);
+  }
+  const firstActiveXcn = Array.from(activeXcnNodes)[0];
+  const focusedNodeId = firstActiveXcn?.id != null ? String(firstActiveXcn.id) : xcnNodeIds[0];
+  const focusedSessionId = String(
+    firstActiveXcn?._xcnBinding?.getState().composer_state?.session_id || ""
+  ).trim() || undefined;
+  return {
+    tabId: XCN_TAB_ID,
+    workflowName: getActiveWorkflowName(),
+    nodeCount: activeNodes.length,
+    xcnNodeIds,
+    echoNodeIds,
+    focusedNodeId,
+    focusedSessionId,
+    visible: typeof document !== "undefined" ? document.visibilityState === "visible" : true,
+    lastActiveAt: Date.now(),
+  };
+}
+
+let canvasBridgeHost: { publishStatus: () => void; dispose: () => void } | null = null;
+
+function setupCanvasBridge(): void {
+  if (typeof window === "undefined" || canvasBridgeHost) return;
+  let lastSig = "";
+
+  const publishIfChanged = (force = false) => {
+    const info = collectCanvasTabInfo();
+    const sig = `${info.workflowName}|${info.nodeCount}|${info.xcnNodeIds.join(",")}|${info.echoNodeIds.join(",")}|${info.focusedSessionId || ""}|${info.visible}`;
+    if (!force && sig === lastSig) return;
+    lastSig = sig;
+    canvasBridgeHost?.publishStatus();
+  };
+
+  canvasBridgeHost = startCanvasBridgeHost({
+    tabId: XCN_TAB_ID,
+    getTabInfo: collectCanvasTabInfo,
+    exportPrompt: async (): Promise<CanvasExportResult> => {
+      if (typeof comfyApp.graphToPrompt !== "function") {
+        return { ok: false, error: "当前 ComfyUI 前端未提供 graphToPrompt 接口" };
+      }
+      const converted = await comfyApp.graphToPrompt();
+      const inspected = inspectApiPrompt(converted?.output);
+      if (!inspected.valid || !inspected.prompt) {
+        return {
+          ok: false,
+          error: inspected.error || "当前激活的 ComfyUI 画布中没有可执行的节点",
+        };
+      }
+      return {
+        ok: true,
+        tabId: XCN_TAB_ID,
+        workflowName: getActiveWorkflowName(),
+        apiPrompt: inspected.prompt,
+        workflow:
+          converted?.workflow && typeof converted.workflow === "object"
+            ? converted.workflow
+            : undefined,
+        nodeCount: inspected.nodeCount,
+        xcnNodeIds: inspected.xcnNodeIds,
+        echoNodeIds: inspected.echoNodeIds,
+      };
+    },
+  });
+
+  window.addEventListener("focus", () => publishIfChanged(true));
+  document.addEventListener("visibilitychange", () => publishIfChanged(true));
+  window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      publishIfChanged(false);
+    }
+  }, 2000);
+}
+
 comfyApp.registerExtension({
   name: EXTENSION_NAME,
   async setup() {
     loadStylesheet();
     setupRealtimeSyncChannels();
+    setupCanvasBridge();
+  },
+  async afterConfigureGraph() {
+    canvasBridgeHost?.publishStatus();
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "XCN_EveryPrompt") return;

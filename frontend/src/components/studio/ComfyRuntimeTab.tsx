@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Film,
   Layers,
+  Link2,
   Loader2,
   Play,
   RefreshCw,
@@ -20,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import type { CanvasTabInfo } from "@/lib/canvas-bridge";
 import type {
   ComfyApiPrompt,
   ComfyHistoryEntry,
@@ -37,6 +39,10 @@ export interface ComfyRuntimeTabProps {
   queue: ComfyQueueSnapshot;
   queueRemaining: number;
   progress: ComfyLiveProgress | null;
+  canvasTabs: CanvasTabInfo[];
+  activeCanvasTab: CanvasTabInfo | null;
+  sourceTabId?: string;
+  usingLiveCanvas: boolean;
   loadedWorkflow: ComfyLoadedWorkflow | null;
   history: ComfyHistoryEntry[];
   loading: boolean;
@@ -45,6 +51,9 @@ export interface ComfyRuntimeTabProps {
   randomizeSeed: boolean;
   onBindSessionChange: (v: boolean) => void;
   onRandomizeSeedChange: (v: boolean) => void;
+  onSelectCanvasTab: (tabId: string) => void;
+  onUseLiveCanvas: () => void;
+  onPingCanvasTabs: () => void;
   onImportWorkflowFile: (file: File) => Promise<void> | void;
   onClearLoadedWorkflow: () => void;
   onRunWorkflow: (promptOverride?: ComfyApiPrompt, labelOverride?: string) => Promise<void> | void;
@@ -76,6 +85,10 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
   queue,
   queueRemaining,
   progress,
+  canvasTabs,
+  activeCanvasTab,
+  sourceTabId,
+  usingLiveCanvas,
   loadedWorkflow,
   history,
   loading,
@@ -84,6 +97,9 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
   randomizeSeed,
   onBindSessionChange,
   onRandomizeSeedChange,
+  onSelectCanvasTab,
+  onUseLiveCanvas,
+  onPingCanvasTabs,
   onImportWorkflowFile,
   onClearLoadedWorkflow,
   onRunWorkflow,
@@ -158,7 +174,12 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
             <div className="flex items-center gap-2">
               <Layers className="h-4 w-4 text-primary" />
               <h2 className="text-xs font-semibold text-foreground">工作流运行控制</h2>
-              {loadedWorkflow ? (
+              {usingLiveCanvas && activeCanvasTab ? (
+                <Badge variant="secondary" className="gap-1 text-[10.5px] text-success">
+                  <Link2 className="h-3 w-3" />
+                  自动关联画布
+                </Badge>
+              ) : loadedWorkflow ? (
                 <Badge variant="secondary" className="text-[10.5px]">
                   {loadedWorkflow.source === "file" ? "API 文件" : "历史模板"}
                 </Badge>
@@ -168,13 +189,32 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
               <Button
                 size="xs"
                 variant="outline"
+                onClick={onPingCanvasTabs}
+                title="重新探测浏览器中打开的 ComfyUI 激活标签页"
+              >
+                <RefreshCw className="h-3 w-3" />
+                检测画布
+              </Button>
+              {!usingLiveCanvas && activeCanvasTab && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={onUseLiveCanvas}
+                  title="切回自动跟随 ComfyUI 当前激活标签页"
+                >
+                  切回激活画布
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="ghost"
                 onClick={() => fileInputRef.current?.click()}
-                title="导入 ComfyUI「导出 (API)」格式的 JSON 工作流"
+                title="离线兜底：手动导入 ComfyUI「导出 (API)」格式的 JSON 工作流"
               >
                 <Upload className="h-3 w-3" />
-                导入 API JSON
+                导入 JSON
               </Button>
-              {loadedWorkflow && (
+              {!usingLiveCanvas && loadedWorkflow && (
                 <Button
                   size="xs"
                   variant="ghost"
@@ -187,7 +227,71 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
             </div>
           </div>
 
-          {loadedWorkflow ? (
+          {usingLiveCanvas && activeCanvasTab ? (
+            <div className="space-y-2 rounded-lg border border-success/40 bg-background px-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-success" aria-hidden="true" />
+                  <span className="truncate font-medium text-foreground" title={activeCanvasTab.workflowName}>
+                    {activeCanvasTab.workflowName}
+                  </span>
+                  {sourceTabId && activeCanvasTab.tabId === sourceTabId && (
+                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                      来源标签页
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Badge variant="pill" className="text-[10px]">
+                    {activeCanvasTab.nodeCount} 节点
+                  </Badge>
+                  {activeCanvasTab.xcnNodeIds.length > 0 && (
+                    <Badge variant="secondary" className="text-[10px] text-primary">
+                      XCN ×{activeCanvasTab.xcnNodeIds.length}
+                    </Badge>
+                  )}
+                  {activeCanvasTab.echoNodeIds.length > 0 ? (
+                    <Badge variant="secondary" className="text-[10px] text-success">
+                      Echo ×{activeCanvasTab.echoNodeIds.length}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                      未含 Echo（可从历史手动回流）
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              {canvasTabs.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+                  <span className="text-[10.5px] text-muted-foreground">切换关联标签页：</span>
+                  {canvasTabs.map((t, idx) => {
+                    const selected = t.tabId === activeCanvasTab.tabId;
+                    return (
+                      <button
+                        key={t.tabId}
+                        type="button"
+                        onClick={() => onSelectCanvasTab(t.tabId)}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] transition-colors",
+                          selected
+                            ? "border-primary/60 bg-primary/15 text-foreground"
+                            : "border-border bg-card text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <span>
+                          {t.workflowName || `画布 #${idx + 1}`}
+                          {sourceTabId && t.tabId === sourceTabId ? " (来源)" : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="text-[11px] text-muted-foreground">
+                运行时会自动从该 ComfyUI 激活标签页实时提取当前画布工作流，无需导出/导入 JSON。
+              </div>
+            </div>
+          ) : loadedWorkflow ? (
             <div className="rounded-lg border border-border/80 bg-background px-3 py-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium text-foreground truncate" title={loadedWorkflow.label}>
@@ -216,7 +320,7 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-border bg-background/60 px-3 py-3 text-xs text-muted-foreground">
-              尚未选定运行模板。你可以点击上方 <strong className="text-foreground">导入 API JSON</strong>，或直接从下方 ComfyUI 历史记录中点 <strong className="text-foreground">设为模板 / 再跑一次</strong>。
+              未检测到同浏览器中打开的 ComfyUI 画布标签页。推荐从 ComfyUI 节点上的 <strong className="text-foreground">Web APP</strong> 按钮打开本页以自动关联，或从下方运行历史中选一条模板。
             </div>
           )}
 
@@ -241,7 +345,7 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
               <Button
                 size="sm"
                 variant="default"
-                disabled={!loadedWorkflow || submitting || !runtimeAvailable}
+                disabled={(!usingLiveCanvas && !loadedWorkflow) || submitting || !runtimeAvailable}
                 onClick={() => void onRunWorkflow()}
               >
                 {submitting ? (

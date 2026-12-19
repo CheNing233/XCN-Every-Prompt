@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  XCN_TAB_ID,
   showToast,
   xcnApi,
   type LifecycleStatus,
@@ -25,6 +26,11 @@ import {
   type TaggerModelInfo,
   type XcnConfig,
 } from "@/lib/api";
+import {
+  createCanvasBridgeClient,
+  type CanvasBridgeClient,
+  type CanvasTabInfo,
+} from "@/lib/canvas-bridge";
 import {
   cancelComfyQueueItems,
   clearComfyPendingQueue,
@@ -171,6 +177,7 @@ export interface StudioWorkspaceProps {
   binding: NodeBinding | null;
   initialTab?: StudioTabId;
   initialSessionId?: string;
+  sourceTabId?: string;
   portalContainer: HTMLElement | null;
   onRequestClose?: () => void;
 }
@@ -182,6 +189,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   binding,
   initialTab = "compose",
   initialSessionId,
+  sourceTabId,
   portalContainer,
   onRequestClose,
 }) => {
@@ -216,12 +224,46 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const [comfyHistory, setComfyHistory] = React.useState<ComfyHistoryEntry[]>([]);
   const [comfyLoading, setComfyLoading] = React.useState(false);
   const [comfySubmitting, setComfySubmitting] = React.useState(false);
+  const [canvasTabs, setCanvasTabs] = React.useState<CanvasTabInfo[]>([]);
+  const [selectedCanvasTabId, setSelectedCanvasTabId] = React.useState<string | null>(null);
+  const [useOverrideTemplate, setUseOverrideTemplate] = React.useState(false);
   const [loadedWorkflow, setLoadedWorkflow] = React.useState<ComfyLoadedWorkflow | null>(null);
   const userClearedWorkflowRef = React.useRef(false);
+  const canvasBridgeRef = React.useRef<CanvasBridgeClient | null>(null);
   const [bindSession, setBindSession] = React.useState(() => readBoolPref("xcn_bind_session", true));
   const [randomizeSeed, setRandomizeSeed] = React.useState(() =>
     readBoolPref("xcn_randomize_seed", true)
   );
+
+  const activeCanvasTab = React.useMemo<CanvasTabInfo | null>(() => {
+    if (canvasTabs.length === 0) return null;
+    if (selectedCanvasTabId) {
+      const picked = canvasTabs.find((t) => t.tabId === selectedCanvasTabId);
+      if (picked) return picked;
+    }
+    if (sourceTabId) {
+      const fromSource = canvasTabs.find((t) => t.tabId === sourceTabId);
+      if (fromSource) return fromSource;
+    }
+    const withXcn = canvasTabs.find((t) => t.xcnNodeIds.length > 0);
+    return withXcn || canvasTabs[0] || null;
+  }, [canvasTabs, selectedCanvasTabId, sourceTabId]);
+
+  const usingLiveCanvas = Boolean(activeCanvasTab && !useOverrideTemplate);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const client = createCanvasBridgeClient({
+      onTabsChange: (tabs) => setCanvasTabs(tabs),
+    });
+    canvasBridgeRef.current = client;
+    return () => {
+      client.dispose();
+      if (canvasBridgeRef.current === client) {
+        canvasBridgeRef.current = null;
+      }
+    };
+  }, [isOpen]);
 
   const insertSeqRef = React.useRef(1);
   const refreshVersion = React.useRef(0);
@@ -494,6 +536,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         return;
       }
       userClearedWorkflowRef.current = false;
+      setUseOverrideTemplate(true);
       setLoadedWorkflow({
         source: "file",
         label: file.name,
@@ -511,7 +554,22 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const handleClearLoadedWorkflow = React.useCallback(() => {
     userClearedWorkflowRef.current = true;
+    setUseOverrideTemplate(false);
     setLoadedWorkflow(null);
+  }, []);
+
+  const handleSelectCanvasTab = React.useCallback((tabId: string) => {
+    setSelectedCanvasTabId(tabId);
+    setUseOverrideTemplate(false);
+  }, []);
+
+  const handleUseLiveCanvas = React.useCallback(() => {
+    setUseOverrideTemplate(false);
+    canvasBridgeRef.current?.ping();
+  }, []);
+
+  const handlePingCanvasTabs = React.useCallback(() => {
+    canvasBridgeRef.current?.ping();
   }, []);
 
   const handleSelectHistoryAsWorkflow = React.useCallback((entry: ComfyHistoryEntry) => {
@@ -520,6 +578,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       return;
     }
     userClearedWorkflowRef.current = false;
+    setUseOverrideTemplate(true);
     setLoadedWorkflow({
       source: "history",
       label: `历史 #${entry.number || entry.promptId.slice(0, 8)}`,
@@ -535,23 +594,47 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const handleRunWorkflow = React.useCallback(
     async (promptOverride?: ComfyApiPrompt, labelOverride?: string) => {
-      const targetPrompt = promptOverride || loadedWorkflow?.prompt;
-      if (!targetPrompt) {
-        switchTab("runtime");
-        showToast("请先导入 API 工作流或从运行历史中选择一个模板", true);
-        return;
-      }
       if (comfySubmitting) return;
       setComfySubmitting(true);
       try {
+        let targetPrompt: ComfyApiPrompt | undefined = promptOverride;
+        let runLabel = labelOverride;
+        let extraWorkflow: Record<string, unknown> | undefined;
+
+        if (!targetPrompt && usingLiveCanvas && activeCanvasTab) {
+          const bridge = canvasBridgeRef.current;
+          if (!bridge) {
+            showToast("画布通信通道未就绪，请重试", true);
+            return;
+          }
+          const exported = await bridge.exportPromptFromTab(activeCanvasTab.tabId);
+          if (!exported.ok) {
+            showToast(exported.error, true);
+            return;
+          }
+          targetPrompt = exported.apiPrompt;
+          extraWorkflow = exported.workflow;
+          runLabel = `激活画布 · ${exported.workflowName}`;
+        } else if (!targetPrompt) {
+          targetPrompt = loadedWorkflow?.prompt;
+          runLabel = runLabel || loadedWorkflow?.label;
+        }
+
+        if (!targetPrompt) {
+          switchTab("runtime");
+          showToast("未检测到打开的 ComfyUI 标签页，请打开画布或从运行历史中选择模板", true);
+          return;
+        }
+
         const res = await submitComfyPrompt(targetPrompt, {
           clientId: COMFY_CLIENT_ID,
           sessionId: activeSessionIdRef.current || "default",
           bindSession,
           randomizeSeed,
+          extraWorkflow,
         });
         showToast(
-          `已提交运行${labelOverride ? `（${labelOverride}）` : ""} · #${res.number ?? res.prompt_id.slice(0, 8)}`
+          `已提交运行${runLabel ? `（${runLabel}）` : ""} · #${res.number ?? res.prompt_id.slice(0, 8)}`
         );
         scheduleComfyRefresh(200);
       } catch (err) {
@@ -560,7 +643,16 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         setComfySubmitting(false);
       }
     },
-    [loadedWorkflow, comfySubmitting, bindSession, randomizeSeed, switchTab, scheduleComfyRefresh]
+    [
+      usingLiveCanvas,
+      activeCanvasTab,
+      loadedWorkflow,
+      comfySubmitting,
+      bindSession,
+      randomizeSeed,
+      switchTab,
+      scheduleComfyRefresh,
+    ]
   );
 
   const handleInterrupt = React.useCallback(async () => {
@@ -748,7 +840,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           {/* Compact ComfyUI Run / Progress / Interrupt Controls */}
-          {runtimeAvailable && (mode === "standalone" || isComfyRunning || loadedWorkflow) && (
+          {runtimeAvailable &&
+            (mode === "standalone" || isComfyRunning || usingLiveCanvas || loadedWorkflow) && (
             <div className="flex h-7 items-center gap-1 rounded-md border border-border bg-background px-1.5">
               {isComfyRunning ? (
                 <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-primary tabular-nums">
@@ -761,12 +854,22 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                       : `队列 ${Math.max(1, queueRemaining)}`}
                   </span>
                 </span>
+              ) : usingLiveCanvas && activeCanvasTab ? (
+                <button
+                  type="button"
+                  onClick={() => switchTab("runtime")}
+                  title={`已自动关联 ComfyUI 激活标签页：${activeCanvasTab.workflowName}（${activeCanvasTab.nodeCount} 节点）`}
+                  className="inline-flex max-w-[130px] items-center gap-1 truncate px-0.5 text-[10.5px] text-foreground/90 hover:text-primary"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" aria-hidden="true" />
+                  <span className="truncate">{activeCanvasTab.workflowName}</span>
+                </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => switchTab("runtime")}
-                  title={loadedWorkflow ? `当前运行模板：${loadedWorkflow.label}` : "选择或导入 ComfyUI 工作流"}
-                  className="max-w-[100px] truncate px-0.5 text-[10.5px] text-muted-foreground hover:text-foreground"
+                  title={loadedWorkflow ? `当前运行模板：${loadedWorkflow.label}` : "检测 ComfyUI 激活标签页或选择历史模板"}
+                  className="max-w-[110px] truncate px-0.5 text-[10.5px] text-muted-foreground hover:text-foreground"
                 >
                   {loadedWorkflow ? loadedWorkflow.label : "选择工作流"}
                 </button>
@@ -775,12 +878,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               <Button
                 size="xs"
                 variant="default"
-                disabled={comfySubmitting || !loadedWorkflow}
+                disabled={comfySubmitting || (!usingLiveCanvas && !loadedWorkflow)}
                 onClick={() => void handleRunWorkflow()}
                 title={
-                  loadedWorkflow
+                  usingLiveCanvas && activeCanvasTab
+                    ? `直接运行激活画布：${activeCanvasTab.workflowName}`
+                    : loadedWorkflow
                     ? `运行工作流：${loadedWorkflow.label}`
-                    : "请先在「运行历史」导入 API JSON 或选择历史模板"
+                    : "请保持 ComfyUI 画布打开，或在「运行历史」中选择模板"
                 }
                 className="h-5.5 px-1.5 text-[10.5px]"
               >
@@ -849,11 +954,18 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               className="h-7 px-2 text-[11px]"
             >
               <a
-                href={
-                  activeSessionId && activeSessionId !== "default"
-                    ? `/xcn?session=${encodeURIComponent(activeSessionId)}`
-                    : "/xcn"
-                }
+                href={(() => {
+                  const qs = new URLSearchParams();
+                  if (activeSessionId && activeSessionId !== "default") {
+                    qs.set("session", activeSessionId);
+                  }
+                  if (XCN_TAB_ID) qs.set("sourceTab", XCN_TAB_ID);
+                  if (binding?.nodeId !== undefined && binding?.nodeId !== null) {
+                    qs.set("node", String(binding.nodeId));
+                  }
+                  const query = qs.toString();
+                  return query ? `/xcn?${query}` : "/xcn";
+                })()}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -918,6 +1030,10 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             queue={comfyQueue}
             queueRemaining={queueRemaining}
             progress={comfyProgress}
+            canvasTabs={canvasTabs}
+            activeCanvasTab={activeCanvasTab}
+            sourceTabId={sourceTabId}
+            usingLiveCanvas={usingLiveCanvas}
             loadedWorkflow={loadedWorkflow}
             history={comfyHistory}
             loading={comfyLoading}
@@ -926,6 +1042,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             randomizeSeed={randomizeSeed}
             onBindSessionChange={handleBindSessionChange}
             onRandomizeSeedChange={handleRandomizeSeedChange}
+            onSelectCanvasTab={handleSelectCanvasTab}
+            onUseLiveCanvas={handleUseLiveCanvas}
+            onPingCanvasTabs={handlePingCanvasTabs}
             onImportWorkflowFile={handleImportWorkflowFile}
             onClearLoadedWorkflow={handleClearLoadedWorkflow}
             onRunWorkflow={handleRunWorkflow}

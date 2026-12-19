@@ -297,6 +297,7 @@ export async function submitComfyPrompt(
     sessionId?: string;
     bindSession?: boolean;
     randomizeSeed?: boolean;
+    extraWorkflow?: Record<string, unknown>;
   }
 ): Promise<{ prompt_id: string; number?: number; node_errors?: Record<string, unknown> }> {
   const cloned = JSON.parse(JSON.stringify(apiPrompt)) as ComfyApiPrompt;
@@ -338,11 +339,16 @@ export async function submitComfyPrompt(
     prompt: cloned,
     client_id: opts.clientId,
   };
+  const extraPngInfo: Record<string, unknown> = {};
+  if (opts.extraWorkflow && typeof opts.extraWorkflow === "object") {
+    extraPngInfo.workflow = opts.extraWorkflow;
+  }
   if (opts.bindSession && opts.sessionId) {
+    extraPngInfo.xcn_session_id = opts.sessionId;
+  }
+  if (Object.keys(extraPngInfo).length > 0) {
     body.extra_data = {
-      extra_pnginfo: {
-        xcn_session_id: opts.sessionId,
-      },
+      extra_pnginfo: extraPngInfo,
     };
   }
 

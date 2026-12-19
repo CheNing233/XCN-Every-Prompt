@@ -29,9 +29,15 @@ function readInitialTabFromUrl(): StudioTabId {
 const StandaloneWebApp: React.FC = () => {
   const [rootEl, setRootEl] = React.useState<HTMLDivElement | null>(null);
   const initialTab = React.useMemo(() => readInitialTabFromUrl(), []);
-  const initialSessionId = React.useMemo(() => {
-    if (typeof window === "undefined") return undefined;
-    return new URLSearchParams(window.location.search).get("session")?.trim() || undefined;
+  const { initialSessionId, sourceTabId } = React.useMemo(() => {
+    if (typeof window === "undefined") {
+      return { initialSessionId: undefined, sourceTabId: undefined };
+    }
+    const params = new URLSearchParams(window.location.search);
+    return {
+      initialSessionId: params.get("session")?.trim() || undefined,
+      sourceTabId: params.get("sourceTab")?.trim() || undefined,
+    };
   }, []);
 
   return (
@@ -46,6 +52,7 @@ const StandaloneWebApp: React.FC = () => {
         binding={null}
         initialTab={initialTab}
         initialSessionId={initialSessionId}
+        sourceTabId={sourceTabId}
         portalContainer={rootEl}
       />
     </div>

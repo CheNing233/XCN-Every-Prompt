@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Copy, Download, ExternalLink, Lock, Plus, SlidersHorizontal, Upload } from "lucide-react";
 import {
+  XCN_TAB_ID,
   showToast,
   xcnApi,
   type AssembledOutput,
@@ -1504,12 +1505,20 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   );
 
   const handleOpenWebApp = React.useCallback(() => {
-    const url =
-      !isPureFinalMode && activeSid && activeSid !== "default"
-        ? `/xcn?session=${encodeURIComponent(activeSid)}`
-        : "/xcn";
+    const qs = new URLSearchParams();
+    if (!isPureFinalMode && activeSid && activeSid !== "default") {
+      qs.set("session", activeSid);
+    }
+    if (XCN_TAB_ID) {
+      qs.set("sourceTab", XCN_TAB_ID);
+    }
+    if (bridge.nodeId !== undefined && bridge.nodeId !== null) {
+      qs.set("node", String(bridge.nodeId));
+    }
+    const query = qs.toString();
+    const url = query ? `/xcn?${query}` : "/xcn";
     window.open(url, "_blank", "noopener,noreferrer");
-  }, [isPureFinalMode, activeSid]);
+  }, [isPureFinalMode, activeSid, bridge.nodeId]);
 
   const handleOpenStudio = React.useCallback(
     (tab: StudioTabId = "compose") => {
