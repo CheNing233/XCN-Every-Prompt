@@ -421,6 +421,8 @@ export interface ComfyWsHandlers {
   onExecutionError?: (data: { prompt_id?: string; node_id?: string; exception_message?: string }) => void;
   onExecutionSuccess?: (data: { prompt_id?: string }) => void;
   onXcnSessionUpdated?: (data: Record<string, unknown>) => void;
+  onXcnProjectsUpdated?: (data: Record<string, unknown>) => void;
+  onXcnSnapshotUpdated?: (data: Record<string, unknown>) => void;
 }
 
 export function connectComfyWebSocket(handlers: ComfyWsHandlers): () => void {
@@ -513,6 +515,10 @@ export function connectComfyWebSocket(handlers: ComfyWsHandlers): () => void {
           });
         } else if (type === "xcn.session_updated") {
           handlers.onXcnSessionUpdated?.(data);
+        } else if (type === "xcn.projects_updated") {
+          handlers.onXcnProjectsUpdated?.(data);
+        } else if (type === "xcn.snapshot_updated") {
+          handlers.onXcnSnapshotUpdated?.(data);
         }
       } catch {
         // ignore non-JSON frames

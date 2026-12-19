@@ -1,7 +1,7 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowUpLeft, BookPlus, Copy, RefreshCw, Star, Trash2 } from "lucide-react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { ArrowUpLeft, BookPlus, Star, Trash2 } from "lucide-react";
 
-import { Badge, type BadgeProps } from "@/components/ui/badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -13,8 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { showToast, xcnApi, type HistoryItem, type RunSnapshotItem } from "@/lib/api";
+import { showToast, xcnApi, type HistoryItem } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 export interface HistoryTabProps {
@@ -43,23 +42,16 @@ function formatTime(timestamp: number) {
 }
 
 export function HistoryTab(props: HistoryTabProps) {
-  const [view, setView] = useState("history");
-
   return (
-    <Tabs value={view} onValueChange={setView} activationMode="manual" className="min-w-0 text-foreground">
-      <div className="sticky -top-4 z-10 -mx-4 -mt-4 mb-3 border-b border-border bg-background/95 px-4 pt-3 pb-2.5 backdrop-blur-xs">
-        <TabsList aria-label="历史存档" className="w-fit max-w-full flex-wrap">
-          <TabsTrigger value="history">出图历史</TabsTrigger>
-          <TabsTrigger value="snapshots">重放快照</TabsTrigger>
-        </TabsList>
+    <div className="min-w-0 text-foreground">
+      <div className="sticky -top-4 z-10 -mx-4 -mt-4 mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background/95 px-4 pt-3 pb-2.5 backdrop-blur-xs">
+        <div className="text-xs font-semibold text-foreground">出图提示词历史</div>
+        <span className="text-[11px] text-muted-foreground">
+          运行实例快照与 Echo 回流已收口至对应会话内的「运行快照」面板管理
+        </span>
       </div>
-      <TabsContent value="history" forceMount className={cn("mt-0 min-w-0", view !== "history" && "hidden")}>
-        <GenerationHistory {...props} active={props.active && view === "history"} />
-      </TabsContent>
-      <TabsContent value="snapshots" forceMount className={cn("mt-0 min-w-0", view !== "snapshots" && "hidden")}>
-        <RunSnapshots {...props} active={props.active && view === "snapshots"} />
-      </TabsContent>
-    </Tabs>
+      <GenerationHistory {...props} />
+    </div>
   );
 }
 
@@ -282,227 +274,3 @@ const SOURCE_MODE_LABELS: Record<string, string> = {
   fn: "文本工具",
   mcp: "外部助手",
 };
-
-const TRIGGER_LABELS: Record<string, string> = {
-  comfy_queue: "工作流运行",
-  mcp: "MCP 调用",
-  manual: "手动执行",
-};
-
-const TRIGGER_BADGES: Record<string, BadgeProps["variant"]> = {
-  comfy_queue: "info",
-  mcp: "secondary",
-  manual: "outline",
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function textValue(value: unknown) {
-  return typeof value === "string" ? value : "";
-}
-
-function snapshotTitle(item: RunSnapshotItem) {
-  const session = item.snapshot?.session;
-  return item.session_title?.trim() || (isRecord(session) ? textValue(session.title) : "");
-}
-
-function imageBindingSummary(output: Record<string, unknown>) {
-  const source = textValue(output.source);
-  if (source === "wired") return "画布连线图";
-  if (source === "unbound") return "未绑定图片";
-
-  const name = textValue(output.image_name) || textValue(output.filename);
-  const label = textValue(output.label);
-  const size = typeof output.width === "number" && typeof output.height === "number"
-    ? `${output.width} × ${output.height}` : "";
-  const binding = source === "attachment" ? "附件绑定" : source;
-  return Array.from(new Set([binding, label, name, size].filter(Boolean))).join(" · ") || "未绑定图片";
-}
-
-function snapshotOutputs(item: RunSnapshotItem) {
-  const stored = item.snapshot?.output;
-  const final = isRecord(stored) ? stored : undefined;
-  const outputs = (item.outputs ?? []).filter(isRecord);
-  if (outputs.length) return outputs;
-  const storedOutputs = Array.isArray(final?.outputs) ? final.outputs.filter(isRecord) : [];
-  if (storedOutputs.length) return storedOutputs;
-
-  const prompt = textValue(final?.prompt);
-  const negative = textValue(final?.negative);
-  if (!prompt && !negative) return [];
-  return [
-    { name: "prompt", kind: "string", value: prompt },
-    ...(negative ? [{ name: "negative", kind: "string", value: negative }] : []),
-  ];
-}
-
-async function copyOutput(text: string) {
-  try {
-    if (!navigator.clipboard) throw new Error("当前浏览器无法访问剪贴板");
-    await navigator.clipboard.writeText(text);
-    showToast("已复制主输出");
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : String(error), true);
-  }
-}
-
-function SnapshotCard({ item, onInsert }: { item: RunSnapshotItem; onInsert: (text: string) => void }) {
-  const outputs = snapshotOutputs(item).map((output, index) => {
-    const kind = textValue(output.kind).toLowerCase() === "image" ? "IMAGE" : "STRING";
-    return {
-      key: textValue(output.id) || index,
-      name: textValue(output.name) || `输出 ${index + 1}`,
-      kind,
-      preview: kind === "IMAGE" ? imageBindingSummary(output) : textValue(output.value),
-    };
-  });
-  const mainOutput = outputs.find((output) => output.kind === "STRING")?.preview ?? "";
-  const replayed = item.replayed_seqs ?? [];
-  const title = snapshotTitle(item) || "未命名会话";
-
-  return (
-    <article className="grid min-w-0 gap-3 rounded-lg border border-border bg-card p-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="grid min-w-0 gap-1.5">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <h3 className="m-0 min-w-0 text-sm font-semibold wrap-anywhere">{title}</h3>
-            <Badge variant={TRIGGER_BADGES[item.trigger_source] ?? "outline"}>{TRIGGER_LABELS[item.trigger_source] ?? (item.trigger_source || "未知来源")}</Badge>
-          </div>
-          <p className="m-0 min-w-0 font-mono text-xs break-all text-muted-foreground">{item.session_id}</p>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          <Button size="sm" disabled={!mainOutput} onClick={() => void copyOutput(mainOutput)}>
-            <Copy aria-hidden="true" className="size-3.5" /> 复制
-          </Button>
-          <Button size="sm" variant="outline" disabled={!mainOutput} onClick={() => onInsert(mainOutput)}>
-            <ArrowUpLeft aria-hidden="true" className="size-3.5" /> 填入
-          </Button>
-        </div>
-      </div>
-
-      <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
-        <span>Seed <span className="text-foreground">{item.seed}</span></span>
-        <span>{formatTime(item.created_at)}</span>
-        <span className="min-w-0 wrap-anywhere">
-          {replayed.length ? `重算步骤 ${replayed.map((seq) => `#${seq}`).join(", ")}` : "全部固定"}
-        </span>
-      </div>
-
-      {outputs.length === 0 ? <p className="m-0 text-xs text-muted-foreground">此快照无输出。</p> : (
-        <ul role="list" aria-label="快照输出" className="m-0 grid min-w-0 list-none gap-2 p-0">
-          {outputs.map((output) => (
-            <li key={output.key} className="grid min-w-0 gap-1.5 rounded-lg border border-border bg-background p-2.5">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{output.kind === "IMAGE" ? "图片" : "文本"}</Badge>
-                <span className="min-w-0 font-mono text-xs font-medium text-foreground wrap-anywhere">{output.name}</span>
-              </div>
-              <p className={cn(
-                "m-0 max-h-40 overflow-y-auto overflow-x-hidden text-xs text-foreground/90 whitespace-pre-wrap wrap-anywhere [scrollbar-gutter:stable]",
-                output.kind === "STRING" && "font-mono",
-              )}>{output.preview || "（空）"}</p>
-            </li>
-          ))}
-        </ul>
-      )}
-    </article>
-  );
-}
-
-function RunSnapshots({ active, portalContainer, onInsertToComposer }: HistoryTabProps) {
-  const [sessionId, setSessionId] = useState("");
-  const [sessionNames, setSessionNames] = useState(() => new Map<string, string>());
-  const [sessionsError, setSessionsError] = useState("");
-  const [items, setItems] = useState<RunSnapshotItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
-
-  useEffect(() => {
-    if (!active) return;
-    let ignore = false;
-    setSessionsError("");
-    void xcnApi.listSessions()
-      .then(({ items }) => {
-        if (ignore) return;
-        setSessionNames((current) => {
-          const next = new Map(current);
-          for (const session of items) next.set(session.id, session.title || next.get(session.id) || "");
-          return next;
-        });
-      })
-      .catch((error: unknown) => {
-        if (!ignore) setSessionsError(error instanceof Error ? error.message : String(error));
-      });
-    return () => { ignore = true; };
-  }, [active, revision]);
-
-  useEffect(() => {
-    if (!active) return;
-    let ignore = false;
-    setLoading(true);
-    setError("");
-    const params = sessionId ? { session_id: sessionId, limit: 50 } : { limit: 50 };
-    void xcnApi.listRunSnapshots(params)
-      .then(({ items }) => {
-        if (ignore) return;
-        setItems(items);
-        setSessionNames((current) => {
-          const next = new Map(current);
-          for (const item of items) next.set(item.session_id, next.get(item.session_id) || snapshotTitle(item));
-          return next;
-        });
-      })
-      .catch((error: unknown) => {
-        if (!ignore) setError(error instanceof Error ? error.message : String(error));
-      })
-      .finally(() => {
-        if (!ignore) setLoading(false);
-      });
-    return () => { ignore = true; };
-  }, [active, sessionId, revision]);
-
-  const sessions = useMemo(() => Array.from(sessionNames).sort(([leftId, left], [rightId, right]) =>
-    (left || leftId).localeCompare(right || rightId, "zh-CN"),
-  ), [sessionNames]);
-
-  return (
-    <div className="grid min-w-0 gap-3">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Select value={sessionId ? `session:${sessionId}` : "all"} onValueChange={(value) => {
-          setItems([]);
-          setLoading(true);
-          setSessionId(value === "all" ? "" : value.slice("session:".length));
-        }}>
-          <SelectTrigger aria-label="按会话筛选重放快照" className="min-w-0 flex-1 sm:w-72 sm:flex-none">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent container={portalContainer}>
-            <SelectGroup>
-              <SelectItem value="all">全部会话</SelectItem>
-              {sessions.map(([id, title]) => (
-                <SelectItem key={id} value={`session:${id}`}>
-                  <span className="block max-w-64 truncate" title={title ? `${title} · ${id}` : id}>{title ? `${title} · ${id}` : id}</span>
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-        <Button size="sm" onClick={() => setRevision((current) => current + 1)} disabled={loading}>
-          <RefreshCw aria-hidden="true" className="size-3.5" /> 刷新
-        </Button>
-      </div>
-      {sessionsError && <p role="status" className="text-xs text-muted-foreground">会话列表加载失败，仍可筛选已加载的快照会话。</p>}
-      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      <div aria-busy={loading} className="grid min-w-0 gap-2">
-        {items.length === 0 && !error && (
-          <p role="status" className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
-            {loading ? "正在读取重放快照…" : "暂无重放快照。"}
-          </p>
-        )}
-        {items.map((item) => <SnapshotCard key={item.id} item={item} onInsert={onInsertToComposer} />)}
-      </div>
-    </div>
-  );
-}

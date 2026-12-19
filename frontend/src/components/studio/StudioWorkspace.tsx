@@ -9,6 +9,8 @@ import {
   Link2,
   Loader2,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Puzzle,
   RotateCw,
@@ -19,12 +21,14 @@ import {
   XCN_TAB_ID,
   showToast,
   xcnApi,
+  type ChatSession,
   type LifecycleStatus,
   type LlmModelInfo,
   type ProcessorSpecInfo,
   type SkillItem,
   type StatusResponse,
   type TaggerModelInfo,
+  type WorkflowProject,
   type XcnConfig,
 } from "@/lib/api";
 import {
@@ -51,6 +55,12 @@ import {
 } from "@/lib/comfy-runtime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+  useDefaultLayout,
+} from "@/components/ui/resizable";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { StudioTabId } from "@/components/composer/PromptComposer";
 import { cn } from "@/lib/utils";
@@ -59,6 +69,7 @@ import { ComfyRuntimeTab } from "./ComfyRuntimeTab";
 import { ComposeTab, type PendingComposerInsert } from "./ComposeTab";
 import { ExtensionsTab, type ExtensionsTabProps } from "./ExtensionsTab";
 import { HistoryTab } from "./HistoryTab";
+import { ProjectSidebar } from "./ProjectSidebar";
 import { RolesSettingsTab } from "./RolesSettingsTab";
 import type { NodeBinding } from "./StudioDialog";
 
@@ -211,10 +222,63 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const [activeSessionId, setActiveSessionId] = React.useState<string>(() => {
     const boundSid = binding?.getState().composer_state?.session_id;
-    return String(boundSid || initialSessionId || "default");
+    return String(boundSid ?? initialSessionId ?? "");
   });
   const activeSessionIdRef = React.useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+
+  const [projects, setProjects] = React.useState<WorkflowProject[]>([]);
+  const [allSessions, setAllSessions] = React.useState<ChatSession[]>([]);
+  const [projectsLoading, setProjectsLoading] = React.useState(false);
+  const [activeProjectId, setActiveProjectId] = React.useState<string>(() =>
+    String(binding?.getState().composer_state?.project_id || "")
+  );
+  const [sidebarOpen, setSidebarOpen] = React.useState<boolean>(() =>
+    readBoolPref("xcn_project_sidebar_open", true)
+  );
+  const [snapshotRefreshTick, setSnapshotRefreshTick] = React.useState(0);
+
+  const shellLayout = useDefaultLayout({
+    id: "xcn-workspace-shell-v1",
+    storage: typeof window !== "undefined" ? window.localStorage : undefined,
+  });
+
+  const refreshProjectsAndSessions = React.useCallback(async () => {
+    setProjectsLoading(true);
+    try {
+      const [projRes, sessRes] = await Promise.all([
+        xcnApi.listProjects({ include_temporary: true, include_archived: true }),
+        xcnApi.listSessions({ include_temporary: true, include_archived: true, limit: 300 }),
+      ]);
+      const pItems = projRes.items || [];
+      const sItems = sessRes.items || [];
+      setProjects(pItems);
+      setAllSessions(sItems);
+      const curSid = activeSessionIdRef.current;
+      if (curSid) {
+        const matchedSess = sItems.find((s) => s.id === curSid);
+        if (matchedSess?.project_id) {
+          setActiveProjectId(matchedSess.project_id);
+        }
+      } else if (sItems.length > 0 && !activeSessionIdRef.current) {
+        const first = sItems[0];
+        setActiveSessionId(first.id);
+        if (first.project_id) setActiveProjectId(first.project_id);
+      }
+    } catch {
+      // ignore offline
+    } finally {
+      setProjectsLoading(false);
+    }
+  }, []);
+
+  const activeProject = React.useMemo<WorkflowProject | null>(() => {
+    const curSess = allSessions.find((s) => s.id === activeSessionId);
+    const pid = curSess?.project_id || activeProjectId;
+    if (!pid) return null;
+    return projects.find((p) => p.id === pid) || null;
+  }, [allSessions, activeSessionId, activeProjectId, projects]);
+
   const [externalSessionEvent, setExternalSessionEvent] = React.useState<{
     tick: number;
     sessionId?: string;
@@ -224,8 +288,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const handleActiveSessionChange = React.useCallback(
     (nextSid: string) => {
-      const clean = String(nextSid || "default").trim() || "default";
+      const clean = String(nextSid || "").trim();
       setActiveSessionId(clean);
+      const matched = allSessions.find((s) => s.id === clean);
+      if (matched?.project_id) {
+        setActiveProjectId(matched.project_id);
+      }
       if (mode === "standalone" && typeof window !== "undefined") {
         try {
           const url = new URL(window.location.href);
@@ -240,8 +308,16 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
       }
     },
-    [mode]
+    [allSessions, mode]
   );
+
+  const handleToggleSidebar = React.useCallback(() => {
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      writeBoolPref("xcn_project_sidebar_open", next);
+      return next;
+    });
+  }, []);
 
   // ComfyUI loosely-coupled runtime state
   const [wsConnected, setWsConnected] = React.useState(false);
@@ -269,13 +345,31 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       const picked = canvasTabs.find((t) => t.tabId === selectedCanvasTabId);
       if (picked) return picked;
     }
+    // Prefer a live ComfyUI tab matching the active session's bound Workflow Project!
+    if (activeProject && !activeProject.disconnected) {
+      const normKey = String(activeProject.workflow_key || "")
+        .replace(/\\/g, "/")
+        .replace(/^workflows\//i, "")
+        .replace(/\.json$/i, "")
+        .toLowerCase();
+      const normName = String(activeProject.name || "").trim().toLowerCase();
+      const matched = canvasTabs.find((t) => {
+        const tn = String(t.workflowName || "")
+          .replace(/\\/g, "/")
+          .replace(/^workflows\//i, "")
+          .replace(/\.json$/i, "")
+          .toLowerCase();
+        return Boolean(tn && (tn === normKey || tn === normName));
+      });
+      if (matched) return matched;
+    }
     if (sourceTabId) {
       const fromSource = canvasTabs.find((t) => t.tabId === sourceTabId);
       if (fromSource) return fromSource;
     }
     const withXcn = canvasTabs.find((t) => t.xcnNodeIds.length > 0);
     return withXcn || canvasTabs[0] || null;
-  }, [canvasTabs, selectedCanvasTabId, sourceTabId]);
+  }, [canvasTabs, selectedCanvasTabId, activeProject, sourceTabId]);
 
   const usingLiveCanvas = Boolean(activeCanvasTab && !useOverrideTemplate);
 
@@ -398,7 +492,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     if (!isOpen) return;
     void refreshMeta();
     void refreshComfyRuntime(false);
-  }, [isOpen, openSeq, refreshMeta, refreshComfyRuntime]);
+    void refreshProjectsAndSessions();
+  }, [isOpen, openSeq, refreshMeta, refreshComfyRuntime, refreshProjectsAndSessions]);
 
   // Live SSE listener for Echo / MCP / external session updates
   React.useEffect(() => {
@@ -435,6 +530,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         onSessionUpdated((ev as MessageEvent).data)
       );
       es.addEventListener("session_updated", (ev) => onSessionUpdated((ev as MessageEvent).data));
+      es.addEventListener("xcn.projects_updated", () => {
+        void refreshProjectsAndSessions();
+      });
+      es.addEventListener("xcn.snapshot_updated", () => {
+        setSnapshotRefreshTick((t) => t + 1);
+        void refreshProjectsAndSessions();
+      });
     } catch {
       // ignore if SSE unavailable
     }
@@ -445,7 +547,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         // ignore
       }
     };
-  }, [isOpen]);
+  }, [isOpen, refreshProjectsAndSessions]);
 
   // Live ComfyUI WebSocket for queue / node progress / completion
   React.useEffect(() => {
@@ -512,6 +614,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             nextSessionId,
           }));
         }
+        void refreshProjectsAndSessions();
+      },
+      onXcnProjectsUpdated: () => {
+        void refreshProjectsAndSessions();
+      },
+      onXcnSnapshotUpdated: () => {
+        setSnapshotRefreshTick((t) => t + 1);
+        void refreshProjectsAndSessions();
       },
     });
     return () => {
@@ -521,7 +631,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         comfyRefreshTimerRef.current = null;
       }
     };
-  }, [isOpen, scheduleComfyRefresh]);
+  }, [isOpen, scheduleComfyRefresh, refreshProjectsAndSessions]);
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -643,6 +753,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         let runLabel = labelOverride;
         let extraWorkflow: Record<string, unknown> | undefined;
 
+        if (!targetPrompt && activeProject?.disconnected) {
+          showToast(
+            `项目「${activeProject.name}」对应的工作流文件已失联，请先在左侧栏重绑工作流`,
+            true
+          );
+          return;
+        }
+
         if (!targetPrompt && usingLiveCanvas && activeCanvasTab) {
           const bridge = canvasBridgeRef.current;
           if (!bridge) {
@@ -657,14 +775,31 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           targetPrompt = exported.apiPrompt;
           extraWorkflow = exported.workflow;
           runLabel = `激活画布 · ${exported.workflowName}`;
-        } else if (!targetPrompt) {
+        } else if (!targetPrompt && activeProject?.has_cached_api_prompt) {
+          try {
+            const pRes = await xcnApi.getProject(activeProject.id, { include_api_prompt: true });
+            const inspected = inspectApiPrompt(pRes.project?.cached_api_prompt);
+            if (inspected.valid && inspected.prompt) {
+              targetPrompt = inspected.prompt;
+              runLabel = `项目缓存 · ${activeProject.name}`;
+            }
+          } catch {
+            // fallback to loadedWorkflow below
+          }
+        }
+        if (!targetPrompt) {
           targetPrompt = loadedWorkflow?.prompt;
           runLabel = runLabel || loadedWorkflow?.label;
         }
 
         if (!targetPrompt) {
           switchTab("runtime");
-          showToast("未检测到打开的 ComfyUI 标签页，请打开画布或从运行历史中选择模板", true);
+          showToast(
+            activeProject
+              ? `请先在 ComfyUI 中打开一次工作流「${activeProject.workflow_key || activeProject.name}」以同步执行图`
+              : "未检测到打开的 ComfyUI 标签页，请打开画布或从运行历史中选择模板",
+            true
+          );
           return;
         }
 
@@ -688,6 +823,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     [
       usingLiveCanvas,
       activeCanvasTab,
+      activeProject,
       loadedWorkflow,
       comfySubmitting,
       bindSession,
@@ -806,10 +942,24 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={handleToggleSidebar}
+              title={sidebarOpen ? "收起项目与会话栏" : "展开项目与会话栏"}
+              aria-label={sidebarOpen ? "收起项目与会话栏" : "展开项目与会话栏"}
+              className="h-6.5 w-6.5"
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose className="h-3.5 w-3.5 text-muted-foreground" />
+              ) : (
+                <PanelLeftOpen className="h-3.5 w-3.5 text-muted-foreground" />
+              )}
+            </Button>
             <h1
               id="xcn-studio-title"
               className="text-xs font-semibold tracking-tight text-foreground"
-              title="XCN Every Prompt · 对话编排 · Echo 回流 · 三级显存调度"
+              title="XCN Every Prompt · 工作流项目 · 会话编排 · 运行快照"
             >
               提示词工作台
             </h1>
@@ -934,11 +1084,19 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               <Button
                 size="xs"
                 variant="default"
-                disabled={comfySubmitting || (!usingLiveCanvas && !loadedWorkflow)}
+                disabled={
+                  comfySubmitting ||
+                  Boolean(activeProject?.disconnected) ||
+                  (!usingLiveCanvas && !loadedWorkflow && !activeProject?.has_cached_api_prompt)
+                }
                 onClick={() => void handleRunWorkflow()}
                 title={
-                  usingLiveCanvas && activeCanvasTab
+                  activeProject?.disconnected
+                    ? `项目「${activeProject.name}」工作流已失联，请先重绑`
+                    : usingLiveCanvas && activeCanvasTab
                     ? `直接运行激活画布：${activeCanvasTab.workflowName}`
+                    : activeProject?.has_cached_api_prompt
+                    ? `使用项目缓存运行：${activeProject.name}`
                     : loadedWorkflow
                     ? `运行工作流：${loadedWorkflow.label}`
                     : "请保持 ComfyUI 画布打开，或在「运行历史」中选择模板"
@@ -1046,36 +1204,105 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         </div>
       </header>
 
-      <TabsContent
-        value="compose"
-        forceMount
-        hidden={activeTab !== "compose"}
-        className={cn(
-          "mt-0 min-h-0 flex-1 flex-col overflow-hidden p-3",
-          activeTab === "compose" && "flex"
-        )}
-      >
-          <ComposeTab
-            active={isOpen && activeTab === "compose"}
-            portalContainer={portalContainer}
-            binding={binding}
-            openTick={openSeq}
-            config={config}
-            skills={skills}
-            llmModels={llmModels}
-            taggerModels={taggerModels}
-            processors={processors}
-            tagCount={totalTags}
-            pendingInsert={pendingInsert}
-            onConsumePendingInsert={handleConsumePendingInsert}
-            onSwitchTab={switchTab}
-            onLifecycleUpdate={setLifecycle}
-            onMetaChanged={() => void refreshMeta()}
-            externalSessionEvent={externalSessionEvent}
-            initialSessionId={initialSessionId}
-            onActiveSessionChange={handleActiveSessionChange}
-          />
-        </TabsContent>
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <ResizablePanelGroup
+          id="xcn-workspace-shell-v1"
+          orientation="horizontal"
+          defaultLayout={shellLayout.defaultLayout}
+          onLayoutChanged={shellLayout.onLayoutChanged}
+          className="min-h-0 flex-1"
+        >
+          {sidebarOpen && (
+            <>
+              <ResizablePanel
+                id="workspace-sidebar"
+                defaultSize="22%"
+                minSize="14%"
+                maxSize="42%"
+                className="min-h-0 min-w-0 overflow-hidden"
+              >
+                <ProjectSidebar
+                  projects={projects}
+                  sessions={allSessions}
+                  activeProjectId={activeProject?.id || activeProjectId}
+                  activeSessionId={activeSessionId}
+                  liveCanvasTabs={canvasTabs}
+                  portalContainer={portalContainer}
+                  loading={projectsLoading}
+                  onSelectSession={(sess, proj) => {
+                    if (proj) setActiveProjectId(proj.id);
+                    else if (sess.project_id) setActiveProjectId(sess.project_id);
+                    handleActiveSessionChange(sess.id);
+                    switchTab("compose");
+                  }}
+                  onSelectProject={(proj) => {
+                    setActiveProjectId(proj.id);
+                    const projSessions = allSessions.filter((s) => s.project_id === proj.id && !s.archived);
+                    if (projSessions.length > 0 && !projSessions.some((s) => s.id === activeSessionId)) {
+                      handleActiveSessionChange(projSessions[0].id);
+                    }
+                  }}
+                  onRefreshAll={refreshProjectsAndSessions}
+                  onSessionCreated={(sess, proj) => {
+                    setActiveProjectId(proj.id);
+                    handleActiveSessionChange(sess.id);
+                    switchTab("compose");
+                  }}
+                  onSessionDeleted={(deletedSid, nextSid) => {
+                    if (deletedSid === activeSessionId) {
+                      handleActiveSessionChange(nextSid);
+                    }
+                  }}
+                />
+              </ResizablePanel>
+              <ResizableHandle />
+            </>
+          )}
+
+          <ResizablePanel
+            id="workspace-main"
+            defaultSize={sidebarOpen ? "78%" : "100%"}
+            minSize="50%"
+            className="flex min-h-0 min-w-0 flex-col overflow-hidden"
+          >
+            <TabsContent
+              value="compose"
+              forceMount
+              hidden={activeTab !== "compose"}
+              className={cn(
+                "mt-0 min-h-0 flex-1 flex-col overflow-hidden p-3",
+                activeTab === "compose" && "flex"
+              )}
+            >
+              <ComposeTab
+                active={isOpen && activeTab === "compose"}
+                portalContainer={portalContainer}
+                binding={binding}
+                openTick={openSeq}
+                config={config}
+                skills={skills}
+                llmModels={llmModels}
+                taggerModels={taggerModels}
+                processors={processors}
+                tagCount={totalTags}
+                pendingInsert={pendingInsert}
+                onConsumePendingInsert={handleConsumePendingInsert}
+                onSwitchTab={switchTab}
+                onLifecycleUpdate={setLifecycle}
+                onMetaChanged={() => void refreshMeta()}
+                externalSessionEvent={externalSessionEvent}
+                initialSessionId={initialSessionId}
+                selectedSessionId={activeSessionId}
+                activeProject={activeProject}
+                snapshotRefreshTick={snapshotRefreshTick}
+                onActiveSessionChange={handleActiveSessionChange}
+                onSessionsChanged={() => void refreshProjectsAndSessions()}
+                onSelectExternalSession={(sess) => {
+                  if (sess.project_id) setActiveProjectId(sess.project_id);
+                  handleActiveSessionChange(sess.id);
+                }}
+              />
+            </TabsContent>
 
         <TabsContent value="runtime" forceMount hidden={activeTab !== "runtime"} className={SCROLL_PANEL_CLASS}>
           <ComfyRuntimeTab
@@ -1176,6 +1403,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             hideSkillsSubTab={true}
           />
         </TabsContent>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </div>
     </Tabs>
   );
 };

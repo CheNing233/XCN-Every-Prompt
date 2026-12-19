@@ -4,6 +4,7 @@ import "./styles/globals.css";
 import { createRoot, type Root } from "react-dom/client";
 import {
   NodeWorkbench,
+  type CanvasWorkflowMeta,
   type NodeBridge,
   type NodeExecutedPayload,
   type NodeWorkbenchActions,
@@ -18,6 +19,7 @@ import {
 } from "@/components/studio/StudioDialog";
 import {
   XCN_TAB_ID,
+  showToast,
   xcnApi,
   type FinalOutputSnapshotEntry,
   type OutputSpec,
@@ -126,10 +128,14 @@ interface ComfyApp {
         filename?: string;
         path?: string;
         key?: string;
+        isPersisted?: boolean;
+        isTemporary?: boolean;
+        id?: string;
       };
     };
   };
   graph?: {
+    id?: string;
     _nodes?: Array<{ id?: number | string; type?: string; mode?: number }>;
     links?: Record<
       number,
@@ -639,6 +645,16 @@ function setupRealtimeSyncChannels(): void {
     api.addEventListener("xcn.session_updated", (evt) => {
       void handleSessionUpdatedEvent(evt?.detail);
     });
+    api.addEventListener("xcn.projects_updated", (evt) => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("xcn:projects-changed", { detail: evt?.detail || {} }));
+      }
+    });
+    api.addEventListener("xcn.snapshot_updated", (evt) => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("xcn:snapshot-updated", { detail: evt?.detail || {} }));
+      }
+    });
     api.addEventListener("xcn.remote_run", (evt) => {
       void handleRemoteRunEvent(evt?.detail);
     });
@@ -660,6 +676,20 @@ function setupRealtimeSyncChannels(): void {
       es.addEventListener("session_updated", (ev) => {
         void handleSessionUpdatedEvent(parseEventData((ev as MessageEvent).data));
       });
+      es.addEventListener("xcn.projects_updated", (ev) => {
+        window.dispatchEvent(
+          new CustomEvent("xcn:projects-changed", {
+            detail: parseEventData((ev as MessageEvent).data),
+          })
+        );
+      });
+      es.addEventListener("xcn.snapshot_updated", (ev) => {
+        window.dispatchEvent(
+          new CustomEvent("xcn:snapshot-updated", {
+            detail: parseEventData((ev as MessageEvent).data),
+          })
+        );
+      });
       es.addEventListener("xcn.remote_run", (ev) => {
         void handleRemoteRunEvent(parseEventData((ev as MessageEvent).data));
       });
@@ -670,6 +700,14 @@ function setupRealtimeSyncChannels(): void {
         const parsed = parseEventData(ev.data) as Record<string, unknown>;
         if (parsed?.type === "xcn.session_updated" || parsed?.event === "xcn.session_updated") {
           void handleSessionUpdatedEvent(parsed.data ?? parsed);
+        } else if (parsed?.type === "xcn.projects_updated" || parsed?.event === "xcn.projects_updated") {
+          window.dispatchEvent(
+            new CustomEvent("xcn:projects-changed", { detail: parsed.data ?? parsed })
+          );
+        } else if (parsed?.type === "xcn.snapshot_updated" || parsed?.event === "xcn.snapshot_updated") {
+          window.dispatchEvent(
+            new CustomEvent("xcn:snapshot-updated", { detail: parsed.data ?? parsed })
+          );
         } else if (parsed?.type === "xcn.remote_run" || parsed?.event === "xcn.remote_run") {
           void handleRemoteRunEvent(parsed.data ?? parsed);
         }
@@ -1186,6 +1224,7 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       });
     },
     getWiredImageFilename: () => getWiredLoadImageFilename(node),
+    getWorkflowMeta: () => getActiveWorkflowMeta(),
     getBinding: () => binding,
     subscribeState: (listener) => {
       listeners.add(listener);
@@ -1297,7 +1336,7 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
     notifyListeners();
     reportNodeFocus(false);
     const st = getComposerState();
-    if (isPureFinalSnapshot(st)) {
+    if (isPureFinalSnapshot(st) && getActiveWorkflowMeta().isPersisted) {
       cachedSessionSnapshot = null;
       const fsOuts = st.final_snapshot?.outputs;
       if (Array.isArray(fsOuts) && fsOuts.length > 0) {
@@ -1321,11 +1360,8 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
         syncOutputPorts(specs, { preserveWiredExtras: true });
       }
       mountedActions?.syncFromWidgets();
-    } else if (st.session_snapshot && typeof st.session_snapshot === "object") {
-      void mountedActions?.restoreEmbeddedSnapshot(st.session_snapshot);
     } else {
-      const sid = st.session_id || "default";
-      void mountedActions?.reloadSession(sid);
+      void mountedActions?.resolveCanvasWorkspace?.();
     }
     return r;
   };
@@ -1404,19 +1440,20 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       }
       values[stateIdx] = JSON.stringify(purePayload);
     } else {
-      // Tier-2 Full Session Snapshot (S, F, O) — default
+      // Lightweight workflow JSON binding: only store project_id/workflow_key/session_id + cached output preview.
+      // Full recovery snapshots are embedded exclusively into generated PNG metadata by nodes.py during execution.
+      const wfMeta = getActiveWorkflowMeta();
       const nextState: ComposerStateData = {
         ...st,
         snapshot_mode: "session",
+        ...(wfMeta.isPersisted && wfMeta.workflowKey ? { workflow_key: wfMeta.workflowKey } : {}),
       };
       delete nextState.final_snapshot;
-      if (
-        cachedSessionSnapshot &&
-        cachedSessionSnapshot.session?.id === nextState.session_id
-      ) {
-        nextState.session_snapshot = cachedSessionSnapshot;
-      }
+      delete nextState.session_snapshot;
       values[stateIdx] = JSON.stringify(nextState);
+      if (wfMeta.isPersisted && wfMeta.workflowKey && String(st.project_id || "").startsWith("tmp_proj_")) {
+        void checkAndPromoteTempProjects();
+      }
     }
     return r;
   };
@@ -1444,14 +1481,50 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
   node._xcnBinding = binding;
 }
 
-function getActiveWorkflowName(): string {
+function getActiveWorkflowMeta(): CanvasWorkflowMeta {
   try {
     const wf = comfyApp.extensionManager?.workflow?.activeWorkflow;
-    const rawName = String(wf?.filename || wf?.key || "").trim();
-    if (rawName) return rawName.replace(/\.json$/i, "");
+    const rawKey = String(wf?.path || wf?.key || wf?.filename || "").trim();
+    const cleanKey = rawKey
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/^workflows\//i, "");
+    const isTemporary =
+      typeof wf?.isTemporary === "boolean"
+        ? wf.isTemporary
+        : typeof wf?.isPersisted === "boolean"
+        ? !wf.isPersisted
+        : !cleanKey;
+    const isPersisted =
+      typeof wf?.isPersisted === "boolean"
+        ? wf.isPersisted && !isTemporary
+        : !isTemporary && Boolean(cleanKey);
+    const rawName = String(wf?.filename || wf?.key || cleanKey || "").trim();
+    const workflowName = rawName
+      ? rawName.replace(/^workflows\//i, "").replace(/\.json$/i, "")
+      : getActiveWorkflowNameFallback();
+    const graphId = String(comfyApp.graph?.id || "").trim();
+    const tabKey = `${XCN_TAB_ID}:${String(wf?.id || wf?.key || wf?.path || wf?.filename || graphId || workflowName)}`;
+    return {
+      isPersisted,
+      isTemporary: !isPersisted,
+      workflowKey: isPersisted ? cleanKey : "",
+      workflowName: workflowName || "当前画布工作流",
+      tabKey,
+    };
   } catch {
-    // ignore
+    const fallbackName = getActiveWorkflowNameFallback();
+    return {
+      isPersisted: false,
+      isTemporary: true,
+      workflowKey: "",
+      workflowName: fallbackName,
+      tabKey: `${XCN_TAB_ID}:${fallbackName}`,
+    };
   }
+}
+
+function getActiveWorkflowNameFallback(): string {
   if (typeof document !== "undefined") {
     const title = String(document.title || "").trim();
     if (title && title.toLowerCase() !== "comfyui") {
@@ -1459,6 +1532,72 @@ function getActiveWorkflowName(): string {
     }
   }
   return "当前画布工作流";
+}
+
+function getActiveWorkflowName(): string {
+  return getActiveWorkflowMeta().workflowName;
+}
+
+const promotingTempProjectIds = new Set<string>();
+
+async function checkAndPromoteTempProjects(): Promise<void> {
+  const wfMeta = getActiveWorkflowMeta();
+  if (!wfMeta.isPersisted || !wfMeta.workflowKey) return;
+
+  const tempNodesByProj = new Map<string, LiteGraphNode[]>();
+  for (const node of activeXcnNodes) {
+    const st = node._xcnBinding?.getState().composer_state;
+    const pid = String(st?.project_id || "").trim();
+    if (pid.startsWith("tmp_proj_")) {
+      const list = tempNodesByProj.get(pid) || [];
+      list.push(node);
+      tempNodesByProj.set(pid, list);
+    }
+  }
+  if (tempNodesByProj.size === 0) return;
+
+  for (const [tmpPid, nodes] of tempNodesByProj.entries()) {
+    if (promotingTempProjectIds.has(tmpPid)) continue;
+    promotingTempProjectIds.add(tmpPid);
+    try {
+      const res = await xcnApi.promoteTempProject(tmpPid, {
+        is_persisted: true,
+        workflow_key: wfMeta.workflowKey,
+        name: wfMeta.workflowName,
+      });
+      const newProj = res.project;
+      const sidMap = res.session_id_map || {};
+      for (const node of nodes) {
+        const cur = node._xcnBinding?.getState().composer_state || {};
+        const oldSid = String(cur.session_id || "").trim();
+        const mappedSid = sidMap[oldSid] || res.sessions?.[0]?.id || "";
+        const nextCur: ComposerStateData = {
+          ...cur,
+          project_id: newProj.id,
+          workflow_key: newProj.workflow_key,
+          ...(mappedSid ? { session_id: mappedSid } : {}),
+        };
+        delete nextCur.session_snapshot;
+        delete nextCur.final_snapshot;
+        node._xcnBinding?.setState({ composer_state: nextCur });
+        if (mappedSid) {
+          await node._xcnReloadAndSync?.(mappedSid);
+        }
+      }
+      showToast(`工作流已保存，临时项目已持久化为「${newProj.name}」`);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("xcn:projects-changed", {
+            detail: { project_id: newProj.id, old_project_id: tmpPid, reason: "promote_temp_project" },
+          })
+        );
+      }
+    } catch {
+      // Backend strict persistence verification rejected (e.g. file not yet flushed to disk); retry on next tick
+    } finally {
+      promotingTempProjectIds.delete(tmpPid);
+    }
+  }
 }
 
 function collectCanvasTabInfo(): CanvasTabInfo {
@@ -1540,6 +1679,7 @@ function setupCanvasBridge(): void {
   window.setInterval(() => {
     if (document.visibilityState === "visible") {
       publishIfChanged(false);
+      void checkAndPromoteTempProjects();
     }
   }, 2000);
 }
@@ -1556,6 +1696,7 @@ comfyApp.registerExtension({
       reconcileOutputLinkSlots(n);
       syncNodeSlotAppearances(n);
     }
+    void checkAndPromoteTempProjects();
     canvasBridgeHost?.publishStatus();
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {

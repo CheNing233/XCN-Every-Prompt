@@ -471,10 +471,46 @@ export interface ImportHandoffResponse extends RestoreSnapshotResponse {
   };
 }
 
+export interface WorkflowProject {
+  id: string;
+  name: string;
+  workflow_key: string;
+  is_temporary: boolean;
+  source_type: "canvas" | "png_import" | "json_import" | "canvas_draft" | string;
+  tab_key?: string;
+  has_cached_api_prompt: boolean;
+  cached_api_prompt?: Record<string, unknown> | null;
+  workflow_exists: boolean;
+  disconnected: boolean;
+  pinned: boolean;
+  archived: boolean;
+  session_count?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PersistedComfyWorkflow {
+  workflow_key: string;
+  name: string;
+  size: number;
+  modified_at: number;
+  exists: boolean;
+  bound_project_id: string;
+  bound_project_name: string;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
   alias?: string;
+  project_id?: string;
+  project_name?: string;
+  workflow_key?: string;
+  is_temporary?: boolean;
+  parent_session_id?: string;
+  parent_snapshot_id?: number | null;
+  pinned?: boolean;
+  archived?: boolean;
   join_mode: "newline" | "comma";
   append_latest: boolean;
   assembly_items: AssemblyItem[];
@@ -494,6 +530,8 @@ export interface ChatSession {
   updated_at: number;
   turn_count?: number;
   message_count?: number;
+  snapshot_count?: number;
+  running_snapshot_count?: number;
 }
 
 export interface ChatActor {
@@ -776,15 +814,47 @@ export interface RuleSetItem {
   expose_as_role?: boolean;
 }
 
+export interface SnapshotReplayedMessage {
+  id: number;
+  seq: number;
+  kind: string;
+  actor?: ChatActor;
+  rendered_text?: string;
+  text?: string;
+  attachments?: AttachmentMeta[];
+  fallback_used?: boolean;
+}
+
+export interface SnapshotEchoMedia extends AttachmentMeta {
+  role_name?: string;
+  caption?: string;
+  node_id?: string;
+  prompt_id?: string;
+  created_at?: number;
+}
+
 export interface RunSnapshotItem {
   id: number;
   session_id: string;
+  project_id?: string;
+  prompt_id?: string;
+  status?: "running" | "completed" | "error" | "interrupted" | "preview" | string;
+  is_preview?: boolean;
+  pinned?: boolean;
+  cached_from_prev?: boolean;
+  is_temporary?: boolean;
   session_title?: string;
   seed: number;
   trigger_source: string;
   replayed_seqs: number[];
+  replayed_messages?: SnapshotReplayedMessage[];
   outputs: Array<Record<string, unknown>>;
+  echo_media?: SnapshotEchoMedia[];
   snapshot?: Record<string, unknown>;
+  error_node_id?: string;
+  error_message?: string;
+  started_at?: number;
+  finished_at?: number;
   created_at: number;
 }
 
@@ -1314,36 +1384,193 @@ export const xcnApi = {
   listTaggerModels: () =>
     request<{ ok: boolean; models: TaggerModelInfo[]; settings: XcnConfig["tagger"] }>("/models/tagger"),
 
-  uploadAttachmentFile: (file: File | Blob & { name?: string }) => {
+  uploadAttachmentFile: (file: File | (Blob & { name?: string }), sessionId?: string) => {
     const fd = new FormData();
     fd.append("file", file, file.name || "pasted.png");
-    return request<{ ok: boolean; attachment: AttachmentMeta }>("/attachments/upload", {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return request<{ ok: boolean; attachment: AttachmentMeta }>(`/attachments/upload${qs}`, {
       method: "POST",
       body: fd,
     });
   },
-  uploadAttachmentDataUrl: (dataUrl: string, filename = "pasted.png") =>
-    request<{ ok: boolean; attachment: AttachmentMeta }>("/attachments/upload", {
+  uploadAttachmentDataUrl: (dataUrl: string, filename = "pasted.png", sessionId?: string) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return request<{ ok: boolean; attachment: AttachmentMeta }>(`/attachments/upload${qs}`, {
       method: "POST",
       body: JSON.stringify({ data_url: dataUrl, filename }),
-    }),
+    });
+  },
   deleteAttachment: (filename: string) =>
     request<{ ok: boolean; deleted: boolean }>(`/attachments/${encodeURIComponent(filename)}`, {
       method: "DELETE",
     }),
-  importComfyInputImage: (filename: string) =>
+  importComfyInputImage: (filename: string, sessionId?: string) =>
     request<{ ok: boolean; attachment: AttachmentMeta }>("/attachments/from_comfy_input", {
       method: "POST",
-      body: JSON.stringify({ filename }),
+      body: JSON.stringify({ filename, ...(sessionId ? { session_id: sessionId } : {}) }),
     }),
 
+  // ComfyUI Persisted Workflows & XCN Workflow Projects
+  listComfyWorkflows: () =>
+    request<{ ok: boolean; workflows_dir: string; items: PersistedComfyWorkflow[] }>("/comfy/workflows"),
+  listProjects: (opts?: { include_temporary?: boolean; include_archived?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.include_temporary === false) qs.set("include_temporary", "0");
+    if (opts?.include_archived === false) qs.set("include_archived", "0");
+    const q = qs.toString();
+    return request<{
+      ok: boolean;
+      items: WorkflowProject[];
+      orphan_session_count: number;
+      workflows_dir: string;
+    }>(q ? `/projects?${q}` : "/projects");
+  },
+  getProject: (projectId: string, opts?: { include_api_prompt?: boolean }) => {
+    const qs = opts?.include_api_prompt ? "?include_api_prompt=1" : "";
+    return request<{ ok: boolean; project: WorkflowProject; sessions: ChatSession[] }>(
+      `/projects/${encodeURIComponent(projectId)}${qs}`
+    );
+  },
+  createProject: (payload: {
+    workflow_key: string;
+    name?: string;
+    source_type?: string;
+    create_initial_session?: boolean;
+    initial_session_title?: string;
+    cached_api_prompt?: Record<string, unknown>;
+  }) =>
+    request<{ ok: boolean; project: WorkflowProject; session?: ChatSession | null }>("/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  createTempProject: (payload: {
+    name?: string;
+    source_type?: string;
+    tab_key?: string;
+    embedded_snapshot?: SessionSnapshotPayload | null;
+    final_snapshot?: FinalOutputSnapshot | null;
+    cached_api_prompt?: Record<string, unknown>;
+    create_initial_session?: boolean;
+  }) =>
+    request<{ ok: boolean; project: WorkflowProject; session?: ChatSession | null; action?: string }>(
+      "/projects/temporary",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  resolveCanvasProject: (payload: {
+    is_persisted: boolean;
+    is_temporary?: boolean;
+    workflow_key?: string;
+    workflow_name?: string;
+    tab_key?: string;
+    session_id?: string;
+    embedded_snapshot?: SessionSnapshotPayload | null;
+    final_snapshot?: FinalOutputSnapshot | null;
+    cached_api_prompt?: Record<string, unknown>;
+  }) =>
+    request<{
+      ok: boolean;
+      mode: "persisted" | "temporary";
+      project: WorkflowProject;
+      session: ChatSession | null;
+      sessions: ChatSession[];
+      action: string;
+    }>("/projects/resolve_canvas", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateProject: (
+    projectId: string,
+    patch: {
+      name?: string;
+      workflow_key?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      cached_api_prompt?: Record<string, unknown> | null;
+    }
+  ) =>
+    request<{ ok: boolean; project: WorkflowProject }>(`/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  promoteTempProject: (
+    tempProjectId: string,
+    payload: { is_persisted: boolean; workflow_key: string; name?: string }
+  ) =>
+    request<{
+      ok: boolean;
+      project: WorkflowProject;
+      merged: boolean;
+      session_id_map: Record<string, string>;
+      sessions: ChatSession[];
+    }>(`/projects/${encodeURIComponent(tempProjectId)}/promote`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (projectId: string) =>
+    request<{ ok: boolean; deleted: boolean; deleted_session_ids: string[] }>(
+      `/projects/${encodeURIComponent(projectId)}`,
+      { method: "DELETE" }
+    ),
+  clearTempProjects: () =>
+    request<{ ok: boolean; deleted_project_ids: string[]; deleted_session_ids: string[] }>(
+      "/projects/temporary",
+      { method: "DELETE" }
+    ),
+
   // Unified Q -> Process -> A Chat Sessions & Turns
-  listSessions: () => request<{ ok: boolean; items: ChatSession[] }>("/sessions"),
-  createSession: (title = "") =>
+  listSessions: (opts?: {
+    project_id?: string;
+    orphan_only?: boolean;
+    include_temporary?: boolean;
+    include_archived?: boolean;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts?.project_id !== undefined) qs.set("project_id", opts.project_id);
+    if (opts?.orphan_only) qs.set("orphan_only", "1");
+    if (opts?.include_temporary === false) qs.set("include_temporary", "0");
+    if (opts?.include_archived === false) qs.set("include_archived", "0");
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return request<{ ok: boolean; items: ChatSession[] }>(q ? `/sessions?${q}` : "/sessions");
+  },
+  createSession: (title = "", opts?: { alias?: string; project_id?: string }) =>
     request<{ ok: boolean; session: ChatSession }>("/sessions", {
       method: "POST",
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({
+        title,
+        ...(opts?.alias ? { alias: opts.alias } : {}),
+        ...(opts?.project_id ? { project_id: opts.project_id } : {}),
+      }),
     }),
+  moveSessionToProject: (sessionId: string, projectId: string) =>
+    request<{ ok: boolean; session: ChatSession }>(
+      `/sessions/${encodeURIComponent(sessionId)}/move`,
+      {
+        method: "POST",
+        body: JSON.stringify({ project_id: projectId }),
+      }
+    ),
+  forkSession: (
+    sessionId: string,
+    payload: {
+      title?: string;
+      up_to_message_id?: number;
+      from_snapshot_id?: number;
+      from_preview_snapshot?: boolean;
+      target_project_id?: string;
+    } = {}
+  ) =>
+    request<{ ok: boolean; session: ChatSession }>(
+      `/sessions/${encodeURIComponent(sessionId)}/fork`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
   getSession: (sessionId: string, opts?: { create?: boolean }) => {
     const qs = opts?.create === false ? "?create=0" : "";
     return request<SessionDetailResponse>(`/sessions/${encodeURIComponent(sessionId)}${qs}`);
@@ -1834,6 +2061,93 @@ export const xcnApi = {
       query ? `/run_snapshots?${query}` : "/run_snapshots"
     );
   },
+  listSessionRunSnapshots: (sessionId: string, limit = 30) =>
+    request<{ ok: boolean; preview_snapshot?: RunSnapshotItem | null; items: RunSnapshotItem[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}/run_snapshots?limit=${encodeURIComponent(String(limit))}`
+    ),
+  replaySessionPreview: (
+    sessionId: string,
+    payload: { seed?: number; external_text?: string; composer_state?: Record<string, unknown> } = {}
+  ) =>
+    request<{
+      ok: boolean;
+      session_id: string;
+      seed: number;
+      prompt: string;
+      negative: string;
+      raw_prompt: string;
+      replayed_seqs: number[];
+      fallback_seqs: number[];
+      preview_snapshot: RunSnapshotItem | null;
+      assembled: AssembledOutput;
+    }>(`/sessions/${encodeURIComponent(sessionId)}/replay`, {
+      method: "POST",
+      body: JSON.stringify({ ...payload, commit: false }),
+    }),
+  clearPreviewSnapshot: (sessionId: string) =>
+    request<{ ok: boolean; cleared: boolean }>(
+      `/sessions/${encodeURIComponent(sessionId)}/preview_snapshot`,
+      { method: "DELETE" }
+    ),
+  applyPreviewSnapshotToSession: (sessionId: string) =>
+    request<{
+      ok: boolean;
+      session_id: string;
+      updated_seqs: number[];
+      session: ChatSession;
+      messages: ChatMessage[];
+      turns: ChatTurn[];
+      assembled: AssembledOutput;
+    }>(`/sessions/${encodeURIComponent(sessionId)}/preview_snapshot/apply`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  setRunSnapshotPinned: (snapshotId: number, pinned: boolean) =>
+    request<{ ok: boolean; snapshot: RunSnapshotItem }>(`/run_snapshots/${snapshotId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
+    }),
+  deleteRunSnapshot: (snapshotId: number) =>
+    request<{ ok: boolean; deleted: boolean }>(`/run_snapshots/${snapshotId}`, {
+      method: "DELETE",
+    }),
+  pruneUnpinnedRunSnapshots: (sessionId: string, keepLatest = 0) =>
+    request<{ ok: boolean; deleted_count: number }>(
+      `/sessions/${encodeURIComponent(sessionId)}/run_snapshots/prune`,
+      {
+        method: "POST",
+        body: JSON.stringify({ keep_latest: keepLatest }),
+      }
+    ),
+  applyRunSnapshotToSession: (snapshotId: number) =>
+    request<{
+      ok: boolean;
+      session_id: string;
+      snapshot_id: number;
+      updated_seqs: number[];
+      session: ChatSession;
+      messages: ChatMessage[];
+      turns: ChatTurn[];
+      assembled: AssembledOutput;
+    }>(`/run_snapshots/${snapshotId}/apply`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  pinSnapshotEchoToSession: (snapshotId: number, mediaIndex?: number) =>
+    request<{
+      ok: boolean;
+      session_id: string;
+      snapshot_id: number;
+      message: ChatMessage;
+      session: ChatSession;
+      messages: ChatMessage[];
+      turns: ChatTurn[];
+      images: AttachmentMeta[];
+      assembled: AssembledOutput;
+    }>(`/run_snapshots/${snapshotId}/pin_echo`, {
+      method: "POST",
+      body: JSON.stringify(mediaIndex !== undefined ? { media_index: mediaIndex } : {}),
+    }),
 
   searchTags: ({
     q = "",

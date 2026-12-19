@@ -14,6 +14,8 @@ import { StudioWorkspace, resolveStudioRoute } from "./StudioWorkspace";
 export { resolveStudioRoute };
 
 export interface ComposerStateData {
+  project_id?: string;
+  workflow_key?: string;
   session_id?: string;
   snapshot_mode?: SnapshotMode;
   final_snapshot?: FinalOutputSnapshot | null;

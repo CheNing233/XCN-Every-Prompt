@@ -18,6 +18,7 @@ import {
   type SkillItem,
   type SnapshotMode,
   type TaggerModelInfo,
+  type WorkflowProject,
   type XcnConfig,
 } from "@/lib/api";
 import {
@@ -74,11 +75,20 @@ export interface NodeExecutedPayload {
   [key: string]: unknown;
 }
 
+export interface CanvasWorkflowMeta {
+  isPersisted: boolean;
+  isTemporary: boolean;
+  workflowKey: string;
+  workflowName: string;
+  tabKey: string;
+}
+
 export interface NodeWorkbenchActions {
   syncFromWidgets: () => void;
   refreshAssembly: () => Promise<void>;
   reloadSession: (sessionId?: string | null) => Promise<void>;
   restoreEmbeddedSnapshot: (snapshot: SessionSnapshotPayload) => Promise<void>;
+  resolveCanvasWorkspace?: () => Promise<void>;
   handleExecuted: (output: NodeExecutedPayload) => void;
 }
 
@@ -92,6 +102,7 @@ export interface NodeBridge {
   setCachedSessionSnapshot?: (snap: SessionSnapshotPayload | null) => void;
   trackRestorePromise?: (promise: Promise<void>) => void;
   getWiredImageFilename: () => string | null;
+  getWorkflowMeta?: () => CanvasWorkflowMeta;
   getBinding: () => NodeBinding;
   subscribeState: (listener: () => void) => () => void;
   registerActions: (actions: NodeWorkbenchActions) => () => void;
@@ -168,6 +179,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     [profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds]
   );
 
+  const [activeProject, setActiveProject] = React.useState<WorkflowProject | null>(null);
+  const activeProjectIdRef = React.useRef<string>("");
   const [sessionsList, setSessionsList] = React.useState<ChatSession[]>([]);
   const [activeSession, setActiveSession] = React.useState<ChatSession>(DEFAULT_SESSION);
   const [activeMessages, setActiveMessages] = React.useState<ChatMessage[]>([]);
@@ -355,19 +368,21 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   );
 
   const loadSessionData = React.useCallback(
-    async (sessionId: string, opts?: { allowCreate?: boolean }) => {
-      const targetSid = sessionId || "default";
-      if (deletedSessionIdsRef.current.has(targetSid)) return;
+    async (sessionId: string, opts?: { allowCreate?: boolean; projectId?: string }) => {
+      const targetSid = String(sessionId || "").trim();
+      if (!targetSid || deletedSessionIdsRef.current.has(targetSid)) return;
       const reqSeq = ++sessionReqSeqRef.current;
+      const pidFilter = opts?.projectId ?? activeProjectIdRef.current;
       try {
-        const listRes = await xcnApi.listSessions();
+        const listRes = await xcnApi.listSessions(
+          pidFilter ? { project_id: pidFilter, include_temporary: true } : undefined
+        );
         const list = (listRes.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id));
         let sessRes;
         try {
           sessRes = await xcnApi.getSession(targetSid, { create: opts?.allowCreate === true });
         } catch {
-          const fallbackSid =
-            list.find((s) => s.id !== targetSid)?.id || (targetSid !== "default" ? "default" : "");
+          const fallbackSid = list.find((s) => s.id !== targetSid)?.id || "";
           if (fallbackSid && fallbackSid !== targetSid && reqSeq === sessionReqSeqRef.current) {
             activeSessionIdRef.current = fallbackSid;
             bridge.setCachedSessionSnapshot?.(null);
@@ -382,12 +397,16 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             delete nextState.final_snapshot;
             delete nextState.session_snapshot;
             bridge.setSnapshot({ composer_state: nextState });
-            await loadSessionData(fallbackSid, {
-              allowCreate: fallbackSid === "default" && list.length === 0,
-            });
+            await loadSessionData(fallbackSid, { allowCreate: false, projectId: pidFilter });
             return;
           }
-          sessRes = await xcnApi.getSession(targetSid, { create: true });
+          if (reqSeq === sessionReqSeqRef.current) {
+            setSessionsList(list);
+            setActiveMessages([]);
+            setActiveTurns([]);
+            setSessionImages([]);
+          }
+          return;
         }
         if (reqSeq !== sessionReqSeqRef.current || activeSessionIdRef.current !== targetSid) return;
         setSessionsList(
@@ -420,6 +439,80 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     },
     [bridge, refreshAssemblyOnly, refreshCachedSessionSnapshot, setStatus]
   );
+
+  const resolveCanvasWorkspace = React.useCallback(async () => {
+    const wfMeta = bridge.getWorkflowMeta?.() || {
+      isPersisted: false,
+      isTemporary: true,
+      workflowKey: "",
+      workflowName: "当前画布工作流",
+      tabKey: XCN_TAB_ID,
+    };
+    const cur = bridge.getSnapshot().composer_state || {};
+    const task = (async () => {
+      try {
+        const res = await xcnApi.resolveCanvasProject({
+          is_persisted: wfMeta.isPersisted,
+          is_temporary: wfMeta.isTemporary,
+          workflow_key: wfMeta.workflowKey,
+          workflow_name: wfMeta.workflowName,
+          tab_key: wfMeta.tabKey,
+          session_id: String(cur.session_id || "").trim() || undefined,
+          embedded_snapshot:
+            cur.session_snapshot && typeof cur.session_snapshot === "object"
+              ? cur.session_snapshot
+              : null,
+          final_snapshot:
+            cur.final_snapshot && typeof cur.final_snapshot === "object"
+              ? cur.final_snapshot
+              : null,
+        });
+        const proj = res.project;
+        setActiveProject(proj);
+        activeProjectIdRef.current = proj.id;
+        setSessionsList(res.sessions || []);
+
+        const chosenSid = res.session?.id || "";
+        activeSessionIdRef.current = chosenSid;
+        const nextState: ComposerStateData = {
+          ...cur,
+          project_id: proj.id,
+          workflow_key: proj.workflow_key || "",
+          session_id: chosenSid,
+          snapshot_mode: cur.snapshot_mode === "final_only" ? "final_only" : "session",
+        };
+        delete nextState.session_snapshot;
+        delete nextState.final_snapshot;
+        bridge.setSnapshot({ composer_state: nextState });
+
+        if (chosenSid) {
+          await loadSessionData(chosenSid, { allowCreate: false, projectId: proj.id });
+          if (res.action === "restored_temp_from_import" || res.action === "restored_temp_final_only") {
+            showToast(`已导入至临时项目「${proj.name}」（保存工作流后持久化）`);
+            setStatus(`临时项目 · 已还原会话`, "ok");
+          }
+        } else {
+          setActiveSession({ ...DEFAULT_SESSION, id: "", title: "暂无会话", project_id: proj.id });
+          setActiveMessages([]);
+          setActiveTurns([]);
+          setSessionImages([]);
+          setAssembled(null);
+          setStatus(`项目「${proj.name}」暂无会话，点击「+ 新会话」创建`, "");
+        }
+      } catch (err) {
+        // Fallback if backend project route unavailable
+        const fallbackSid = String(cur.session_id || "").trim();
+        if (fallbackSid) {
+          activeSessionIdRef.current = fallbackSid;
+          await loadSessionData(fallbackSid, { allowCreate: false });
+        } else {
+          setStatus(`项目绑定失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      }
+    })();
+    bridge.trackRestorePromise?.(task);
+    await task;
+  }, [bridge, loadSessionData, setStatus]);
 
   const restoreEmbeddedSnapshot = React.useCallback(
     async (embeddedSnap: SessionSnapshotPayload) => {
@@ -495,14 +588,17 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       },
       reloadSession: async (sessionId?: string | null) => {
         const target =
-          sessionId || String(bridge.getSnapshot().composer_state?.session_id || "default");
+          sessionId || String(bridge.getSnapshot().composer_state?.session_id || "");
         if (deletingPortCountRef.current > 0) {
           deferredReloadRef.current = target;
           return;
         }
-        await loadSessionData(target);
+        if (target) {
+          await loadSessionData(target);
+        }
       },
       restoreEmbeddedSnapshot,
+      resolveCanvasWorkspace,
       handleExecuted: (output: NodeExecutedPayload) => {
         const outAsm = output?.assembled?.[0];
         if (outAsm) {
@@ -529,7 +625,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       unsubState();
       unsubActions();
     };
-  }, [bridge, loadSessionData, refreshAssemblyOnly, restoreEmbeddedSnapshot, setStatus, updateOutputPreview]);
+  }, [bridge, loadSessionData, refreshAssemblyOnly, resolveCanvasWorkspace, restoreEmbeddedSnapshot, setStatus, updateOutputPreview]);
 
   // Bootstrap config, skills, models, and initial session on mount
   React.useEffect(() => {
@@ -558,19 +654,22 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         deletedSessionIdsRef.current.add(deletedSid);
       }
       if (deletingSessionRef.current) return;
+      const pidFilter = activeProjectIdRef.current;
       void xcnApi
-        .listSessions()
+        .listSessions(pidFilter ? { project_id: pidFilter, include_temporary: true } : undefined)
         .then((r) => {
           if (cancelled) return;
           const surviving = (r.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id));
           setSessionsList(surviving);
           if (deletedSid && activeSessionIdRef.current === deletedSid) {
             const nextSid =
-              (detail?.nextSessionId && detail.nextSessionId !== deletedSid
+              (detail?.nextSessionId &&
+              detail.nextSessionId !== deletedSid &&
+              surviving.some((s) => s.id === detail.nextSessionId)
                 ? detail.nextSessionId
                 : "") ||
               surviving[0]?.id ||
-              "default";
+              "";
             activeSessionIdRef.current = nextSid;
             bridge.setCachedSessionSnapshot?.(null);
             const cur = bridge.getSnapshot().composer_state || {};
@@ -584,32 +683,52 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             delete nextState.final_snapshot;
             delete nextState.session_snapshot;
             bridge.setSnapshot({ composer_state: nextState });
-            void loadSessionData(nextSid, { allowCreate: nextSid === "default" && surviving.length === 0 });
+            if (nextSid) {
+              void loadSessionData(nextSid, { allowCreate: false, projectId: pidFilter });
+            } else {
+              setActiveMessages([]);
+              setActiveTurns([]);
+              setSessionImages([]);
+              setAssembled(null);
+            }
           }
         })
         .catch(() => {});
     };
+    const handleProjectsChanged = () => {
+      if (cancelled) return;
+      const pid = activeProjectIdRef.current;
+      if (pid) {
+        void xcnApi
+          .getProject(pid)
+          .then((res) => {
+            if (!cancelled && res.project) {
+              setActiveProject(res.project);
+              setSessionsList(res.sessions || []);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) void resolveCanvasWorkspace();
+          });
+      }
+    };
     window.addEventListener("xcn:sessions-changed", handleSessionsChanged);
+    window.addEventListener("xcn:projects-changed", handleProjectsChanged);
     window.addEventListener(XCN_CONFIG_SAVED_EVENT, handleConfigSaved);
     void refreshConfig()
       .then(async () => {
         if (!cancelled) {
           const cstate = bridge.getSnapshot().composer_state || {};
+          const wfMeta = bridge.getWorkflowMeta?.();
           if (
+            wfMeta?.isPersisted &&
             cstate.snapshot_mode === "final_only" &&
             !String(cstate.session_id || "").trim() &&
             cstate.final_snapshot
           ) {
-            const listRes = await xcnApi.listSessions().catch(() => ({ ok: true, items: [] as ChatSession[] }));
-            if (!cancelled) setSessionsList(listRes.items || []);
             return;
           }
-          if (cstate.session_snapshot && typeof cstate.session_snapshot === "object") {
-            await restoreEmbeddedSnapshot(cstate.session_snapshot);
-            return;
-          }
-          const sid = String(cstate.session_id || "default");
-          await loadSessionData(sid, { allowCreate: true });
+          await resolveCanvasWorkspace();
         }
       })
       .catch(() => {
@@ -621,6 +740,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     return () => {
       cancelled = true;
       window.removeEventListener("xcn:sessions-changed", handleSessionsChanged);
+      window.removeEventListener("xcn:projects-changed", handleProjectsChanged);
       window.removeEventListener(XCN_CONFIG_SAVED_EVENT, handleConfigSaved);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -640,7 +760,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       !String(composerState.session_id || "").trim() &&
       composerState.final_snapshot
   );
-  const activeSid = String(composerState.session_id || activeSession.id || "default");
+  const activeSid = String(composerState.session_id ?? activeSession.id ?? "");
 
   React.useEffect(() => {
     setOutputUndoStack([]);
@@ -1490,7 +1610,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
   const handleCreateSession = React.useCallback(async () => {
     try {
-      const res = await xcnApi.createSession();
+      const pid = activeProjectIdRef.current || undefined;
+      const res = await xcnApi.createSession("", { project_id: pid });
       const sid = res.session.id;
       deletedSessionIdsRef.current.delete(sid);
       sessionGenRef.current += 1;
@@ -1499,6 +1620,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       const cur = bridge.getSnapshot().composer_state || {};
       const nextState: ComposerStateData = {
         ...cur,
+        ...(pid ? { project_id: pid } : {}),
         session_id: sid,
         snapshot_mode: "session",
         attachments: [],
@@ -1511,7 +1633,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       setSecondaryEngines([]);
       setPrimaryDismissed(false);
       bridge.setSnapshot({ engine: "direct", composer_state: nextState });
-      await loadSessionData(sid);
+      await loadSessionData(sid, { allowCreate: false, projectId: pid });
       showToast(`已新建会话: ${res.session.title}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -1519,31 +1641,31 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   }, [bridge, loadSessionData]);
 
   const handleDeleteSession = React.useCallback(async () => {
-    const remainingBefore = sessionsList.filter((s) => s.id !== activeSid);
-    if (remainingBefore.length === 0) {
-      showToast("至少保留 1 个会话，无法删除最后一个会话", true);
-      setDeleteSessionOpen(false);
-      return;
-    }
-    if (deletingSession || deletingSessionRef.current) return;
+    if (!activeSid || deletingSession || deletingSessionRef.current) return;
     deletingSessionRef.current = true;
     setDeletingSession(true);
     const targetSid = activeSid;
+    const pidFilter = activeProjectIdRef.current;
     deletedSessionIdsRef.current.add(targetSid);
     sessionGenRef.current += 1;
     sessionReqSeqRef.current += 1;
     try {
       const delRes = await xcnApi.deleteSession(targetSid);
-      const surviving = (delRes.items || remainingBefore).filter(
+      const listRes = await xcnApi
+        .listSessions(pidFilter ? { project_id: pidFilter, include_temporary: true } : undefined)
+        .catch(() => ({ ok: true, items: [] as ChatSession[] }));
+      const surviving = (listRes.items || []).filter(
         (s) => s.id !== targetSid && !deletedSessionIdsRef.current.has(s.id)
       );
       const nextSid =
-        (delRes.next_session_id && delRes.next_session_id !== targetSid
+        (delRes.next_session_id &&
+        delRes.next_session_id !== targetSid &&
+        surviving.some((s) => s.id === delRes.next_session_id)
           ? delRes.next_session_id
           : "") ||
         surviving[0]?.id ||
-        "default";
-      deletedSessionIdsRef.current.delete(nextSid);
+        "";
+      if (nextSid) deletedSessionIdsRef.current.delete(nextSid);
       sessionGenRef.current += 1;
       activeSessionIdRef.current = nextSid;
       bridge.setCachedSessionSnapshot?.(null);
@@ -1560,11 +1682,17 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       setSessionsList(surviving);
       setDeleteSessionOpen(false);
       bridge.setSnapshot({ composer_state: nextState });
-      await loadSessionData(nextSid, {
-        allowCreate: nextSid === "default" && surviving.length === 0,
-      });
-      if (activeSessionIdRef.current === nextSid) {
-        reportFocus(nextSid, nextState.snapshot_mode === "final_only" ? "final_only" : "session");
+      if (nextSid) {
+        await loadSessionData(nextSid, { allowCreate: false, projectId: pidFilter });
+        if (activeSessionIdRef.current === nextSid) {
+          reportFocus(nextSid, nextState.snapshot_mode === "final_only" ? "final_only" : "session");
+        }
+      } else {
+        setActiveSession({ ...DEFAULT_SESSION, id: "", title: "暂无会话", project_id: pidFilter });
+        setActiveMessages([]);
+        setActiveTurns([]);
+        setSessionImages([]);
+        setAssembled(null);
       }
       if (typeof window !== "undefined") {
         window.dispatchEvent(
@@ -1581,7 +1709,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       deletingSessionRef.current = false;
       setDeletingSession(false);
     }
-  }, [activeSid, sessionsList, deletingSession, bridge, loadSessionData, reportFocus]);
+  }, [activeSid, deletingSession, bridge, loadSessionData, reportFocus]);
 
   const handleExportHandoff = React.useCallback(() => {
     if (isPureFinalMode) {
@@ -1696,8 +1824,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   });
 
   const sessionOptions = React.useMemo(() => {
+    if (!activeSid) return sessionsList;
     const hasCurrent = sessionsList.some((s) => s.id === activeSid);
-    return hasCurrent ? sessionsList : [activeSession, ...sessionsList];
+    return hasCurrent ? sessionsList : activeSession.id ? [activeSession, ...sessionsList] : sessionsList;
   }, [sessionsList, activeSid, activeSession]);
 
   const duplicateSessionTitles = React.useMemo(() => {
@@ -1709,7 +1838,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     return counts;
   }, [sessionOptions]);
 
-  const canDeleteCurrentSession = !isPureFinalMode && sessionOptions.length > 1;
+  const canDeleteCurrentSession = !isPureFinalMode && Boolean(activeSid);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5 text-foreground">
@@ -1725,18 +1854,37 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         }}
       />
 
-      {/* Top Bar: Session Selector + New Session + Export/Import Handoff + Open Studio */}
+      {/* Top Bar: Project Badge + Project-scoped Session Selector + New Session + Open Studio */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-border bg-card px-2 py-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {activeProject && (
+            <Badge
+              variant={
+                activeProject.disconnected
+                  ? "destructive"
+                  : activeProject.is_temporary
+                  ? "warning"
+                  : "secondary"
+              }
+              title={
+                activeProject.is_temporary
+                  ? `临时项目「${activeProject.name}」：重启 ComfyUI 后丢失；保存工作流后自动持久化`
+                  : `工作流项目：${activeProject.workflow_key}`
+              }
+              className="max-w-[110px] truncate px-1.5 py-0 text-[10px]"
+            >
+              {activeProject.is_temporary ? `临时·${activeProject.name}` : activeProject.name}
+            </Badge>
+          )}
           <Select
             value={isPureFinalMode ? "" : activeSid}
             onValueChange={(v) => void handleSwitchSession(v)}
           >
             <SelectTrigger
-              className="h-6.5 w-[148px] px-2 text-[11px]"
-              aria-label="切换历史会话"
+              className="h-6.5 w-[144px] px-2 text-[11px]"
+              aria-label="切换当前项目会话"
             >
-              <SelectValue placeholder={isPureFinalMode ? "仅存结果" : "默认会话"} />
+              <SelectValue placeholder={isPureFinalMode ? "仅存结果" : "暂无会话"} />
             </SelectTrigger>
             <SelectContent container={portalContainer}>
               {sessionOptions.map((s) => {
