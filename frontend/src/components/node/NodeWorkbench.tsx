@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Copy, Download, Lock, Plus, SlidersHorizontal, Upload } from "lucide-react";
+import { Copy, Download, ExternalLink, Lock, Plus, SlidersHorizontal, Upload } from "lucide-react";
 import {
   showToast,
   xcnApi,
@@ -1503,6 +1503,14 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     [bridge, refreshCachedSessionSnapshot, setStatus, updateOutputPreview]
   );
 
+  const handleOpenWebApp = React.useCallback(() => {
+    const url =
+      !isPureFinalMode && activeSid && activeSid !== "default"
+        ? `/xcn?session=${encodeURIComponent(activeSid)}`
+        : "/xcn";
+    window.open(url, "_blank", "noopener,noreferrer");
+  }, [isPureFinalMode, activeSid]);
+
   const handleOpenStudio = React.useCallback(
     (tab: StudioTabId = "compose") => {
       openStudio(bridge.getBinding(), tab);
@@ -1638,6 +1646,16 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         </div>
 
         <div className="flex items-center gap-1">
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={handleOpenWebApp}
+            title="在新标签页打开独立 Web APP 工作台面板"
+            className="h-6.5 px-2 text-[11px]"
+          >
+            <ExternalLink className="h-3 w-3" />
+            Web APP
+          </Button>
           <Button
             size="xs"
             variant="outline"
