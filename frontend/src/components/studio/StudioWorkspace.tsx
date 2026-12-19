@@ -160,9 +160,9 @@ export function resolveStudioRoute(tab: StudioTabId): StudioRoute {
   return STUDIO_ROUTES[tab] ?? STUDIO_ROUTES.compose;
 }
 
-const TAB_TRIGGER_CLASS = "shrink-0 scroll-mx-3 gap-1.5";
+const TAB_TRIGGER_CLASS = "h-6.5 shrink-0 scroll-mx-2 gap-1 px-2 text-[11.5px]";
 const SCROLL_PANEL_CLASS =
-  "mt-0 min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-4 [scrollbar-gutter:stable]";
+  "mt-0 min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-3 [scrollbar-gutter:stable]";
 
 export interface StudioWorkspaceProps {
   mode: "dialog" | "standalone";
@@ -658,61 +658,106 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       : null;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
-      {/* Studio Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-4 py-2.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <div className="flex flex-col">
-            <div className="flex items-center gap-2">
-              <h1
-                id="xcn-studio-title"
-                className="text-sm font-semibold tracking-tight text-foreground"
+    <Tabs
+      value={activeTab}
+      onValueChange={(value) => switchTab(value as StudioRoute["primary"])}
+      activationMode="manual"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
+    >
+      {/* Unified Single-Row Compact Header (Brand + Tabs + Runtime/VRAM Controls) */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-1.5">
+            <h1
+              id="xcn-studio-title"
+              className="text-xs font-semibold tracking-tight text-foreground"
+              title="XCN Every Prompt · 对话编排 · Echo 回流 · 三级显存调度"
+            >
+              提示词工作台
+            </h1>
+            {binding ? (
+              <Badge variant="secondary" className="h-5 gap-1 px-1.5 text-[10px]">
+                <Link2 className="h-2.5 w-2.5" />
+                {binding.nodeId !== undefined ? `#${binding.nodeId}` : "已绑定"}
+              </Badge>
+            ) : mode === "standalone" ? (
+              <span
+                title={wsConnected ? "独立 Web APP · ComfyUI 实时通道已连接" : "独立 Web APP · ComfyUI 离线"}
+                className="inline-flex h-5 items-center gap-1 rounded-md border border-border bg-background px-1.5 text-[10px] text-muted-foreground"
               >
-                提示词工作台
-              </h1>
-              {binding ? (
-                <Badge variant="secondary" className="gap-1 text-[10.5px]">
-                  <Link2 className="h-3 w-3" />
-                  {binding.nodeId !== undefined ? `节点 #${binding.nodeId}` : "已绑定"}
-                </Badge>
-              ) : (
-                <Badge variant="secondary" className="text-[10.5px]">
-                  {mode === "standalone" ? "独立 WebUI" : "独立模式"}
-                </Badge>
-              )}
-              {mode === "standalone" && (
                 <span
-                  title={wsConnected ? "已连接 ComfyUI 实时通道" : "ComfyUI WebSocket 未连接"}
-                  className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
-                >
-                  <span
-                    className={cn(
-                      "h-1.5 w-1.5 rounded-full",
-                      wsConnected ? "bg-success" : "bg-muted-foreground/60"
-                    )}
-                  />
-                  {wsConnected ? "ComfyUI 已连接" : "ComfyUI 离线"}
-                </span>
-              )}
-            </div>
-            <span className="text-[11px] text-muted-foreground">
-              XCN Every Prompt · 对话编排 · Echo 回流 · 三级显存调度
-            </span>
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    wsConnected ? "bg-success" : "bg-muted-foreground/60"
+                  )}
+                />
+                Web APP
+              </span>
+            ) : (
+              <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+                独立
+              </Badge>
+            )}
+          </div>
+
+          <span className="h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+
+          <div className="min-w-0 flex-1 overflow-x-auto xcn-no-scrollbar">
+            <TabsList ref={tabListRef} aria-label="提示词工作台" className="h-7.5 w-max p-0.5">
+              <TabsTrigger value="compose" className={TAB_TRIGGER_CLASS}>
+                <MessageSquare className="size-3" aria-hidden="true" />
+                会话编排
+              </TabsTrigger>
+              <TabsTrigger value="runtime" className={TAB_TRIGGER_CLASS}>
+                <Activity className="size-3" aria-hidden="true" />
+                运行历史
+                {(isComfyRunning || comfyHistory.length > 0) && (
+                  <Badge
+                    variant={isComfyRunning ? "default" : "pill"}
+                    className="px-1 py-0 text-[9.5px] tabular-nums"
+                  >
+                    {isComfyRunning ? `运行 ${Math.max(1, queueRemaining)}` : comfyHistory.length}
+                  </Badge>
+                )}
+              </TabsTrigger>
+              <TabsTrigger value="assets" className={TAB_TRIGGER_CLASS}>
+                <BookOpen className="size-3" aria-hidden="true" />
+                词库词典
+                <Badge variant="pill" className="px-1 py-0 text-[9.5px]">
+                  {assetsBadge}
+                </Badge>
+              </TabsTrigger>
+              <TabsTrigger value="history" className={TAB_TRIGGER_CLASS}>
+                <History className="size-3" aria-hidden="true" />
+                历史存档
+                <Badge variant="pill" className="px-1 py-0 text-[9.5px]">
+                  {historyCount.toLocaleString()}
+                </Badge>
+              </TabsTrigger>
+              <TabsTrigger value="extensions" className={TAB_TRIGGER_CLASS}>
+                <Puzzle className="size-3" aria-hidden="true" />
+                规则工具
+              </TabsTrigger>
+              <TabsTrigger value="roles" className={TAB_TRIGGER_CLASS}>
+                <Cpu className="size-3" aria-hidden="true" />
+                角色设置
+              </TabsTrigger>
+            </TabsList>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           {/* Compact ComfyUI Run / Progress / Interrupt Controls */}
           {runtimeAvailable && (mode === "standalone" || isComfyRunning || loadedWorkflow) && (
-            <div className="flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1">
+            <div className="flex h-7 items-center gap-1 rounded-md border border-border bg-background px-1.5">
               {isComfyRunning ? (
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-primary tabular-nums">
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-primary tabular-nums">
                   <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
                   <span>
                     {progressPct !== null
-                      ? `${comfyProgress?.value}/${comfyProgress?.max} (${progressPct}%)`
+                      ? `${comfyProgress?.value}/${comfyProgress?.max}`
                       : comfyProgress?.nodeId
-                      ? `节点 #${comfyProgress.nodeId}`
+                      ? `#${comfyProgress.nodeId}`
                       : `队列 ${Math.max(1, queueRemaining)}`}
                   </span>
                 </span>
@@ -721,7 +766,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   type="button"
                   onClick={() => switchTab("runtime")}
                   title={loadedWorkflow ? `当前运行模板：${loadedWorkflow.label}` : "选择或导入 ComfyUI 工作流"}
-                  className="max-w-[140px] truncate text-[11px] text-muted-foreground hover:text-foreground"
+                  className="max-w-[100px] truncate px-0.5 text-[10.5px] text-muted-foreground hover:text-foreground"
                 >
                   {loadedWorkflow ? loadedWorkflow.label : "选择工作流"}
                 </button>
@@ -737,12 +782,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     ? `运行工作流：${loadedWorkflow.label}`
                     : "请先在「运行历史」导入 API JSON 或选择历史模板"
                 }
-                className="h-6 px-2 text-[11px]"
+                className="h-5.5 px-1.5 text-[10.5px]"
               >
                 {comfySubmitting ? (
-                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
+                  <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
                 ) : (
-                  <Play className="h-3 w-3" />
+                  <Play className="h-2.5 w-2.5" />
                 )}
                 运行
               </Button>
@@ -753,7 +798,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   variant="destructive"
                   onClick={() => void handleInterrupt()}
                   title="中断当前 ComfyUI 执行"
-                  className="h-6 px-2 text-[11px]"
+                  className="h-5.5 px-1.5 text-[10.5px]"
                 >
                   <Square className="h-2.5 w-2.5" />
                   中断
@@ -765,11 +810,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           <div
             data-state={lifecycle?.state || "idle"}
             title={vramMeta.title}
-            className="inline-flex items-center gap-1.5 px-1.5 text-xs text-muted-foreground tabular-nums"
+            className="inline-flex items-center gap-1 px-1 text-[11px] text-muted-foreground tabular-nums"
           >
             <span
               className={cn(
-                "h-1.5 w-1.5 rounded-full",
+                "h-1.5 w-1.5 shrink-0 rounded-full",
                 vramMeta.tone === "running"
                   ? "bg-warning"
                   : vramMeta.tone === "hot"
@@ -784,18 +829,25 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           </div>
 
           <Button
-            size="sm"
+            size="xs"
             variant="outline"
             disabled={unloading}
             onClick={() => void handleUnloadVram()}
             title="释放本插件与 ComfyUI 占用的显存"
+            className="h-7 px-2 text-[11px]"
           >
-            <Eraser className="h-3.5 w-3.5 text-muted-foreground" />
+            <Eraser className="h-3 w-3 text-muted-foreground" />
             {unloading ? "释放中..." : "释放显存"}
           </Button>
 
           {mode === "dialog" && (
-            <Button size="sm" variant="outline" asChild title="在新标签页以独立 WebUI 模式打开 (/xcn)">
+            <Button
+              size="xs"
+              variant="outline"
+              asChild
+              title="在新标签页打开独立 Web APP 面板 (/xcn)"
+              className="h-7 px-2 text-[11px]"
+            >
               <a
                 href={
                   activeSessionId && activeSessionId !== "default"
@@ -803,86 +855,38 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     : "/xcn"
                 }
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
               >
-                <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
-                独立页
+                <ExternalLink className="h-3 w-3 text-muted-foreground" />
+                Web APP
               </a>
             </Button>
           )}
 
           {mode === "dialog" && onRequestClose && (
             <Button
-              size="sm"
+              size="icon"
               variant="ghost"
               onClick={onRequestClose}
               aria-label="关闭工作台"
+              title="关闭工作台"
+              className="h-7 w-7"
             >
               <X className="h-3.5 w-3.5" />
-              关闭
             </Button>
           )}
         </div>
       </header>
 
-      <Tabs
-        value={activeTab}
-        onValueChange={(value) => switchTab(value as StudioRoute["primary"])}
-        activationMode="manual"
-        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      <TabsContent
+        value="compose"
+        forceMount
+        hidden={activeTab !== "compose"}
+        className={cn(
+          "mt-0 min-h-0 flex-1 flex-col overflow-hidden p-3",
+          activeTab === "compose" && "flex"
+        )}
       >
-        <div className="shrink-0 overflow-x-auto border-b border-border bg-background px-4 py-2">
-          <TabsList ref={tabListRef} aria-label="提示词工作台" className="w-max">
-            <TabsTrigger value="compose" className={TAB_TRIGGER_CLASS}>
-              <MessageSquare className="size-3.5" aria-hidden="true" />
-              会话编排
-            </TabsTrigger>
-            <TabsTrigger value="runtime" className={TAB_TRIGGER_CLASS}>
-              <Activity className="size-3.5" aria-hidden="true" />
-              运行历史
-              {(isComfyRunning || comfyHistory.length > 0) && (
-                <Badge
-                  variant={isComfyRunning ? "default" : "pill"}
-                  className="px-1.5 py-0 text-[10px] tabular-nums"
-                >
-                  {isComfyRunning ? `运行 ${Math.max(1, queueRemaining)}` : comfyHistory.length}
-                </Badge>
-              )}
-            </TabsTrigger>
-            <TabsTrigger value="assets" className={TAB_TRIGGER_CLASS}>
-              <BookOpen className="size-3.5" aria-hidden="true" />
-              词库词典
-              <Badge variant="pill" className="px-1.5 py-0 text-[10px]">
-                {assetsBadge}
-              </Badge>
-            </TabsTrigger>
-            <TabsTrigger value="history" className={TAB_TRIGGER_CLASS}>
-              <History className="size-3.5" aria-hidden="true" />
-              历史存档
-              <Badge variant="pill" className="px-1.5 py-0 text-[10px]">
-                {historyCount.toLocaleString()}
-              </Badge>
-            </TabsTrigger>
-            <TabsTrigger value="extensions" className={TAB_TRIGGER_CLASS}>
-              <Puzzle className="size-3.5" aria-hidden="true" />
-              规则工具
-            </TabsTrigger>
-            <TabsTrigger value="roles" className={TAB_TRIGGER_CLASS}>
-              <Cpu className="size-3.5" aria-hidden="true" />
-              角色设置
-            </TabsTrigger>
-          </TabsList>
-        </div>
-
-        <TabsContent
-          value="compose"
-          forceMount
-          hidden={activeTab !== "compose"}
-          className={cn(
-            "mt-0 min-h-0 flex-1 flex-col overflow-hidden p-4",
-            activeTab === "compose" && "flex"
-          )}
-        >
           <ComposeTab
             active={isOpen && activeTab === "compose"}
             portalContainer={portalContainer}
@@ -991,7 +995,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             hideSkillsSubTab={true}
           />
         </TabsContent>
-      </Tabs>
-    </div>
+    </Tabs>
   );
 };
