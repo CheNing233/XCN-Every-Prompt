@@ -48,5 +48,6 @@ frontend/dist/
 frontend/*.tsbuildinfo
 
 # OS / Editor
+.idea/
 .DS_Store
 Thumbs.db

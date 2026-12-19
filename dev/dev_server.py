@@ -642,7 +642,7 @@ def run_worker(args: argparse.Namespace) -> None:
     import xcn_every_prompt.pipeline as pipe_mod
     import xcn_every_prompt.tag_dict as tag_mod
     import xcn_every_prompt.wildcards as wc_mod
-    from xcn_every_prompt.nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS, XCN_EveryPrompt
+    from xcn_every_prompt.nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS, XCN_Echo, XCN_EveryPrompt
     from xcn_every_prompt.routes import register_routes
 
     dev_layout = paths_mod.PluginLayout(
@@ -719,6 +719,12 @@ def run_worker(args: argparse.Namespace) -> None:
     }
     dev_userdata: Dict[str, bytes] = {}
     prompt_history: Dict[str, Any] = {}
+    queue_running_rows: List[List[Any]] = []
+    queue_pending_rows: List[List[Any]] = []
+    prompt_counter = {"n": 0}
+    interrupt_flag = {"requested": False}
+    dev_outputs_dir = dev_data_dir / "comfy_output"
+    dev_outputs_dir.mkdir(parents=True, exist_ok=True)
 
     async def broadcast_hmr(payload: Dict[str, Any]) -> None:
         text = json.dumps(payload)
@@ -962,8 +968,26 @@ def run_worker(args: argparse.Namespace) -> None:
             "output_node": True,
         }
 
+        echo_cls = XCN_Echo
+        echo_inp = echo_cls.INPUT_TYPES()
+        echo_info = {
+            "input": echo_inp,
+            "input_order": {k: list(v.keys()) for k, v in echo_inp.items()},
+            "is_input_list": False,
+            "output": list(echo_cls.RETURN_TYPES),
+            "output_is_list": [False] * len(echo_cls.RETURN_TYPES),
+            "output_name": list(echo_cls.RETURN_NAMES),
+            "name": "XCN_Echo",
+            "display_name": NODE_DISPLAY_NAME_MAPPINGS["XCN_Echo"],
+            "description": "Echo workflow output images/videos back into a chat session as an ECHO Role",
+            "python_module": "custom_nodes.xcn-every-prompt",
+            "category": echo_cls.CATEGORY,
+            "output_node": True,
+        }
+
         return {
             "XCN_EveryPrompt": xcn_info,
+            "XCN_Echo": echo_info,
             "LoadImage": load_image_info,
             "XCN_DevPreview": dev_preview_info,
             "XCN_DevImagePreview": dev_img_preview_info,
@@ -1170,18 +1194,41 @@ def run_worker(args: argparse.Namespace) -> None:
 
     @routes.get("/queue")
     async def comfy_queue(request):
-        return web.json_response({"queue_running": [], "queue_pending": []})
+        return web.json_response({
+            "queue_running": list(queue_running_rows),
+            "queue_pending": list(queue_pending_rows),
+        })
 
     @routes.post("/queue")
     async def comfy_queue_post(request):
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict):
+            if body.get("clear"):
+                queue_pending_rows.clear()
+            del_ids = body.get("delete")
+            if isinstance(del_ids, list):
+                kill = {str(x) for x in del_ids}
+                queue_pending_rows[:] = [r for r in queue_pending_rows if str(r[1]) not in kill]
         return web.Response(status=200)
 
     @routes.get("/prompt")
     async def comfy_get_prompt(request):
-        return web.json_response({"exec_info": {"queue_remaining": 0}})
+        return web.json_response({
+            "exec_info": {"queue_remaining": len(queue_running_rows) + len(queue_pending_rows)}
+        })
 
     @routes.get("/history")
     async def comfy_history(request):
+        max_items = int(request.query.get("max_items", "0") or 0)
+        if max_items > 0 and len(prompt_history) > max_items:
+            keys = list(prompt_history.keys())[-max_items:]
+            return web.json_response({k: prompt_history[k] for k in keys})
         return web.json_response(prompt_history)
 
     @routes.get("/history/{prompt_id}")
@@ -1191,7 +1238,18 @@ def run_worker(args: argparse.Namespace) -> None:
 
     @routes.post("/history")
     async def comfy_history_post(request):
-        prompt_history.clear()
+        denied = _deny_non_local_dev(request)
+        if denied is not None:
+            return denied
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict) and isinstance(body.get("delete"), list):
+            for pid in body["delete"]:
+                prompt_history.pop(str(pid), None)
+        else:
+            prompt_history.clear()
         return web.Response(status=200)
 
     @routes.get("/api/jobs")
@@ -1216,6 +1274,7 @@ def run_worker(args: argparse.Namespace) -> None:
         denied = _deny_non_local_dev(request)
         if denied is not None:
             return denied
+        interrupt_flag["requested"] = True
         return web.Response(status=200)
 
     @routes.get("/view")
@@ -1224,6 +1283,19 @@ def run_worker(args: argparse.Namespace) -> None:
         if denied is not None:
             return denied
         fname = Path(request.query.get("filename", "demo_ref.png")).name
+        qtype = str(request.query.get("type", "input") or "input").strip().lower()
+        sub = str(request.query.get("subfolder", "") or "").strip().replace("\\", "/")
+        if ".." in Path(sub).parts:
+            return web.json_response({"ok": False, "error": "Invalid subfolder"}, status=400)
+        if qtype == "output":
+            out_base = dev_outputs_dir.resolve()
+            cand = ((out_base / sub / fname) if sub else (out_base / fname)).resolve()
+            try:
+                cand.relative_to(out_base)
+            except ValueError:
+                return web.json_response({"ok": False, "error": "Invalid output path"}, status=403)
+            if cand.is_file():
+                return web.FileResponse(str(cand))
         p = _resolve_input_image(fname)
         if p is None:
             return web.json_response({"ok": False, "error": "Invalid or missing image filename"}, status=404)
@@ -1253,86 +1325,100 @@ def run_worker(args: argparse.Namespace) -> None:
             return denied
         body = await request.json()
         graph = body.get("prompt") or {}
+        extra_data = body.get("extra_data") if isinstance(body.get("extra_data"), dict) else {}
+        extra_pnginfo = extra_data.get("extra_pnginfo") if isinstance(extra_data.get("extra_pnginfo"), dict) else {}
         prompt_id = uuid.uuid4().hex
+        prompt_counter["n"] += 1
+        prompt_num = prompt_counter["n"]
+        queue_row = [prompt_num, prompt_id, graph, extra_data, []]
 
         async def _run_graph():
+            interrupt_flag["requested"] = False
+            queue_running_rows.append(queue_row)
+            await broadcast_comfy(
+                "status",
+                {"status": {"exec_info": {"queue_remaining": len(queue_running_rows) + len(queue_pending_rows)}}},
+            )
             await broadcast_comfy("execution_start", {"prompt_id": prompt_id})
             node_outputs: Dict[str, Any] = {}
             ui_outputs: Dict[str, Any] = {}
+            exec_err_msg = ""
 
-            # 1) Execute XCN_EveryPrompt nodes in topological dependency order
-            xcn_nids = [
-                nid for nid, spec in graph.items()
-                if isinstance(spec, dict) and spec.get("class_type") == "XCN_EveryPrompt"
-            ]
-            ordered_xcn: List[str] = []
-            visited_xcn: Set[str] = set()
+            try:
+                # 1) Execute XCN_EveryPrompt nodes in topological dependency order
+                xcn_nids = [
+                    nid for nid, spec in graph.items()
+                    if isinstance(spec, dict) and spec.get("class_type") == "XCN_EveryPrompt"
+                ]
+                ordered_xcn: List[str] = []
+                visited_xcn: Set[str] = set()
 
-            def _visit_xcn(nid: str) -> None:
-                if nid in visited_xcn or nid not in xcn_nids:
-                    return
-                visited_xcn.add(nid)
-                spec = graph.get(nid) or {}
-                inps = spec.get("inputs") or {}
-                for dep_key in ("external_text", "image"):
-                    ref = inps.get(dep_key)
-                    if isinstance(ref, list) and len(ref) == 2:
-                        dep_id = str(ref[0])
-                        if dep_id in xcn_nids:
-                            _visit_xcn(dep_id)
-                ordered_xcn.append(nid)
+                def _visit_xcn(nid: str) -> None:
+                    if nid in visited_xcn or nid not in xcn_nids:
+                        return
+                    visited_xcn.add(nid)
+                    spec = graph.get(nid) or {}
+                    inps = spec.get("inputs") or {}
+                    for dep_key in ("external_text", "image"):
+                        ref = inps.get(dep_key)
+                        if isinstance(ref, list) and len(ref) == 2:
+                            dep_id = str(ref[0])
+                            if dep_id in xcn_nids:
+                                _visit_xcn(dep_id)
+                    ordered_xcn.append(nid)
 
-            for nid in xcn_nids:
-                _visit_xcn(nid)
+                for nid in xcn_nids:
+                    _visit_xcn(nid)
 
-            for nid in ordered_xcn:
-                spec = graph[nid]
-                await broadcast_comfy("executing", {"node": nid, "prompt_id": prompt_id})
-                inputs = spec.get("inputs") or {}
+                for nid in ordered_xcn:
+                    if interrupt_flag["requested"]:
+                        raise InterruptedError("Execution interrupted by user")
+                    spec = graph[nid]
+                    await broadcast_comfy("executing", {"node": nid, "prompt_id": prompt_id})
+                    inputs = spec.get("inputs") or {}
 
-                # Resolve optional wired LoadImage only if lazy check asks for it!
-                node_inst = XCN_EveryPrompt(pipeline=pipeline)
-                qmode = str(inputs.get("queue_mode", "frozen"))
-                lazy_kwargs: Dict[str, Any] = {
-                    "prompt": str(inputs.get("prompt", "")),
-                    "engine": str(inputs.get("engine", "direct")),
-                    "llm_task": str(inputs.get("llm_task", "auto")),
-                    "queue_mode": qmode,
-                    "seed": int(inputs.get("seed", 0)),
-                    "auto_archive": bool(inputs.get("auto_archive", True)),
-                    "composer_state": str(inputs.get("composer_state", "{}")),
-                    "_xcn_prompt_graph": graph,
-                    "_xcn_unique_id": nid,
-                }
-                if isinstance(inputs.get("image"), list):
-                    lazy_kwargs["image"] = None
-                if isinstance(inputs.get("external_text"), list):
-                    lazy_kwargs["external_text"] = None
-                needed = node_inst.check_lazy_status(**lazy_kwargs)
-                wired_img = None
-                if "image" in needed and isinstance(inputs.get("image"), list):
-                    src_id = str(inputs["image"][0])
-                    src_slot = int(inputs["image"][1])
-                    if src_id in node_outputs and src_slot < len(node_outputs[src_id]):
-                        wired_img = node_outputs[src_id][src_slot]
-                    else:
-                        src_spec = graph.get(src_id, {})
-                        if src_spec.get("class_type") == "LoadImage":
-                            img_name = str((src_spec.get("inputs") or {}).get("image") or "demo_ref.png")
-                            img_path = _resolve_input_image(img_name)
-                            if img_path is not None and img_path.is_file():
-                                from PIL import Image
+                    node_inst = XCN_EveryPrompt(pipeline=pipeline)
+                    qmode = str(inputs.get("queue_mode", "frozen"))
+                    lazy_kwargs: Dict[str, Any] = {
+                        "prompt": str(inputs.get("prompt", "")),
+                        "engine": str(inputs.get("engine", "direct")),
+                        "llm_task": str(inputs.get("llm_task", "auto")),
+                        "queue_mode": qmode,
+                        "seed": int(inputs.get("seed", 0)),
+                        "auto_archive": bool(inputs.get("auto_archive", True)),
+                        "composer_state": str(inputs.get("composer_state", "{}")),
+                        "_xcn_prompt_graph": graph,
+                        "_xcn_extra_pnginfo": extra_pnginfo,
+                        "_xcn_unique_id": nid,
+                    }
+                    if isinstance(inputs.get("image"), list):
+                        lazy_kwargs["image"] = None
+                    if isinstance(inputs.get("external_text"), list):
+                        lazy_kwargs["external_text"] = None
+                    needed = node_inst.check_lazy_status(**lazy_kwargs)
+                    wired_img = None
+                    if "image" in needed and isinstance(inputs.get("image"), list):
+                        src_id = str(inputs["image"][0])
+                        src_slot = int(inputs["image"][1])
+                        if src_id in node_outputs and src_slot < len(node_outputs[src_id]):
+                            wired_img = node_outputs[src_id][src_slot]
+                        else:
+                            src_spec = graph.get(src_id, {})
+                            if src_spec.get("class_type") == "LoadImage":
+                                img_name = str((src_spec.get("inputs") or {}).get("image") or "demo_ref.png")
+                                img_path = _resolve_input_image(img_name)
+                                if img_path is not None and img_path.is_file():
+                                    from PIL import Image
 
-                                wired_img = Image.open(img_path).convert("RGB")
+                                    wired_img = Image.open(img_path).convert("RGB")
 
-                ext_text_val = None
-                if "external_text" in needed and isinstance(inputs.get("external_text"), list):
-                    src_id = str(inputs["external_text"][0])
-                    slot_idx = int(inputs["external_text"][1])
-                    if src_id in node_outputs and slot_idx < len(node_outputs[src_id]):
-                        ext_text_val = str(node_outputs[src_id][slot_idx])
+                    ext_text_val = None
+                    if "external_text" in needed and isinstance(inputs.get("external_text"), list):
+                        src_id = str(inputs["external_text"][0])
+                        slot_idx = int(inputs["external_text"][1])
+                        if src_id in node_outputs and slot_idx < len(node_outputs[src_id]):
+                            ext_text_val = str(node_outputs[src_id][slot_idx])
 
-                try:
                     exec_out = await asyncio.to_thread(
                         node_inst.execute,
                         prompt=str(inputs.get("prompt", "")),
@@ -1345,67 +1431,144 @@ def run_worker(args: argparse.Namespace) -> None:
                         image=wired_img,
                         external_text=ext_text_val,
                         _xcn_prompt_graph=graph,
+                        _xcn_extra_pnginfo=extra_pnginfo,
                         _xcn_unique_id=nid,
                     )
                     node_outputs[nid] = exec_out["result"]
                     ui_outputs[nid] = exec_out.get("ui", {})
                     await broadcast_comfy("executed", {"node": nid, "output": exec_out.get("ui", {}), "prompt_id": prompt_id})
-                except Exception as exc:
-                    err_payload: Dict[str, Any] = {
-                        "prompt_id": prompt_id,
-                        "node_id": nid,
-                        "node_type": "XCN_EveryPrompt",
-                        "exception_message": str(exc),
-                        "exception_type": type(exc).__name__,
-                        "traceback": [],
-                    }
-                    diag = getattr(exc, "diagnostic", None)
-                    if isinstance(diag, dict):
-                        err_payload["diagnostic"] = diag
-                    await broadcast_comfy("execution_error", err_payload)
-                    return
 
-            # 2) Forward string outputs to XCN_DevPreview and image outputs to XCN_DevImagePreview
-            for nid, spec in graph.items():
-                if not isinstance(spec, dict):
-                    continue
-                ctype = spec.get("class_type")
-                if ctype == "XCN_DevPreview":
-                    inp_ref = (spec.get("inputs") or {}).get("text")
-                    text_val = ""
+                # 2) Execute downstream Preview & XCN_Echo output nodes
+                def _resolve_wired_value(inp_ref: Any) -> Any:
                     if isinstance(inp_ref, list) and len(inp_ref) == 2:
                         src_id, slot_idx = str(inp_ref[0]), int(inp_ref[1])
                         if src_id in node_outputs and slot_idx < len(node_outputs[src_id]):
-                            text_val = str(node_outputs[src_id][slot_idx])
-                    elif isinstance(inp_ref, str):
-                        text_val = inp_ref
-                    out_payload = {"text": [text_val]}
-                    ui_outputs[nid] = out_payload
-                    await broadcast_comfy("executed", {"node": nid, "output": out_payload, "prompt_id": prompt_id})
-                elif ctype == "XCN_DevImagePreview":
-                    inp_ref = (spec.get("inputs") or {}).get("images")
-                    preview_imgs = []
-                    if isinstance(inp_ref, list) and len(inp_ref) == 2:
-                        src_id, slot_idx = str(inp_ref[0]), int(inp_ref[1])
-                        if src_id in node_outputs and slot_idx < len(node_outputs[src_id]):
-                            tensor_val = node_outputs[src_id][slot_idx]
-                            if tensor_val is not None:
-                                from xcn_every_prompt.engines.wd14_engine import normalize_to_pil
+                            return node_outputs[src_id][slot_idx]
+                        src_spec = graph.get(src_id, {})
+                        if src_spec.get("class_type") == "LoadImage":
+                            img_name = str((src_spec.get("inputs") or {}).get("image") or "demo_ref.png")
+                            img_path = _resolve_input_image(img_name)
+                            if img_path is not None and img_path.is_file():
+                                from PIL import Image
 
-                                pil_out = normalize_to_pil(tensor_val)
-                                fname = f"dev_out_{nid}_{uuid.uuid4().hex[:6]}.png"
-                                pil_out.save(dev_uploads_dir / fname, format="PNG")
-                                preview_imgs.append({"filename": fname, "subfolder": "", "type": "input"})
-                    out_payload = {"images": preview_imgs}
-                    ui_outputs[nid] = out_payload
-                    await broadcast_comfy("executed", {"node": nid, "output": out_payload, "prompt_id": prompt_id})
+                                return Image.open(img_path).convert("RGB")
+                        return None
+                    return inp_ref
 
-            prompt_history[prompt_id] = {"outputs": ui_outputs, "status": {"status_str": "success", "completed": True}}
-            await broadcast_comfy("executing", {"node": None, "prompt_id": prompt_id})
-            await broadcast_comfy("execution_success", {"prompt_id": prompt_id})
+                for nid, spec in graph.items():
+                    if not isinstance(spec, dict):
+                        continue
+                    ctype = spec.get("class_type")
+                    if ctype == "XCN_DevPreview":
+                        val = _resolve_wired_value((spec.get("inputs") or {}).get("text"))
+                        text_val = "" if val is None else str(val)
+                        out_payload = {"text": [text_val]}
+                        ui_outputs[nid] = out_payload
+                        await broadcast_comfy("executed", {"node": nid, "output": out_payload, "prompt_id": prompt_id})
+                    elif ctype == "XCN_DevImagePreview":
+                        tensor_val = _resolve_wired_value((spec.get("inputs") or {}).get("images"))
+                        preview_imgs = []
+                        if tensor_val is not None:
+                            from xcn_every_prompt.engines.wd14_engine import normalize_to_pil
+
+                            pil_out = normalize_to_pil(tensor_val)
+                            fname = f"dev_out_{nid}_{uuid.uuid4().hex[:6]}.png"
+                            pil_out.save(dev_outputs_dir / fname, format="PNG")
+                            preview_imgs.append({"filename": fname, "subfolder": "", "type": "output"})
+                        out_payload = {"images": preview_imgs}
+                        ui_outputs[nid] = out_payload
+                        await broadcast_comfy("executed", {"node": nid, "output": out_payload, "prompt_id": prompt_id})
+                    elif ctype == "XCN_Echo":
+                        await broadcast_comfy("executing", {"node": nid, "prompt_id": prompt_id})
+                        inps = spec.get("inputs") or {}
+                        echo_imgs = _resolve_wired_value(inps.get("images"))
+                        echo_vid = _resolve_wired_value(inps.get("video"))
+                        echo_cap = _resolve_wired_value(inps.get("caption"))
+                        from xcn_every_prompt.echo import record_echo_message, resolve_echo_session_id
+
+                        target_sid = resolve_echo_session_id(
+                            str(inps.get("session_id", "auto")),
+                            prompt_graph=graph,
+                            extra_pnginfo=extra_pnginfo,
+                            db=db,
+                        )
+                        echo_res = await asyncio.to_thread(
+                            record_echo_message,
+                            session_id=target_sid,
+                            role_name=str(inps.get("role_name", "工作流回流")),
+                            images=echo_imgs,
+                            video=echo_vid,
+                            caption="" if echo_cap is None else str(echo_cap),
+                            filename_prefix=str(inps.get("filename_prefix", "XCN_Echo")),
+                            save_to_output=bool(inps.get("save_to_output", True)),
+                            node_id=str(nid),
+                            prompt_id=prompt_id,
+                            pipeline=pipeline,
+                            comfy_output_dir=dev_outputs_dir,
+                            emit_event=True,
+                        )
+                        out_payload: Dict[str, Any] = {
+                            "xcn_echo": [{
+                                "session_id": echo_res["session_id"],
+                                "message_id": echo_res["message"]["id"],
+                                "actor": echo_res["actor"],
+                                "count": len(echo_res["attachments"]),
+                            }]
+                        }
+                        if echo_res["ui_images"]:
+                            out_payload["images"] = echo_res["ui_images"]
+                        if echo_res["ui_videos"]:
+                            out_payload["videos"] = echo_res["ui_videos"]
+                        ui_outputs[nid] = out_payload
+                        await broadcast_comfy("executed", {"node": nid, "output": out_payload, "prompt_id": prompt_id})
+
+                ts_ms = int(time.time() * 1000)
+                prompt_history[prompt_id] = {
+                    "prompt": [prompt_num, prompt_id, graph, extra_data, list(ui_outputs.keys())],
+                    "outputs": ui_outputs,
+                    "status": {
+                        "status_str": "success",
+                        "completed": True,
+                        "messages": [["execution_success", {"prompt_id": prompt_id, "timestamp": ts_ms}]],
+                    },
+                }
+                await broadcast_comfy("executing", {"node": None, "prompt_id": prompt_id})
+                await broadcast_comfy("execution_success", {"prompt_id": prompt_id})
+            except Exception as exc:
+                exec_err_msg = str(exc)
+                ts_ms = int(time.time() * 1000)
+                err_payload: Dict[str, Any] = {
+                    "prompt_id": prompt_id,
+                    "node_id": "",
+                    "node_type": "XCN_EveryPrompt",
+                    "exception_message": exec_err_msg,
+                    "exception_type": type(exc).__name__,
+                    "traceback": [],
+                    "timestamp": ts_ms,
+                }
+                diag = getattr(exc, "diagnostic", None)
+                if isinstance(diag, dict):
+                    err_payload["diagnostic"] = diag
+                prompt_history[prompt_id] = {
+                    "prompt": [prompt_num, prompt_id, graph, extra_data, list(ui_outputs.keys())],
+                    "outputs": ui_outputs,
+                    "status": {
+                        "status_str": "error",
+                        "completed": False,
+                        "messages": [["execution_error", err_payload]],
+                    },
+                }
+                await broadcast_comfy("execution_error", err_payload)
+            finally:
+                if queue_row in queue_running_rows:
+                    queue_running_rows.remove(queue_row)
+                await broadcast_comfy(
+                    "status",
+                    {"status": {"exec_info": {"queue_remaining": len(queue_running_rows) + len(queue_pending_rows)}}},
+                )
 
         asyncio.create_task(_run_graph())
-        return web.json_response({"prompt_id": prompt_id, "number": len(prompt_history) + 1, "node_errors": {}})
+        return web.json_response({"prompt_id": prompt_id, "number": prompt_num, "node_errors": {}})
 
     # --- Serve Frontend SPA & Extensions with no-store headers ---
 
@@ -1424,7 +1587,7 @@ def run_worker(args: argparse.Namespace) -> None:
     for route in routes:
         if isinstance(route, web.RouteDef):
             bare_routes.route(route.method, route.path)(route.handler, **route.kwargs)
-            if not route.path.startswith(("/api/", "/xcn_every_prompt/", "/xcn_dev", "/ws")):
+            if not route.path.startswith(("/api/", "/xcn_every_prompt/", "/xcn_dev", "/xcn", "/ws")):
                 api_routes.route(route.method, "/api" + route.path)(route.handler, **route.kwargs)
 
     app.add_routes(bare_routes)
@@ -1506,8 +1669,10 @@ def run_worker(args: argparse.Namespace) -> None:
     app.on_cleanup.append(on_cleanup)
 
     logger.info(
-        "ComfyUI %s Dev HMR Server ready at http://%s:%s (mode=%s, python=%s, comfy_root=%s)",
+        "ComfyUI %s Dev HMR Server ready at http://%s:%s (Standalone WebUI: http://%s:%s/xcn, mode=%s, python=%s, comfy_root=%s)",
         frontend_version,
+        args.host,
+        args.port,
         args.host,
         args.port,
         "mock" if mock_wd14.mock_enabled else "REAL",
