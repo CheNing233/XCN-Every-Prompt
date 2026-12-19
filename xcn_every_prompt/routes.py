@@ -37,9 +37,11 @@ from .mcp_server import (
     build_llms_txt,
     build_session_context_md,
     handle_mcp_jsonrpc,
+    list_mcp_tools_status,
     resolve_remote_run,
 )
 from .pipeline import ReplayContractError, derive_seed, get_pipeline, parse_composer_state
+from .plugin_updater import get_plugin_git_status, sync_plugin_update
 from .tag_sync import get_upstream_repos_status, sync_upstream_tag_repos
 from .processors import (
     ProcessInput,
@@ -1273,6 +1275,7 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             ),
             "processors": list_active_processors(cfg_mgr, db=get_database()),
             "mcp_roles": _redact_mcp_roles(cfg_mgr.list_mcp_roles(), is_loopback=is_loopback),
+            "mcp_tools": list_mcp_tools_status(cfg_mgr),
             "custom_python_processors": _redact_local_items(
                 list_custom_python_processors(cfg_mgr),
                 is_loopback=is_loopback,
@@ -1309,6 +1312,7 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
                 ),
                 "processors": list_active_processors(cfg_mgr, db=get_database()),
                 "mcp_roles": _redact_mcp_roles(cfg_mgr.list_mcp_roles(), is_loopback=is_lb),
+                "mcp_tools": list_mcp_tools_status(cfg_mgr),
                 "custom_python_processors": _redact_local_items(
                     list_custom_python_processors(cfg_mgr),
                     is_loopback=is_lb,
@@ -1355,7 +1359,33 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             get_wildcard_engine().scan(force=True)
         return _config_response(cfg_mgr, updated, is_loopback=_is_loopback_request(request))
 
-    # --- MCP Role Management ---
+    # --- MCP Role & Tool Management ---
+
+    @routes.get("/xcn_every_prompt/mcp_tools")
+    async def ep_mcp_tools_list(request):
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        cfg_mgr = get_config_manager()
+        return web.json_response({"ok": True, "items": list_mcp_tools_status(cfg_mgr)})
+
+    @routes.get("/xcn_every_prompt/plugin/update_status")
+    async def ep_plugin_update_status(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        check_remote = str(request.query.get("check_remote") or "").strip().lower() in ("1", "true", "yes")
+        info = await asyncio.to_thread(get_plugin_git_status, check_remote=check_remote)
+        return web.json_response(info)
+
+    @routes.post("/xcn_every_prompt/plugin/update")
+    async def ep_plugin_update(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        result = await asyncio.to_thread(sync_plugin_update)
+        status_code = 200 if result.get("ok") else 400
+        return web.json_response(result, status=status_code)
 
     @routes.get("/xcn_every_prompt/mcp_roles")
     async def ep_mcp_roles_list(request):

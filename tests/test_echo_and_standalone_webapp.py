@@ -453,3 +453,138 @@ def test_mcp_update_and_delete_message_crud_and_ownership(tmp_path: Path):
     priv_res, priv_err = _call("xcn_delete_message", {"message_id": priv_msg["id"]})
     assert priv_err and priv_res["code"] == "PRIVACY_FINAL_ONLY"
 
+
+def test_mcp_tool_individual_disable_enable_enforcement(tmp_path: Path):
+    from xcn_every_prompt.mcp_server import handle_mcp_jsonrpc, list_mcp_tools_status
+
+    _, cfg, db, pipe = _make_isolated_pipeline(tmp_path)
+    all_tools = list_mcp_tools_status(cfg)
+    assert len(all_tools) == 9
+    assert all(t["enabled"] is True for t in all_tools)
+
+    # Disable xcn_delete_message individually
+    cfg.update({"external_access": {"disabled_mcp_tools": ["xcn_delete_message"]}})
+    updated_tools = {t["name"]: t["enabled"] for t in list_mcp_tools_status(cfg)}
+    assert updated_tools["xcn_delete_message"] is False
+    assert updated_tools["xcn_list_sessions"] is True
+
+    # tools/list omits disabled tool
+    list_resp = asyncio.run(
+        handle_mcp_jsonrpc(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            config_manager=cfg,
+            db=db,
+            pipeline=pipe,
+        )
+    )
+    listed_names = [t["name"] for t in list_resp["result"]["tools"]]
+    assert "xcn_delete_message" not in listed_names
+    assert len(listed_names) == 8
+
+    # Direct tools/call is blocked with TOOL_DISABLED
+    call_resp = asyncio.run(
+        handle_mcp_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "xcn_delete_message", "arguments": {"message_id": 1}},
+            },
+            config_manager=cfg,
+            db=db,
+            pipeline=pipe,
+        )
+    )
+    assert call_resp["result"]["isError"] is True
+    payload = json.loads(call_resp["result"]["content"][0]["text"])
+    assert payload["code"] == "TOOL_DISABLED"
+    assert payload["tool"] == "xcn_delete_message"
+
+    # Re-enable all
+    cfg.update({"external_access": {"disabled_mcp_tools": []}})
+    list_resp2 = asyncio.run(
+        handle_mcp_jsonrpc(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            config_manager=cfg,
+            db=db,
+            pipeline=pipe,
+        )
+    )
+    assert len(list_resp2["result"]["tools"]) == 9
+
+
+def test_plugin_git_updater_real_bare_remote_flow(tmp_path: Path):
+    import subprocess
+    from xcn_every_prompt.plugin_updater import get_plugin_git_status, sync_plugin_update
+
+    def _git(args, cwd: Path):
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    _git(["init", "--bare"], bare)
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(["init", "-b", "main"], seed)
+    _git(["config", "user.name", "TestBot"], seed)
+    _git(["config", "user.email", "test@example.com"], seed)
+    (seed / "plugin.txt").write_text("v1\n", encoding="utf-8")
+    _git(["add", "plugin.txt"], seed)
+    _git(["commit", "-m", "chore: initial v1"], seed)
+    _git(["remote", "add", "origin", str(bare)], seed)
+    _git(["push", "-u", "origin", "main"], seed)
+
+    # Local plugin clone
+    clone = tmp_path / "plugin_clone"
+    _git(["clone", "-b", "main", str(bare), str(clone)], tmp_path)
+
+    st0 = get_plugin_git_status(repo_dir=clone, check_remote=True)
+    assert st0["ok"] is True
+    assert st0["is_git_repo"] is True
+    assert st0["branch"] == "main"
+    assert st0["has_update"] is False
+    assert st0["dirty"] is False
+
+    # Push v2 commit to remote
+    (seed / "plugin.txt").write_text("v2\n", encoding="utf-8")
+    _git(["add", "plugin.txt"], seed)
+    _git(["commit", "-m", "feat: upgrade to v2"], seed)
+    _git(["push", "origin", "main"], seed)
+
+    st1 = get_plugin_git_status(repo_dir=clone, check_remote=True)
+    assert st1["has_update"] is True
+    assert st1["behind_count"] == 1
+    assert st1["pending_commits"][0]["subject"] == "feat: upgrade to v2"
+
+    # Dirty worktree guard refuses pull cleanly
+    (clone / "plugin.txt").write_text("local edit\n", encoding="utf-8")
+    dirty_res = sync_plugin_update(repo_dir=clone)
+    assert dirty_res["ok"] is False
+    assert dirty_res["code"] == "DIRTY_WORKTREE"
+    assert dirty_res["restart_required"] is False
+
+    # Restore clean worktree and execute fast-forward sync
+    _git(["checkout", "--", "plugin.txt"], clone)
+    sync_res = sync_plugin_update(repo_dir=clone)
+    assert sync_res["ok"] is True
+    assert sync_res["updated"] is True
+    assert sync_res["restart_required"] is True
+    assert "重启 ComfyUI" in sync_res["message"]
+    assert (clone / "plugin.txt").read_text(encoding="utf-8").strip() == "v2"
+    assert len(sync_res["updated_commits"]) == 1
+
+    # Running sync again reports already up-to-date
+    again = sync_plugin_update(repo_dir=clone)
+    assert again["ok"] is True
+    assert again["updated"] is False
+    assert again["restart_required"] is False
+
+

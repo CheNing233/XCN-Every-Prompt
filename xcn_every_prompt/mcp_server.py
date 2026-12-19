@@ -325,6 +325,50 @@ MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
 ]
 
 
+_MCP_TOOL_META: Dict[str, Dict[str, str]] = {
+    "xcn_list_sessions": {"category": "read", "category_label": "查询", "capability": "allow_read_post"},
+    "xcn_get_session": {"category": "read", "category_label": "查询", "capability": "allow_read_post"},
+    "xcn_read_image": {"category": "read", "category_label": "查询", "capability": "allow_read_post"},
+    "xcn_query_assets": {"category": "read", "category_label": "查询", "capability": "allow_read_post"},
+    "xcn_post_message": {"category": "write", "category_label": "新增", "capability": "allow_read_post"},
+    "xcn_update_message": {"category": "write", "category_label": "修改", "capability": "allow_read_post"},
+    "xcn_delete_message": {"category": "delete", "category_label": "删除", "capability": "allow_read_post"},
+    "xcn_bind_output": {"category": "output", "category_label": "输出", "capability": "allow_map"},
+    "xcn_run_workflow": {"category": "run", "category_label": "执行", "capability": "allow_run"},
+}
+
+
+def get_disabled_mcp_tools(cfg_mgr: Optional[ConfigManager] = None) -> set[str]:
+    mgr = cfg_mgr or get_config_manager()
+    ext = mgr.get().get("external_access", {})
+    raw = ext.get("disabled_mcp_tools") if isinstance(ext, dict) else []
+    if not isinstance(raw, list):
+        return set()
+    return {str(item or "").strip() for item in raw if str(item or "").strip()}
+
+
+def list_mcp_tools_status(cfg_mgr: Optional[ConfigManager] = None) -> List[Dict[str, Any]]:
+    """Return every MCP tool schema summary along with its live enabled/disabled toggle state."""
+    disabled = get_disabled_mcp_tools(cfg_mgr)
+    items: List[Dict[str, Any]] = []
+    for schema in MCP_TOOL_SCHEMAS:
+        name = str(schema["name"])
+        meta = _MCP_TOOL_META.get(name, {"category": "read", "category_label": "工具", "capability": "allow_read_post"})
+        props = (schema.get("inputSchema") or {}).get("properties") or {}
+        required = list((schema.get("inputSchema") or {}).get("required") or [])
+        items.append({
+            "name": name,
+            "description": str(schema.get("description") or ""),
+            "enabled": name not in disabled,
+            "category": meta["category"],
+            "category_label": meta["category_label"],
+            "capability": meta["capability"],
+            "params": list(props.keys()),
+            "required_params": required,
+        })
+    return items
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -591,6 +635,8 @@ def build_llms_full_txt(
     skills = cfg_mgr.list_skills()
     processors = list_active_processors(cfg_mgr, db=db)
 
+    disabled_tools = get_disabled_mcp_tools(cfg_mgr)
+    active_schemas = [s for s in MCP_TOOL_SCHEMAS if s["name"] not in disabled_tools]
     lines: List[str] = [
         "# XCN Every Prompt — Full External AI Interface Specification",
         "",
@@ -600,9 +646,9 @@ def build_llms_full_txt(
         "- Per-role Bearer Token: `Authorization: Bearer xcn_<role_id>.<secret>` (forces bound `actor.id` / `actor.name` and enforces per-role `allow_read_post`, `allow_map`, `allow_run`, and `allow_remote`).",
         "- Loopback (`127.0.0.1` / `::1`) requests are permitted locally when enabled. Remote requests require remote access permission and a valid Bearer token.",
         "",
-        "## 2. MCP Tools (9 Core Primitives)",
+        f"## 2. MCP Tools ({len(active_schemas)} Enabled Primitives)",
         "```json",
-        json.dumps(MCP_TOOL_SCHEMAS, ensure_ascii=False, indent=2),
+        json.dumps(active_schemas, ensure_ascii=False, indent=2),
         "```",
         "",
         "## 3. Render Layer Jinja2 Syntax",
@@ -1743,7 +1789,10 @@ async def handle_mcp_jsonrpc(
         return _rpc_result(req_id, {})
 
     if method == "tools/list":
-        return _rpc_result(req_id, {"tools": MCP_TOOL_SCHEMAS})
+        cfg_mgr = config_manager or get_config_manager()
+        disabled_tools = get_disabled_mcp_tools(cfg_mgr)
+        enabled_tools = [t for t in MCP_TOOL_SCHEMAS if t["name"] not in disabled_tools]
+        return _rpc_result(req_id, {"tools": enabled_tools})
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
@@ -1758,6 +1807,19 @@ async def handle_mcp_jsonrpc(
         pipe = pipeline or get_pipeline()
         td = tag_dict or get_tag_dictionary()
         wc = wildcards or get_wildcard_engine()
+
+        known_tool_names = {t["name"] for t in MCP_TOOL_SCHEMAS}
+        if tool_name in known_tool_names and tool_name in get_disabled_mcp_tools(cfg_mgr):
+            content, is_err = _json_result({
+                "ok": False,
+                "code": "TOOL_DISABLED",
+                "tool": tool_name,
+                "error": f"MCP 工具 '{tool_name}' 已在角色设置中单独停用。",
+                "hint": "请在「角色设置 -> MCP 工具」中重新启用该工具后再调用。",
+            }, True)
+            if not has_id:
+                return None
+            return _rpc_result(req_id, {"content": content, "isError": bool(is_err)})
 
         if tool_name == "xcn_list_sessions":
             content, is_err = _tool_list_sessions(

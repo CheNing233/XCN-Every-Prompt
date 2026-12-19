@@ -734,6 +734,7 @@ def default_config() -> Dict[str, Any]:
             "allow_run": False,
             "allow_unauthenticated_loopback": True,
             "mcp_roles": [],
+            "disabled_mcp_tools": [],
         },
         "roles": {
             "allow_unmanaged_local_models": False,
@@ -979,6 +980,15 @@ class ConfigManager:
                     "description": str(item.get("description") or "").strip(),
                     "created_at": created_at,
                 })
+        raw_disabled_mcp = ext.get("disabled_mcp_tools")
+        norm_disabled_mcp: List[str] = []
+        seen_disabled_mcp = set()
+        if isinstance(raw_disabled_mcp, list):
+            for item in raw_disabled_mcp:
+                tname = str(item or "").strip()
+                if tname and tname not in seen_disabled_mcp:
+                    seen_disabled_mcp.add(tname)
+                    norm_disabled_mcp.append(tname)
         cfg["external_access"] = {
             "allow_remote": bool(ext.get("allow_remote", False)),
             "bearer_token": str(ext.get("bearer_token") or "").strip(),
@@ -987,6 +997,7 @@ class ConfigManager:
             "allow_run": bool(ext.get("allow_run", False)),
             "allow_unauthenticated_loopback": bool(ext.get("allow_unauthenticated_loopback", True)),
             "mcp_roles": norm_mcp_roles,
+            "disabled_mcp_tools": norm_disabled_mcp,
         }
 
         tagger = cfg.get("tagger")
@@ -1278,6 +1289,10 @@ class ConfigManager:
                     raw_bt = str(raw_ext_patch.get("bearer_token") or "").strip()
                     if raw_bt == "***" and not prev_bearer:
                         raise ValueError("无法保存脱敏占位符 '***' 作为 Bearer Token")
+                if "disabled_mcp_tools" in raw_ext_patch:
+                    raw_dmt = raw_ext_patch.get("disabled_mcp_tools")
+                    if not isinstance(raw_dmt, list):
+                        raise ValueError("字段 'external_access.disabled_mcp_tools' 必须为字符串数组")
                 if "mcp_roles" in raw_ext_patch:
                     raw_roles_patch = raw_ext_patch.get("mcp_roles")
                     if not isinstance(raw_roles_patch, list):
