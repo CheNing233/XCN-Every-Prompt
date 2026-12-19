@@ -756,7 +756,7 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
     >
       <div
         className={cn(
-          "max-w-[90%] rounded-xl rounded-br-sm border bg-secondary/45 px-2.5 py-2 text-foreground",
+          "w-fit min-w-0 max-w-[90%] rounded-xl rounded-br-sm border bg-secondary/45 px-2.5 py-2 text-foreground",
           isPinned ? "border-input" : "border-border",
           ctx.compact ? "text-[11.5px]" : "text-xs"
         )}
@@ -919,7 +919,7 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
         </div>
 
         {/* Action row for SpeakOnly / User message reuse */}
-        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-border pt-1.5">
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-border pt-1.5">
           <div className="flex flex-wrap items-center gap-1">
             {renderedText && (
               <Button
@@ -1052,6 +1052,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
 
   const [copyBusyKey, setCopyBusyKey] = React.useState<string | null>(null);
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [loadedDims, setLoadedDims] = React.useState<Record<string, { w: number; h: number }>>({});
   const copyTimerRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
@@ -1159,7 +1160,8 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
     >
       <div
         className={cn(
-          "w-full max-w-[94%] rounded-xl rounded-bl-sm border bg-card px-2.5 py-2 transition-colors",
+          "min-w-0 max-w-[94%] rounded-xl rounded-bl-sm border bg-card px-2.5 py-2 transition-colors",
+          isEditing ? "w-full" : "w-fit",
           isError
             ? "border-destructive/45 bg-[color-mix(in_oklch,var(--card)_92%,var(--destructive))]"
             : isPinned
@@ -1169,7 +1171,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
         )}
       >
         {/* Header: Speaker + Telemetry + Lock + Step Config */}
-        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
               <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", actorDot)} aria-hidden="true" />
@@ -1246,12 +1248,14 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
         {attachments.length > 0 && isEcho && (
           <div
             className={cn(
-              "mb-1.5 grid gap-2",
+              "mb-1.5 gap-2",
               attachments.length === 1
-                ? "grid-cols-1"
+                ? "flex flex-col items-start"
                 : ctx.compact
-                ? "grid-cols-2"
-                : "grid-cols-2 sm:grid-cols-3"
+                ? "grid grid-cols-[repeat(2,minmax(0,136px))]"
+                : attachments.length === 2
+                ? "grid grid-cols-[repeat(2,minmax(0,184px))]"
+                : "grid grid-cols-[repeat(2,minmax(0,184px))] sm:grid-cols-[repeat(3,minmax(0,184px))]"
             )}
           >
             {attachments.map((att, idx) => {
@@ -1263,7 +1267,10 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 return (
                   <div
                     key={`echo_vid_${att.filename}_${idx}`}
-                    className="col-span-full overflow-hidden rounded-lg border border-border bg-background"
+                    className={cn(
+                      "col-span-full w-fit min-w-[min(100%,220px)] overflow-hidden rounded-lg border border-border bg-background",
+                      ctx.compact ? "max-w-[min(100%,260px)]" : "max-w-[min(100%,420px)]"
+                    )}
                   >
                     <video
                       src={mediaUrl}
@@ -1271,7 +1278,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       playsInline
                       preload="metadata"
                       className={cn(
-                        "w-full bg-black object-contain",
+                        "block h-auto w-auto max-w-full bg-black object-contain",
                         ctx.compact ? "max-h-48" : "max-h-80"
                       )}
                     />
@@ -1306,12 +1313,28 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               const fullKey = `echo_full_${idx}`;
               const isCleanCopied = copiedKey === cleanKey;
               const isFullCopied = copiedKey === fullKey;
+              const dimKey = `${att.filename}_${idx}`;
+              const imgW = (att.width && att.width > 0 ? att.width : loadedDims[dimKey]?.w) || 0;
+              const imgH = (att.height && att.height > 0 ? att.height : loadedDims[dimKey]?.h) || 0;
+              const maxSingleW = ctx.compact ? 240 : 380;
+              const maxSingleH = ctx.compact ? 224 : 320;
+              const singleCardWidth =
+                attachments.length === 1 && imgW > 0 && imgH > 0
+                  ? Math.max(
+                      180,
+                      Math.round(imgW * Math.min(maxSingleW / imgW, maxSingleH / imgH, 1)) + 2
+                    )
+                  : undefined;
               return (
                 <div
                   key={`echo_img_${att.filename}_${idx}`}
+                  style={singleCardWidth ? { width: `${singleCardWidth}px` } : undefined}
                   className={cn(
                     "group relative overflow-hidden rounded-lg border border-border bg-background",
-                    attachments.length === 1 && (ctx.compact ? "max-w-[240px]" : "max-w-[380px]")
+                    attachments.length === 1 &&
+                      (ctx.compact
+                        ? "w-fit min-w-[min(100%,180px)] max-w-[min(100%,240px)]"
+                        : "w-fit min-w-[min(100%,180px)] max-w-[min(100%,380px)]")
                   )}
                 >
                   <button
@@ -1322,17 +1345,10 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       void handleCopyAttachmentImage(att, cleanKey, false);
                     }}
                     title="点击立即复制图片（不含多余生成信息，含 XCN 插件标识）"
-                    style={
-                      attachments.length === 1 && att.width && att.height
-                        ? { aspectRatio: `${att.width} / ${att.height}` }
-                        : undefined
-                    }
                     className={cn(
-                      "relative flex w-full items-center justify-center overflow-hidden bg-black/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      "relative flex w-full items-center justify-center overflow-hidden bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                       attachments.length === 1
-                        ? ctx.compact
-                          ? "max-h-56 min-h-[120px]"
-                          : "max-h-80 min-h-[160px]"
+                        ? ""
                         : ctx.compact
                         ? "h-32"
                         : "h-44"
@@ -1341,9 +1357,25 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                     <img
                       src={mediaUrl}
                       alt={att.name || "echo output"}
+                      onLoad={(e) => {
+                        if (att.width && att.height) return;
+                        const nw = e.currentTarget.naturalWidth;
+                        const nh = e.currentTarget.naturalHeight;
+                        if (nw > 0 && nh > 0) {
+                          setLoadedDims((prev) =>
+                            prev[dimKey]?.w === nw && prev[dimKey]?.h === nh
+                              ? prev
+                              : { ...prev, [dimKey]: { w: nw, h: nh } }
+                          );
+                        }
+                      }}
                       className={cn(
-                        "h-full w-full transition-transform duration-150 group-hover:scale-[1.01]",
-                        attachments.length === 1 ? "object-contain" : "object-cover"
+                        "transition-transform duration-150 group-hover:scale-[1.01]",
+                        attachments.length === 1
+                          ? ctx.compact
+                            ? "block h-auto w-auto max-h-56 max-w-full object-contain"
+                            : "block h-auto w-auto max-h-80 max-w-full object-contain"
+                          : "h-full w-full object-cover"
                       )}
                     />
                     <span
@@ -1366,7 +1398,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                   </button>
                   <div className="flex items-center justify-between gap-1 border-t border-border/70 bg-card/90 px-2 py-1 text-[10.5px]">
                     <span className="min-w-0 truncate text-muted-foreground" title={att.name || att.filename}>
-                      {att.width && att.height ? `${att.width}×${att.height}` : att.name || att.filename}
+                      {imgW > 0 && imgH > 0 ? `${imgW}×${imgH}` : att.name || att.filename}
                     </span>
                     <div className="flex shrink-0 items-center gap-0.5">
                       {copyTarget && (
@@ -1653,7 +1685,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
 
         {/* Action Bar (for normal non-error, non-streaming agent bubbles) */}
         {!isError && !isStreaming && (
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
             <div className="flex flex-wrap items-center gap-1">
               {(!isEcho || hasText) && (
                 <Button
