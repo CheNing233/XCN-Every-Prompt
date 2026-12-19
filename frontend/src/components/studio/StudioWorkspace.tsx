@@ -1036,6 +1036,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         <TabsContent value="runtime" forceMount hidden={activeTab !== "runtime"} className={SCROLL_PANEL_CLASS}>
           <ComfyRuntimeTab
             active={isOpen && activeTab === "runtime"}
+            portalContainer={portalContainer}
             activeSessionId={activeSessionId}
             wsConnected={wsConnected}
             runtimeAvailable={runtimeAvailable}

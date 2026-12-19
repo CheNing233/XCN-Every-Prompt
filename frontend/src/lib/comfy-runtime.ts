@@ -321,8 +321,8 @@ export async function submitComfyPrompt(
       spec.inputs.composer_state = JSON.stringify(cstate);
     }
     if (opts.bindSession && opts.sessionId && spec.class_type === "XCN_Echo") {
-      const curSid = String(spec.inputs.session_id ?? "").trim();
-      if (!curSid || curSid.toLowerCase() === "auto") {
+      const rawSid = spec.inputs.session_id;
+      if (!Array.isArray(rawSid) && !String(rawSid ?? "").trim()) {
         spec.inputs.session_id = opts.sessionId;
       }
     }

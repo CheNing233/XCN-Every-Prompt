@@ -716,10 +716,24 @@ function applySlotAppearance(
   }
 }
 
+const FIXED_META_SLOT_COUNT = 2; // slot 1 = session_id (STRING), slot 2 = seed (INT)
+const FIXED_SESSION_SLOT = 1;
+const FIXED_SEED_SLOT = 2;
+
+function dynamicIndexToCanvasSlot(dynIdx: number): number {
+  return dynIdx <= 0 ? 0 : dynIdx + FIXED_META_SLOT_COUNT;
+}
+
+function canvasSlotToDynamicIndex(slotIdx: number): number {
+  if (slotIdx === 0) return 0;
+  if (slotIdx >= 1 + FIXED_META_SLOT_COUNT) return slotIdx - FIXED_META_SLOT_COUNT;
+  return -1;
+}
+
 function syncNodeSlotAppearances(node: LiteGraphNode): void {
   if (Array.isArray(node.inputs)) {
     for (const inp of node.inputs) {
-      if (inp.name === "external_text" && (!inp.type || inp.type === "*")) {
+      if ((inp.name === "external_text" || inp.name === "session_id") && (!inp.type || inp.type === "*")) {
         inp.type = "STRING";
       }
       applySlotAppearance(inp);
@@ -730,6 +744,66 @@ function syncNodeSlotAppearances(node: LiteGraphNode): void {
       applySlotAppearance(out);
     }
   }
+}
+
+function reconcileOutputLinkSlots(node: LiteGraphNode): void {
+  if (!Array.isArray(node.outputs)) return;
+  for (let slotIdx = 0; slotIdx < node.outputs.length; slotIdx += 1) {
+    const out = node.outputs[slotIdx];
+    if (!out) continue;
+    out.slot_index = slotIdx;
+    const links = Array.isArray(out.links) ? out.links : [];
+    for (const linkId of links) {
+      const link = comfyApp.graph?.links?.[linkId] as { origin_slot?: number } | undefined;
+      if (link && typeof link.origin_slot === "number" && link.origin_slot !== slotIdx) {
+        link.origin_slot = slotIdx;
+      }
+    }
+  }
+}
+
+function ensureFixedMetaOutputSlots(node: LiteGraphNode): void {
+  if (!Array.isArray(node.outputs)) {
+    node.outputs = [];
+  }
+  if (node.outputs.length === 0) {
+    node.addOutput?.("prompt", "STRING");
+  }
+
+  const slot1 = node.outputs[FIXED_SESSION_SLOT];
+  const slot2 = node.outputs[FIXED_SEED_SLOT];
+  const alreadyHasFixed =
+    Boolean(slot1 && slot1.name === "session_id" && String(slot1.type || "").toUpperCase() === "STRING") &&
+    Boolean(slot2 && slot2.name === "seed" && String(slot2.type || "").toUpperCase() === "INT");
+
+  if (!alreadyHasFixed) {
+    if (node.outputs.length === 1) {
+      node.addOutput?.("session_id", "STRING");
+      node.addOutput?.("seed", "INT");
+    } else if (
+      node.outputs.length === 2 &&
+      slot1?.name === "session_id" &&
+      String(slot1?.type || "").toUpperCase() === "STRING"
+    ) {
+      node.addOutput?.("seed", "INT");
+    } else {
+      // Migrate legacy multi-output workflows where dynamic slots started at index 1
+      const sessionSlot: LiteGraphOutput = { name: "session_id", type: "STRING", links: null };
+      const seedSlot: LiteGraphOutput = { name: "seed", type: "INT", links: null };
+      node.outputs.splice(FIXED_SESSION_SLOT, 0, sessionSlot, seedSlot);
+    }
+  }
+
+  if (node.outputs[FIXED_SESSION_SLOT]) {
+    node.outputs[FIXED_SESSION_SLOT].name = "session_id";
+    node.outputs[FIXED_SESSION_SLOT].type = "STRING";
+  }
+  if (node.outputs[FIXED_SEED_SLOT]) {
+    node.outputs[FIXED_SEED_SLOT].name = "seed";
+    node.outputs[FIXED_SEED_SLOT].type = "INT";
+  }
+  reconcileOutputLinkSlots(node);
+  syncNodeSlotAppearances(node);
 }
 
 function canUpgradeWildcardSlotType(slot: LiteGraphOutput, targetType: string): boolean {
@@ -815,8 +889,8 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
   hideLiteGraphWidget(wQueueMode);
   hideLiteGraphWidget(wState);
 
-  // Ensure deterministic STRING slots (external_text, prompt, etc.) render with ComfyUI green
-  syncNodeSlotAppearances(node);
+  // Ensure fixed outputs (prompt, session_id, seed) and deterministic STRING green slot styling
+  ensureFixedMetaOutputSlots(node);
 
   // Assign a unique session_id for freshly created nodes (overwritten synchronously by onConfigure on workflow load)
   const initialParsed = parseJsonSafe(wState.value);
@@ -898,35 +972,47 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
 
   const getCanvasPorts = (): CanvasPortInfo[] => {
     const outs = Array.isArray(node.outputs) ? node.outputs : [];
-    return outs.map((o, idx) => ({
-      slotIndex: idx,
-      name: String(o?.name || `output_${idx + 1}`),
-      type: String(o?.type || "STRING"),
-      wired: Boolean(Array.isArray(o?.links) && o.links.length > 0),
-      linkCount: Array.isArray(o?.links) ? o.links.length : 0,
-    }));
+    const result: CanvasPortInfo[] = [];
+    for (let lgIdx = 0; lgIdx < outs.length; lgIdx += 1) {
+      const dynIdx = canvasSlotToDynamicIndex(lgIdx);
+      if (dynIdx < 0) continue;
+      const o = outs[lgIdx];
+      result.push({
+        slotIndex: dynIdx,
+        name: String(o?.name || `output_${dynIdx + 1}`),
+        type: String(o?.type || "STRING"),
+        wired: Boolean(Array.isArray(o?.links) && o.links.length > 0),
+        linkCount: Array.isArray(o?.links) ? o.links.length : 0,
+      });
+    }
+    return result;
   };
 
   const syncOutputPorts = (
     outputs: OutputSpec[],
     opts: SyncOutputPortsOptions = {}
   ): CanvasPortInfo[] => {
+    ensureFixedMetaOutputSlots(node);
     const desired = Array.isArray(outputs) && outputs.length > 0 ? outputs : [];
     const current = Array.isArray(node.outputs) ? node.outputs : [];
     const preserveWired = opts.preserveWiredExtras !== false;
     const curSid = String(opts.sessionId || getComposerState().session_id || "").trim();
 
-    // Explicit deletion of a specific slot index: let ComfyUI 1.43 LiteGraph shift subsequent origin_slot-- cleanly
-    if (typeof opts.removedIndex === "number" && opts.removedIndex >= 0) {
+    // Explicit deletion of a specific dynamic output index (>= 1); slots 0/1/2 are never deleted
+    if (typeof opts.removedIndex === "number" && opts.removedIndex >= 1) {
       const hasSyncedIds =
         node._xcnSyncedSessionId === curSid && Array.isArray(node._xcnSyncedPortIds);
       if (opts.removedPortId && hasSyncedIds) {
-        const liveIdx = node._xcnSyncedPortIds!.indexOf(opts.removedPortId);
-        if (liveIdx >= 0 && liveIdx < current.length) {
-          node.removeOutput?.(liveIdx);
+        const liveDynIdx = node._xcnSyncedPortIds!.indexOf(opts.removedPortId);
+        const liveLgIdx = dynamicIndexToCanvasSlot(liveDynIdx);
+        if (liveDynIdx >= 1 && liveLgIdx < current.length) {
+          node.removeOutput?.(liveLgIdx);
         }
-      } else if (opts.removedIndex < current.length) {
-        node.removeOutput?.(opts.removedIndex);
+      } else {
+        const lgIdx = dynamicIndexToCanvasSlot(opts.removedIndex);
+        if (lgIdx < current.length) {
+          node.removeOutput?.(lgIdx);
+        }
       }
     } else if (
       opts.removedIndex === undefined &&
@@ -935,40 +1021,43 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       node._xcnSyncedPortIds.length > 0 &&
       desired.length > 0
     ) {
-      // Multi-view / MCP port deletion diff: remove deleted slot indices cleanly instead of shifting wires
+      // Multi-view / MCP port deletion diff: remove deleted dynamic slot indices (>= 1) cleanly
       const prevIds = node._xcnSyncedPortIds;
       const nextIds = desired.map((o) => String(o.id || ""));
       const nextSet = new Set(nextIds);
       const hasOverlap = nextIds.some((id) => id && prevIds.includes(id));
       if (hasOverlap) {
-        for (let idx = prevIds.length - 1; idx >= 0; idx -= 1) {
-          const prevId = prevIds[idx];
-          if (prevId && !nextSet.has(prevId) && idx < (node.outputs?.length ?? 0)) {
-            node.removeOutput?.(idx);
+        for (let dynIdx = prevIds.length - 1; dynIdx >= 1; dynIdx -= 1) {
+          const prevId = prevIds[dynIdx];
+          const lgIdx = dynamicIndexToCanvasSlot(dynIdx);
+          if (prevId && !nextSet.has(prevId) && lgIdx < (node.outputs?.length ?? 0)) {
+            node.removeOutput?.(lgIdx);
           }
         }
       }
     }
 
-    // Reconcile 0..desired.length-1
+    ensureFixedMetaOutputSlots(node);
+
+    // Reconcile dynamic outputs 0..desired.length-1 onto LiteGraph slots (0, 3, 4, ...)
     const appliedPortIds: string[] = [];
     for (let i = 0; i < desired.length; i += 1) {
       const spec = desired[i];
       const targetType = spec.kind === "image" ? "IMAGE" : "STRING";
       const targetName = String(spec.name || (i === 0 ? "prompt" : `output_${i + 1}`));
-      const existing = node.outputs?.[i];
+      const lgIdx = dynamicIndexToCanvasSlot(i);
+      const existing = node.outputs?.[lgIdx];
       if (existing) {
         const isWired = Boolean(Array.isArray(existing.links) && existing.links.length > 0);
         if (existing.type !== targetType) {
           const canUpgrade = canUpgradeWildcardSlotType(existing, targetType);
           if (isWired && preserveWired && !canUpgrade) {
-            // Never silently sever an incompatible wired link on session switch; leave slot type intact as warning
             applySlotAppearance(existing);
             appliedPortIds.push(String(node._xcnSyncedPortIds?.[i] || ""));
             continue;
           }
           if (isWired && !canUpgrade) {
-            node.disconnectOutput?.(i);
+            node.disconnectOutput?.(lgIdx);
           } else if (isWired && canUpgrade && Array.isArray(existing.links)) {
             for (const linkId of existing.links) {
               const link = comfyApp.graph?.links?.[linkId];
@@ -984,28 +1073,29 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
         appliedPortIds.push(String(spec.id || ""));
       } else {
         const created = node.addOutput?.(targetName, targetType);
-        applySlotAppearance(created ?? node.outputs?.[i]);
+        applySlotAppearance(created ?? node.outputs?.[lgIdx]);
         appliedPortIds.push(String(spec.id || ""));
       }
     }
 
-    // Trim extra trailing unwired slots while honoring preserveWiredExtras
-    if (Array.isArray(node.outputs) && node.outputs.length > desired.length) {
-      for (let i = node.outputs.length - 1; i >= desired.length; i -= 1) {
-        const slot = node.outputs[i];
+    // Trim extra trailing unwired dynamic slots beyond (desired.length + FIXED_META_SLOT_COUNT), never touching slots 0..2
+    const minSlotCount = Math.max(1 + FIXED_META_SLOT_COUNT, desired.length + FIXED_META_SLOT_COUNT);
+    if (Array.isArray(node.outputs) && node.outputs.length > minSlotCount) {
+      for (let lgIdx = node.outputs.length - 1; lgIdx >= minSlotCount; lgIdx -= 1) {
+        const slot = node.outputs[lgIdx];
         const isWired = Boolean(Array.isArray(slot?.links) && slot.links.length > 0);
         if (preserveWired && isWired) {
           break;
         }
         if (!isWired || !preserveWired) {
-          node.removeOutput?.(i);
+          node.removeOutput?.(lgIdx);
         }
       }
     }
 
     node._xcnSyncedPortIds = appliedPortIds;
     node._xcnSyncedSessionId = curSid;
-    syncNodeSlotAppearances(node);
+    ensureFixedMetaOutputSlots(node);
     node.setDirtyCanvas?.(true, true);
     notifyListeners();
     return getCanvasPorts();
@@ -1169,7 +1259,7 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
     if (wQueueMode && wQueueMode.value !== "frozen" && wQueueMode.value !== "live") {
       wQueueMode.value = "frozen";
     }
-    syncNodeSlotAppearances(this);
+    ensureFixedMetaOutputSlots(this);
     binding.nodeId = this.id;
     binding.nodeTitle = this.title || "";
     notifyListeners();
@@ -1430,9 +1520,28 @@ comfyApp.registerExtension({
     setupCanvasBridge();
   },
   async afterConfigureGraph() {
+    for (const n of activeXcnNodes) {
+      reconcileOutputLinkSlots(n);
+      syncNodeSlotAppearances(n);
+    }
     canvasBridgeHost?.publishStatus();
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
+    if (nodeData.name === "XCN_Echo") {
+      const origEchoCreated = nodeType.prototype.onNodeCreated;
+      nodeType.prototype.onNodeCreated = function () {
+        const r = origEchoCreated?.apply(this);
+        syncNodeSlotAppearances(this);
+        return r;
+      };
+      const origEchoConfigure = nodeType.prototype.onConfigure;
+      nodeType.prototype.onConfigure = function (info) {
+        const r = origEchoConfigure?.apply(this, [info]);
+        syncNodeSlotAppearances(this);
+        return r;
+      };
+      return;
+    }
     if (nodeData.name !== "XCN_EveryPrompt") return;
 
     const origCreated = nodeType.prototype.onNodeCreated;

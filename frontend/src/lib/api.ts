@@ -281,6 +281,7 @@ export interface AttachmentMeta {
   height?: number | null;
   media_type?: "image" | "video" | string;
   mime?: string;
+  comfy_filename?: string;
   comfy_type?: string;
   subfolder?: string;
   source?: string;
@@ -807,6 +808,27 @@ export interface McpToolInfo {
   capability: "allow_read_post" | "allow_map" | "allow_run" | string;
   params: string[];
   required_params: string[];
+}
+
+export interface ImageCopyPayload {
+  source: "comfy" | "attachment";
+  filename: string;
+  subfolder?: string;
+  type?: string;
+  include_metadata?: boolean;
+  comfy_filename?: string;
+  comfy_subfolder?: string;
+  comfy_type?: string;
+}
+
+export interface ImageCopyResponse extends ApiBaseResponse {
+  copied_via: "os_clipboard" | "browser_fallback";
+  export_url: string;
+  width?: number;
+  height?: number;
+  include_metadata?: boolean;
+  has_generation_metadata?: boolean;
+  plugin_metadata?: Record<string, string>;
 }
 
 export interface PluginGitCommitSummary {
@@ -1960,6 +1982,11 @@ export const xcnApi = {
     }),
 
   listMcpTools: () => request<{ ok: boolean; items: McpToolInfo[] }>("/mcp_tools"),
+  copyImage: (payload: ImageCopyPayload) =>
+    request<ImageCopyResponse>("/images/copy", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   getPluginUpdateStatus: (checkRemote = false) =>
     request<PluginUpdateStatusResponse>(
       `/plugin/update_status?check_remote=${checkRemote ? "1" : "0"}`

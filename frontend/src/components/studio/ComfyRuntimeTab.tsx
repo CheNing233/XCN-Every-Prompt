@@ -1,10 +1,14 @@
 import * as React from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   ExternalLink,
+  FileCode2,
   Film,
+  HelpCircle,
   Layers,
   Link2,
   Loader2,
@@ -19,7 +23,9 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
+import { copyPluginImage } from "@/lib/image-copy";
 import { cn } from "@/lib/utils";
 import type { CanvasTabInfo } from "@/lib/canvas-bridge";
 import type {
@@ -33,6 +39,7 @@ import type {
 
 export interface ComfyRuntimeTabProps {
   active: boolean;
+  portalContainer?: HTMLElement | null;
   activeSessionId: string;
   wsConnected: boolean;
   runtimeAvailable: boolean;
@@ -79,6 +86,7 @@ function formatTimeMs(ms?: number): string {
 
 export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
   active,
+  portalContainer,
   activeSessionId,
   wsConnected,
   runtimeAvailable,
@@ -113,7 +121,43 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
 }) => {
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [echoBusyKey, setEchoBusyKey] = React.useState<string | null>(null);
+  const [copyBusyKey, setCopyBusyKey] = React.useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const copiedTimerRef = React.useRef<number | null>(null);
   const [onlyWithMedia, setOnlyWithMedia] = React.useState(false);
+
+  React.useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current != null) window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyMediaImage = async (
+    item: ComfyHistoryMediaItem,
+    actionKey: string,
+    includeMetadata: boolean
+  ) => {
+    if (copyBusyKey) return;
+    setCopyBusyKey(actionKey);
+    try {
+      const res = await copyPluginImage(
+        {
+          source: "comfy",
+          filename: item.filename,
+          subfolder: item.subfolder || "",
+          type: item.type || "output",
+        },
+        { includeMetadata }
+      );
+      if (res.ok) {
+        setCopiedKey(actionKey);
+        if (copiedTimerRef.current != null) window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
+      }
+    } finally {
+      setCopyBusyKey(null);
+    }
+  };
 
   const isRunning = queue.running.length > 0 || queueRemaining > 0 || Boolean(progress?.nodeId);
   const pct =
@@ -335,10 +379,54 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                   </span>
                 </span>
               </label>
-              <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-muted-foreground">
-                <Switch checked={randomizeSeed} onCheckedChange={onRandomizeSeedChange} />
-                <span>随机化种子</span>
-              </label>
+              <div className="inline-flex items-center gap-1">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-muted-foreground">
+                  <Switch checked={randomizeSeed} onCheckedChange={onRandomizeSeedChange} />
+                  <span>随机化种子</span>
+                </label>
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="随机化种子说明与兼容性问题"
+                      title="随机化种子说明与兼容性问题"
+                      className="inline-flex h-4 w-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <HelpCircle className="h-3.5 w-3.5" />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    container={portalContainer}
+                    align="start"
+                    side="top"
+                    className="w-[min(23rem,88vw)] space-y-2 p-3 text-xs leading-relaxed"
+                  >
+                    <div className="font-semibold text-foreground">随机化种子 · 说明与兼容性提示</div>
+                    <ul className="m-0 list-disc space-y-1 pl-4 text-[11.5px] text-muted-foreground">
+                      <li>
+                        <strong className="text-foreground">工作原理</strong>：提交工作流时，临时把副本中所有数值类型的{" "}
+                        <code className="font-mono text-foreground/90">seed</code> /{" "}
+                        <code className="font-mono text-foreground/90">noise_seed</code> 替换为新随机整数（不会改动原画布节点数值），避免直接调{" "}
+                        <code className="font-mono text-foreground/90">/prompt</code> 时命中缓存出同一张图。
+                      </li>
+                      <li>
+                        <strong className="text-foreground">不跟随画布「生成后控制」</strong>：开启后会覆盖本次提交中所有静态数字种子，即使节点在画布上设为{" "}
+                        <code className="font-mono text-foreground/90">fixed</code> 也会被随机化。
+                      </li>
+                      <li>
+                        <strong className="text-foreground">自定义节点与连线兼容</strong>：使用非标准参数名（非{" "}
+                        <code className="font-mono text-foreground/90">seed</code> /{" "}
+                        <code className="font-mono text-foreground/90">noise_seed</code>）的第三方节点不会被覆盖；若下游节点连自{" "}
+                        <code className="font-mono text-foreground/90">XCN Every Prompt</code> 的固定{" "}
+                        <code className="font-mono text-foreground/90">seed</code> 输出端口，则统一跟随上游连线种子。
+                      </li>
+                      <li>
+                        <strong className="text-foreground">何时关闭</strong>：需要固定种子复现历史图或做 A/B 提示词对比时请关闭此开关。
+                      </li>
+                    </ul>
+                  </PopoverContent>
+                </Popover>
+              </div>
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -572,6 +660,11 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                       {entry.mediaItems.slice(0, 6).map((item, idx) => {
                         const itemKey = `${entry.promptId}:${item.filename}`;
                         const busyItem = echoBusyKey === itemKey;
+                        const cleanCopyKey = `copy_clean:${itemKey}:${idx}`;
+                        const fullCopyKey = `copy_full:${itemKey}:${idx}`;
+                        const isCleanCopied = copiedKey === cleanCopyKey;
+                        const isFullCopied = copiedKey === fullCopyKey;
+                        const isCopyingThis = copyBusyKey === cleanCopyKey || copyBusyKey === fullCopyKey;
                         return (
                           <div
                             key={`${itemKey}_${idx}`}
@@ -586,46 +679,119 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                                 className="h-28 w-full bg-black object-cover"
                               />
                             ) : (
-                              <a href={item.url} target="_blank" rel="noreferrer" className="block">
+                              <button
+                                type="button"
+                                disabled={isCopyingThis}
+                                onClick={() => void handleCopyMediaImage(item, cleanCopyKey, false)}
+                                title="点击立即复制图片（不含多余生成信息，含 XCN 插件标识）"
+                                className="relative block h-28 w-full overflow-hidden bg-black/25 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              >
                                 <img
                                   src={item.url}
                                   alt={item.filename}
                                   loading="lazy"
-                                  className="h-28 w-full object-cover"
+                                  className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
                                 />
-                              </a>
+                                <span
+                                  className={cn(
+                                    "pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium shadow-sm transition-opacity",
+                                    isCleanCopied
+                                      ? "bg-success text-success-foreground opacity-100"
+                                      : "bg-black/70 text-white opacity-0 group-hover:opacity-100"
+                                  )}
+                                >
+                                  {copyBusyKey === cleanCopyKey ? (
+                                    <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                                  ) : isCleanCopied ? (
+                                    <Check className="h-2.5 w-2.5" />
+                                  ) : (
+                                    <Copy className="h-2.5 w-2.5" />
+                                  )}
+                                  {isCleanCopied ? "已复制" : "复制图片"}
+                                </span>
+                              </button>
                             )}
                             <div className="flex items-center justify-between gap-1 border-t border-border/70 px-1.5 py-1 text-[10px]">
-                              <span className="inline-flex min-w-0 items-center gap-1 truncate text-muted-foreground">
+                              <span
+                                className="inline-flex min-w-0 items-center gap-1 truncate text-muted-foreground"
+                                title={item.filename}
+                              >
                                 {item.media_type === "video" && (
                                   <Film className="h-2.5 w-2.5 shrink-0 text-primary" />
                                 )}
                                 <span className="truncate">{item.filename}</span>
                               </span>
                               <div className="flex shrink-0 items-center gap-0.5">
+                                {item.media_type !== "video" && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(copyBusyKey)}
+                                      aria-label="复制图片"
+                                      title="复制图片（不含多余生成信息，含 XCN 插件标识）"
+                                      onClick={() => void handleCopyMediaImage(item, cleanCopyKey, false)}
+                                      className={cn(
+                                        "inline-flex h-5 w-5 items-center justify-center rounded transition-colors",
+                                        isCleanCopied
+                                          ? "bg-success/20 text-success"
+                                          : "bg-secondary text-foreground hover:bg-primary hover:text-primary-foreground"
+                                      )}
+                                    >
+                                      {copyBusyKey === cleanCopyKey ? (
+                                        <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                                      ) : isCleanCopied ? (
+                                        <Check className="h-2.5 w-2.5" />
+                                      ) : (
+                                        <Copy className="h-2.5 w-2.5" />
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(copyBusyKey)}
+                                      aria-label="复制并携带生成信息"
+                                      title="复制并携带生成信息（含 ComfyUI 元数据与 XCN 插件标识）"
+                                      onClick={() => void handleCopyMediaImage(item, fullCopyKey, true)}
+                                      className={cn(
+                                        "inline-flex h-5 w-5 items-center justify-center rounded transition-colors",
+                                        isFullCopied
+                                          ? "bg-success/20 text-success"
+                                          : "bg-secondary text-foreground hover:bg-primary hover:text-primary-foreground"
+                                      )}
+                                    >
+                                      {copyBusyKey === fullCopyKey ? (
+                                        <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                                      ) : isFullCopied ? (
+                                        <Check className="h-2.5 w-2.5" />
+                                      ) : (
+                                        <FileCode2 className="h-2.5 w-2.5" />
+                                      )}
+                                    </button>
+                                  </>
+                                )}
+                                <a
+                                  href={item.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  aria-label="新标签页打开"
+                                  title="新标签页打开"
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-accent"
+                                >
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                </a>
                                 <button
                                   type="button"
                                   disabled={Boolean(echoBusyKey)}
-                                  title="以此项作为 ECHO 角色回流到当前会话"
+                                  aria-label="回流到当前会话"
+                                  title="回流到当前会话（ECHO 角色）"
                                   onClick={() => void handleEcho(entry, item)}
-                                  className="inline-flex h-5 items-center gap-0.5 rounded bg-secondary px-1.5 text-[10px] text-foreground hover:bg-primary hover:text-primary-foreground"
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
                                 >
                                   {busyItem ? (
                                     <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
                                   ) : (
                                     <Reply className="h-2.5 w-2.5" />
                                   )}
-                                  回流
                                 </button>
-                                <a
-                                  href={item.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  title="新标签打开"
-                                  className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground hover:bg-accent"
-                                >
-                                  <ExternalLink className="h-2.5 w-2.5" />
-                                </a>
                               </div>
                             </div>
                           </div>

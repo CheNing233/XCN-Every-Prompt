@@ -9,6 +9,7 @@ import {
   Copy,
   CornerUpLeft,
   ExternalLink,
+  FileCode2,
   Film,
   ImagePlus,
   Loader2,
@@ -33,6 +34,7 @@ import type {
   InputBindingSource,
 } from "@/lib/api";
 import { showToast } from "@/lib/api";
+import { buildAttachmentCopyTarget, copyPluginImage } from "@/lib/image-copy";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -761,46 +763,60 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
       >
         {attachments.length > 0 && (
           <div className="mb-1.5 flex flex-wrap gap-1.5">
-            {attachments.map((att, idx) => (
-              <div
-                key={`${att.filename}_${idx}`}
-                className="group relative h-12 w-12 overflow-hidden rounded-md border border-border bg-background"
-              >
-                <img
-                  src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
-                  alt={att.name || "attachment"}
-                  className="h-full w-full object-cover"
-                />
-                <div className="absolute inset-x-0.5 bottom-0.5 flex items-center justify-between gap-0.5">
-                  {ctx.onExportImageOutput && !att.missing && (
-                    <button
-                      type="button"
-                      title="导出为图片端口"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void ctx.onExportImageOutput?.(att, { turnSeq: msg.seq, role: "request" });
-                      }}
-                      className="flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
-                    >
-                      <ImagePlus className="h-3 w-3" />
-                    </button>
-                  )}
-                  {ctx.onReuseImage && (
-                    <button
-                      type="button"
-                      title="将此图带入下方输入附件区"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        ctx.onReuseImage?.(att);
-                      }}
-                      className="ml-auto flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
-                    >
-                      <CornerUpLeft className="h-3 w-3" />
-                    </button>
-                  )}
+            {attachments.map((att, idx) => {
+              const copyTarget = buildAttachmentCopyTarget(att);
+              return (
+                <div
+                  key={`${att.filename}_${idx}`}
+                  className="group relative h-12 w-12 overflow-hidden rounded-md border border-border bg-background"
+                >
+                  <button
+                    type="button"
+                    disabled={!copyTarget}
+                    title="点击复制图片（不含多余生成信息，含 XCN 插件标识）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (copyTarget) void copyPluginImage(copyTarget, { includeMetadata: false });
+                    }}
+                    className="block h-full w-full"
+                  >
+                    <img
+                      src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
+                      alt={att.name || "attachment"}
+                      className="h-full w-full object-cover"
+                    />
+                  </button>
+                  <div className="absolute inset-x-0.5 bottom-0.5 flex items-center justify-between gap-0.5">
+                    {ctx.onExportImageOutput && !att.missing && (
+                      <button
+                        type="button"
+                        title="导出为图片端口"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void ctx.onExportImageOutput?.(att, { turnSeq: msg.seq, role: "request" });
+                        }}
+                        className="flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
+                      >
+                        <ImagePlus className="h-3 w-3" />
+                      </button>
+                    )}
+                    {ctx.onReuseImage && (
+                      <button
+                        type="button"
+                        title="将此图带入下方输入附件区"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          ctx.onReuseImage?.(att);
+                        }}
+                        className="ml-auto flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
+                      >
+                        <CornerUpLeft className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -1034,6 +1050,36 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
     ctx.dependencyNotices
   );
 
+  const [copyBusyKey, setCopyBusyKey] = React.useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyAttachmentImage = async (
+    att: AttachmentMeta,
+    actionKey: string,
+    includeMetadata: boolean
+  ) => {
+    const target = buildAttachmentCopyTarget(att);
+    if (!target || copyBusyKey) return;
+    setCopyBusyKey(actionKey);
+    try {
+      const res = await copyPluginImage(target, { includeMetadata });
+      if (res.ok) {
+        setCopiedKey(actionKey);
+        if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
+      }
+    } finally {
+      setCopyBusyKey(null);
+    }
+  };
+
   const handleTogglePin = async () => {
     ctx.setBusyMessageId(msg.id);
     try {
@@ -1255,6 +1301,11 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                   </div>
                 );
               }
+              const copyTarget = buildAttachmentCopyTarget(att);
+              const cleanKey = `echo_clean_${idx}`;
+              const fullKey = `echo_full_${idx}`;
+              const isCleanCopied = copiedKey === cleanKey;
+              const isFullCopied = copiedKey === fullKey;
               return (
                 <div
                   key={`echo_img_${att.filename}_${idx}`}
@@ -1263,18 +1314,21 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                     attachments.length === 1 && (ctx.compact ? "max-w-[240px]" : "max-w-[380px]")
                   )}
                 >
-                  <a
-                    href={mediaUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="点击查看原图"
+                  <button
+                    type="button"
+                    disabled={!copyTarget || Boolean(copyBusyKey)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCopyAttachmentImage(att, cleanKey, false);
+                    }}
+                    title="点击立即复制图片（不含多余生成信息，含 XCN 插件标识）"
                     style={
                       attachments.length === 1 && att.width && att.height
                         ? { aspectRatio: `${att.width} / ${att.height}` }
                         : undefined
                     }
                     className={cn(
-                      "flex w-full items-center justify-center overflow-hidden bg-black/30",
+                      "relative flex w-full items-center justify-center overflow-hidden bg-black/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                       attachments.length === 1
                         ? ctx.compact
                           ? "max-h-56 min-h-[120px]"
@@ -1288,33 +1342,113 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       src={mediaUrl}
                       alt={att.name || "echo output"}
                       className={cn(
-                        "h-full w-full",
+                        "h-full w-full transition-transform duration-150 group-hover:scale-[1.01]",
                         attachments.length === 1 ? "object-contain" : "object-cover"
                       )}
                     />
-                  </a>
+                    <span
+                      className={cn(
+                        "pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium shadow-sm transition-opacity",
+                        isCleanCopied
+                          ? "bg-success text-success-foreground opacity-100"
+                          : "bg-black/70 text-white opacity-0 group-hover:opacity-100"
+                      )}
+                    >
+                      {copyBusyKey === cleanKey ? (
+                        <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                      ) : isCleanCopied ? (
+                        <Check className="h-2.5 w-2.5" />
+                      ) : (
+                        <Copy className="h-2.5 w-2.5" />
+                      )}
+                      {isCleanCopied ? "已复制" : "复制图片"}
+                    </span>
+                  </button>
                   <div className="flex items-center justify-between gap-1 border-t border-border/70 bg-card/90 px-2 py-1 text-[10.5px]">
                     <span className="min-w-0 truncate text-muted-foreground" title={att.name || att.filename}>
                       {att.width && att.height ? `${att.width}×${att.height}` : att.name || att.filename}
                     </span>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {copyTarget && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={Boolean(copyBusyKey)}
+                            aria-label="复制图片"
+                            title="复制图片（不含多余生成信息，含 XCN 插件标识）"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopyAttachmentImage(att, cleanKey, false);
+                            }}
+                            className={cn(
+                              "inline-flex h-5 w-5 items-center justify-center rounded transition-colors",
+                              isCleanCopied
+                                ? "bg-success/20 text-success"
+                                : "bg-secondary text-foreground hover:bg-primary hover:text-primary-foreground"
+                            )}
+                          >
+                            {copyBusyKey === cleanKey ? (
+                              <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                            ) : isCleanCopied ? (
+                              <Check className="h-2.5 w-2.5" />
+                            ) : (
+                              <Copy className="h-2.5 w-2.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(copyBusyKey)}
+                            aria-label="复制并携带生成信息"
+                            title="复制并携带生成信息（含 ComfyUI 元数据与 XCN 插件标识）"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopyAttachmentImage(att, fullKey, true);
+                            }}
+                            className={cn(
+                              "inline-flex h-5 w-5 items-center justify-center rounded transition-colors",
+                              isFullCopied
+                                ? "bg-success/20 text-success"
+                                : "bg-secondary text-foreground hover:bg-primary hover:text-primary-foreground"
+                            )}
+                          >
+                            {copyBusyKey === fullKey ? (
+                              <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
+                            ) : isFullCopied ? (
+                              <Check className="h-2.5 w-2.5" />
+                            ) : (
+                              <FileCode2 className="h-2.5 w-2.5" />
+                            )}
+                          </button>
+                        </>
+                      )}
+                      <a
+                        href={mediaUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label="新标签页打开"
+                        title="新标签页打开原图"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-accent"
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
                       {ctx.onReuseImage && isLocalAttachment && !att.missing && (
                         <button
                           type="button"
+                          aria-label="带入下方输入附件区"
                           title="带入下方输入附件区（继续识图/改图）"
                           onClick={(e) => {
                             e.stopPropagation();
                             ctx.onReuseImage?.(att);
                           }}
-                          className="inline-flex h-5 items-center gap-0.5 rounded bg-secondary px-1.5 text-[10px] text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
                         >
                           <CornerUpLeft className="h-2.5 w-2.5" />
-                          参考
                         </button>
                       )}
                       {ctx.onExportImageOutput && isLocalAttachment && !att.missing && (
                         <button
                           type="button"
+                          aria-label="导出为图片输出端口"
                           title="导出为图片输出端口"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1325,15 +1459,6 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                           <ImagePlus className="h-3 w-3" />
                         </button>
                       )}
-                      <a
-                        href={mediaUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="新标签页打开原图"
-                        className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-accent"
-                      >
-                        <ExternalLink className="h-2.5 w-2.5" />
-                      </a>
                     </div>
                   </div>
                 </div>
@@ -1344,46 +1469,61 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
 
         {attachments.length > 0 && !isEcho && (
           <div className="mb-1.5 flex flex-wrap gap-1.5">
-            {attachments.map((att, idx) => (
-              <div
-                key={`resp_${att.filename}_${idx}`}
-                className="group relative h-16 w-16 overflow-hidden rounded-md border border-border bg-background"
-              >
-                <img
-                  src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
-                  alt={att.name || "output"}
-                  className="h-full w-full object-cover"
-                />
-                <div className="absolute inset-x-0.5 bottom-0.5 flex items-center justify-between gap-0.5">
-                  {ctx.onExportImageOutput && !att.missing && (
-                    <button
-                      type="button"
-                      title="导出为图片端口"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void ctx.onExportImageOutput?.(att, { turnSeq: msg.seq, role: "response" });
-                      }}
-                      className="flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
-                    >
-                      <ImagePlus className="h-3 w-3" />
-                    </button>
-                  )}
-                  {ctx.onReuseImage && (
-                    <button
-                      type="button"
-                      title="将此产出图带入下方输入附件区"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        ctx.onReuseImage?.(att);
-                      }}
-                      className="ml-auto flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
-                    >
-                      <CornerUpLeft className="h-3 w-3" />
-                    </button>
-                  )}
+            {attachments.map((att, idx) => {
+              const copyTarget = buildAttachmentCopyTarget(att);
+              const cleanKey = `resp_clean_${idx}`;
+              return (
+                <div
+                  key={`resp_${att.filename}_${idx}`}
+                  className="group relative h-16 w-16 overflow-hidden rounded-md border border-border bg-background"
+                >
+                  <button
+                    type="button"
+                    disabled={!copyTarget || Boolean(copyBusyKey)}
+                    title="点击复制图片（不含多余生成信息，含 XCN 插件标识）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCopyAttachmentImage(att, cleanKey, false);
+                    }}
+                    className="block h-full w-full"
+                  >
+                    <img
+                      src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
+                      alt={att.name || "output"}
+                      className="h-full w-full object-cover"
+                    />
+                  </button>
+                  <div className="absolute inset-x-0.5 bottom-0.5 flex items-center justify-between gap-0.5">
+                    {ctx.onExportImageOutput && !att.missing && (
+                      <button
+                        type="button"
+                        title="导出为图片端口"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void ctx.onExportImageOutput?.(att, { turnSeq: msg.seq, role: "response" });
+                        }}
+                        className="flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
+                      >
+                        <ImagePlus className="h-3 w-3" />
+                      </button>
+                    )}
+                    {ctx.onReuseImage && (
+                      <button
+                        type="button"
+                        title="将此产出图带入下方输入附件区"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          ctx.onReuseImage?.(att);
+                        }}
+                        className="ml-auto flex h-5 w-5 items-center justify-center rounded bg-black/75 text-foreground opacity-90 transition-colors hover:bg-primary hover:text-primary-foreground"
+                      >
+                        <CornerUpLeft className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 

@@ -9,6 +9,8 @@ import {
   ChevronUp,
   Copy,
   CornerDownLeft,
+  ExternalLink,
+  FileCode2,
   GripVertical,
   Image as ImageIcon,
   ImagePlus,
@@ -62,6 +64,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { copyPluginImage, type ImageCopyTarget } from "@/lib/image-copy";
 import { cn } from "@/lib/utils";
 
 export interface OutputPatchbayProps {
@@ -230,6 +233,7 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
   // Lightbox preview for inspecting full-size image outputs
   const [lightboxUrl, setLightboxUrl] = React.useState<string | null>(null);
   const [lightboxTitle, setLightboxTitle] = React.useState<string>("");
+  const [lightboxCopyTarget, setLightboxCopyTarget] = React.useState<ImageCopyTarget | null>(null);
 
   const safeOutputs: OutputSpec[] = React.useMemo(
     () =>
@@ -1306,6 +1310,11 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
                 onClick={() => {
                   setLightboxUrl(imgUrl);
                   setLightboxTitle(`${imgOutput.name} · ${metaDesc}`);
+                  setLightboxCopyTarget(
+                    imgOutput.filename
+                      ? { source: "attachment", filename: imgOutput.filename }
+                      : null
+                  );
                 }}
                 title="点击查看大图"
                 className="flex h-full w-full items-center justify-center p-1"
@@ -2482,20 +2491,65 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
             >
               <div className="flex items-center justify-between gap-4 border-b border-border px-3 py-2 text-xs text-foreground">
                 <span className="truncate font-medium">{lightboxTitle || "图片预览"}</span>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => setLightboxUrl(null)}
-                  className="h-6 w-6 p-0"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </Button>
+                <div className="flex shrink-0 items-center gap-1">
+                  {lightboxCopyTarget && (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        aria-label="复制图片"
+                        title="复制图片（不含多余生成信息，含 XCN 插件标识）"
+                        onClick={() => void copyPluginImage(lightboxCopyTarget, { includeMetadata: false })}
+                        className="h-6 w-6 p-0"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        aria-label="复制并携带生成信息"
+                        title="复制并携带生成信息（含 ComfyUI 元数据与 XCN 插件标识）"
+                        onClick={() => void copyPluginImage(lightboxCopyTarget, { includeMetadata: true })}
+                        className="h-6 w-6 p-0"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </>
+                  )}
+                  <a
+                    href={lightboxUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label="新标签页打开"
+                    title="新标签页打开原图"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-foreground hover:bg-accent"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setLightboxUrl(null)}
+                    className="h-6 w-6 p-0"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
               </div>
               <div className="flex items-center justify-center bg-background p-3">
                 <img
                   src={lightboxUrl}
                   alt={lightboxTitle}
-                  className="max-h-[78vh] max-w-[84vw] rounded object-contain"
+                  title={lightboxCopyTarget ? "点击复制图片（含 XCN 插件标识）" : undefined}
+                  onClick={() => {
+                    if (lightboxCopyTarget) {
+                      void copyPluginImage(lightboxCopyTarget, { includeMetadata: false });
+                    }
+                  }}
+                  className={cn(
+                    "max-h-[78vh] max-w-[84vw] rounded object-contain",
+                    lightboxCopyTarget && "cursor-pointer"
+                  )}
                 />
               </div>
             </div>
