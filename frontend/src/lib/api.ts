@@ -243,7 +243,7 @@ export interface XcnConfig {
 export interface ProcessorSpecInfo {
   id: string;
   display_name: string;
-  badge_protocol: "LOCAL" | "GGUF" | "TORCH" | "API" | "FN" | "ACP" | "MCP";
+  badge_protocol: "LOCAL" | "GGUF" | "TORCH" | "API" | "FN" | "ACP" | "MCP" | "ECHO";
   category?: string;
   kind?: string;
   engine?: string;
@@ -253,7 +253,7 @@ export interface ProcessorSpecInfo {
   context_policy: "multi_turn" | "single_turn" | "optional";
   invocation: "active" | "passive";
   replayable: boolean;
-  output_modalities: Array<"text" | "image">;
+  output_modalities: Array<"text" | "image" | "video">;
   enabled?: boolean;
   source?: "builtin" | "rule_set" | "python_file" | string;
   rule_set_id?: number;
@@ -278,11 +278,16 @@ export interface AttachmentMeta {
   size_kb?: number;
   width?: number | null;
   height?: number | null;
+  media_type?: "image" | "video" | string;
+  mime?: string;
+  comfy_type?: string;
+  subfolder?: string;
+  source?: string;
   turn_seq?: number;
   turn_id?: number;
   message_id?: number;
   message_seq?: number;
-  source_role?: "request" | "response" | "upload" | "wired" | string;
+  source_role?: "request" | "response" | "upload" | "wired" | "echo" | string;
   missing?: boolean;
 }
 
@@ -492,8 +497,8 @@ export interface ChatSession {
 export interface ChatActor {
   id: string;
   name: string;
-  origin: "user" | "local" | "api" | "mcp" | "acp" | string;
-  protocol: "LOCAL" | "GGUF" | "TORCH" | "API" | "FN" | "ACP" | "MCP" | string;
+  origin: "user" | "local" | "api" | "mcp" | "acp" | "echo" | string;
+  protocol: "LOCAL" | "GGUF" | "TORCH" | "API" | "FN" | "ACP" | "MCP" | "ECHO" | string;
 }
 
 export interface InputBindingSource {
@@ -1509,6 +1514,37 @@ export const xcnApi = {
         body: JSON.stringify({ turn_ids: turnIds, composer_state: composerState }),
       }
     ),
+  echoToSession: (
+    sessionId: string,
+    payload: {
+      role_name?: string;
+      caption?: string;
+      attachments?: Array<{
+        filename: string;
+        subfolder?: string;
+        type?: string;
+        name?: string;
+        media_type?: string;
+        mime?: string;
+        url?: string;
+      }>;
+      node_id?: string;
+      prompt_id?: string;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      session_id: string;
+      message: ChatMessage;
+      actor: ChatActor;
+      messages: ChatMessage[];
+      turns: ChatTurn[];
+      images: AttachmentMeta[];
+      assembled: AssembledOutput;
+    }>(`/sessions/${encodeURIComponent(sessionId)}/echo`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   runChatTurn: (
     sessionId: string,
     payload: {

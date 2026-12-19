@@ -95,6 +95,9 @@ export interface ComposeTabProps {
   onSwitchTab: (tab: StudioTabId) => void;
   onLifecycleUpdate?: (lifecycle: LifecycleStatus) => void;
   onMetaChanged?: () => void;
+  externalReloadTick?: number;
+  initialSessionId?: string;
+  onActiveSessionChange?: (sessionId: string) => void;
 }
 
 function readAssembledPrompt(a?: AssembledOutput | null): string {
@@ -154,6 +157,9 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   onSwitchTab,
   onLifecycleUpdate,
   onMetaChanged,
+  externalReloadTick,
+  initialSessionId,
+  onActiveSessionChange,
 }) => {
   const profiles = config?.llm?.profiles;
   const taggerRoles = config?.tagger?.roles;
@@ -172,7 +178,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     const pureFinal = Boolean(
       raw.snapshot_mode === "final_only" && !String(raw.session_id || "").trim() && raw.final_snapshot
     );
-    return pureFinal ? raw : { session_id: "default", snapshot_mode: "session", use_context: true, ...raw };
+    const defaultSid = (initialSessionId || "").trim() || "default";
+    return pureFinal ? raw : { session_id: defaultSid, snapshot_mode: "session", use_context: true, ...raw };
   });
 
   const [sessionsList, setSessionsList] = React.useState<ChatSession[]>([]);
@@ -224,9 +231,21 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const deletingPortCountRef = React.useRef<number>(0);
   const deferredReloadRef = React.useRef<string | null>(null);
 
+  const lastLoadedExternalTickRef = React.useRef<number>(0);
+
   React.useEffect(() => {
     setOutputUndoStack([]);
-  }, [activeSid]);
+    if (activeSid) onActiveSessionChange?.(activeSid);
+  }, [activeSid, onActiveSessionChange]);
+
+  React.useEffect(() => {
+    if (!externalReloadTick || externalReloadTick === lastLoadedExternalTickRef.current) return;
+    if (!active || !activeSid || isPureFinalMode) return;
+    if (sendingLockRef.current) return;
+    lastLoadedExternalTickRef.current = externalReloadTick;
+    void loadSession(activeSid);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalReloadTick, active, activeSid]);
 
   React.useEffect(() => {
     return () => {
@@ -389,10 +408,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           !String(rawCstate.session_id || "").trim() &&
           rawCstate.final_snapshot
       );
+      const defaultSid = (initialSessionId || "").trim() || "default";
       const nextCstate: ComposerStateData = pureFinal
         ? rawCstate
         : {
-            session_id: "default",
+            session_id: defaultSid,
             snapshot_mode: "session",
             use_context: true,
             ...rawCstate,

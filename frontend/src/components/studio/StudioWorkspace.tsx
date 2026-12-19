@@ -1,0 +1,997 @@
+import * as React from "react";
+import {
+  Activity,
+  BookOpen,
+  Cpu,
+  Eraser,
+  ExternalLink,
+  History,
+  Link2,
+  Loader2,
+  MessageSquare,
+  Play,
+  Puzzle,
+  Square,
+  X,
+} from "lucide-react";
+import {
+  showToast,
+  xcnApi,
+  type LifecycleStatus,
+  type LlmModelInfo,
+  type ProcessorSpecInfo,
+  type SkillItem,
+  type StatusResponse,
+  type TaggerModelInfo,
+  type XcnConfig,
+} from "@/lib/api";
+import {
+  cancelComfyQueueItems,
+  clearComfyPendingQueue,
+  connectComfyWebSocket,
+  deleteComfyHistoryItems,
+  fetchComfyHistory,
+  fetchComfyQueue,
+  inspectApiPrompt,
+  interruptComfyExecution,
+  submitComfyPrompt,
+  type ComfyApiPrompt,
+  type ComfyHistoryEntry,
+  type ComfyHistoryMediaItem,
+  type ComfyLiveProgress,
+  type ComfyLoadedWorkflow,
+  type ComfyQueueSnapshot,
+} from "@/lib/comfy-runtime";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type { StudioTabId } from "@/components/composer/PromptComposer";
+import { cn } from "@/lib/utils";
+import { AssetsTab, type AssetsTabProps } from "./AssetsTab";
+import { ComfyRuntimeTab } from "./ComfyRuntimeTab";
+import { ComposeTab, type PendingComposerInsert } from "./ComposeTab";
+import { ExtensionsTab, type ExtensionsTabProps } from "./ExtensionsTab";
+import { HistoryTab } from "./HistoryTab";
+import { RolesSettingsTab } from "./RolesSettingsTab";
+import type { NodeBinding } from "./StudioDialog";
+
+const COMFY_CLIENT_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? `xcn_ui_${crypto.randomUUID().slice(0, 12)}`
+    : `xcn_ui_${Date.now().toString(36)}`;
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+function writeBoolPref(key: string, val: boolean): void {
+  try {
+    window.localStorage.setItem(key, val ? "true" : "false");
+  } catch {
+    // ignore
+  }
+}
+
+export function formatVramLabel(lifecycle: LifecycleStatus | null): {
+  text: string;
+  title: string;
+  tone: "idle" | "warm" | "hot" | "running";
+} {
+  if (!lifecycle) return { text: "显存检测中", title: "正在检测显存状态", tone: "idle" };
+  const state = String(lifecycle.state || "idle");
+  const tier = String(
+    lifecycle.tier || (state === "running" ? "running" : state === "cached" ? "vram_hot" : "unloaded")
+  );
+  const vram = lifecycle.vram || {};
+  const ram = lifecycle.ram || {};
+  const warmList = Array.isArray(lifecycle.ram_warm_models) ? lifecycle.ram_warm_models : [];
+  const idleRem = typeof lifecycle.idle_remaining_sec === "number" ? lifecycle.idle_remaining_sec : null;
+
+  const vramPart =
+    vram.cuda_available && typeof vram.free_mb === "number" && typeof vram.total_mb === "number"
+      ? `显存 ${(vram.free_mb / 1024).toFixed(1)}/${(vram.total_mb / 1024).toFixed(1)} GB`
+      : "CPU 模式";
+  const ramPart =
+    typeof ram.available_mb === "number" && typeof ram.total_mb === "number" && ram.total_mb > 0
+      ? ` · 可用运存 ${(ram.available_mb / 1024).toFixed(1)}/${(ram.total_mb / 1024).toFixed(1)} GB`
+      : "";
+  const warmPart =
+    warmList.length > 0 ? ` · 运存已预热 ${warmList.map((m) => m.name).join(", ")}` : "";
+
+  if (tier === "running") {
+    return {
+      text: `${vramPart} · 推理中`,
+      title: `正在运行：${lifecycle.active_model || "本地模型"}${ramPart}${warmPart}`,
+      tone: "running",
+    };
+  }
+  if (tier === "vram_hot") {
+    const ttl = idleRem !== null ? ` (${idleRem}s)` : "";
+    return {
+      text: `显存热驻留${ttl} · ${vramPart}`,
+      title: `L2 显存热驻留：${lifecycle.active_model || "本地模型"}（连聊 0ms 免重载，出图或超时自动归还显存）${ramPart}${warmPart}`,
+      tone: "hot",
+    };
+  }
+  if (tier === "ram_warm") {
+    return {
+      text: `运存已预热 · ${vramPart}`,
+      title: `L1 运存已预热（0 MB 显存占用）${warmPart}${ramPart}`,
+      tone: "warm",
+    };
+  }
+  return {
+    text: vramPart,
+    title: `当前空闲，无显存占用${ramPart}`,
+    tone: "idle",
+  };
+}
+
+export type StudioRoute =
+  | { primary: "compose" | "runtime" | "history" | "roles" }
+  | { primary: "assets"; assetSub: NonNullable<AssetsTabProps["subTab"]> }
+  | { primary: "extensions"; extSub: NonNullable<ExtensionsTabProps["subTab"]> };
+
+const STUDIO_ROUTES = {
+  compose: { primary: "compose" },
+  runtime: { primary: "runtime" },
+  assets: { primary: "assets", assetSub: "presets" },
+  library: { primary: "assets", assetSub: "presets" },
+  wildcards: { primary: "assets", assetSub: "wildcards" },
+  random: { primary: "assets", assetSub: "wildcards" },
+  tags: { primary: "assets", assetSub: "tags" },
+  history: { primary: "history" },
+  extensions: { primary: "extensions", extSub: "rules" },
+  rules: { primary: "extensions", extSub: "rules" },
+  skills: { primary: "extensions", extSub: "skills" },
+  fn: { primary: "extensions", extSub: "fn" },
+  roles: { primary: "roles" },
+  models: { primary: "roles" },
+} satisfies Record<StudioTabId, StudioRoute>;
+
+export function resolveStudioRoute(tab: StudioTabId): StudioRoute {
+  return STUDIO_ROUTES[tab] ?? STUDIO_ROUTES.compose;
+}
+
+const TAB_TRIGGER_CLASS = "shrink-0 scroll-mx-3 gap-1.5";
+const SCROLL_PANEL_CLASS =
+  "mt-0 min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-4 [scrollbar-gutter:stable]";
+
+export interface StudioWorkspaceProps {
+  mode: "dialog" | "standalone";
+  isOpen: boolean;
+  openSeq: number;
+  binding: NodeBinding | null;
+  initialTab?: StudioTabId;
+  initialSessionId?: string;
+  portalContainer: HTMLElement | null;
+  onRequestClose?: () => void;
+}
+
+export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
+  mode,
+  isOpen,
+  openSeq,
+  binding,
+  initialTab = "compose",
+  initialSessionId,
+  portalContainer,
+  onRequestClose,
+}) => {
+  const tabListRef = React.useRef<HTMLDivElement | null>(null);
+  const [route, setRoute] = React.useState(() => resolveStudioRoute(initialTab));
+  const activeTab = route.primary;
+
+  const [statusData, setStatusData] = React.useState<StatusResponse | null>(null);
+  const [lifecycle, setLifecycle] = React.useState<LifecycleStatus | null>(null);
+  const [config, setConfig] = React.useState<XcnConfig | null>(null);
+  const [skills, setSkills] = React.useState<SkillItem[]>([]);
+  const [llmModels, setLlmModels] = React.useState<LlmModelInfo[]>([]);
+  const [taggerModels, setTaggerModels] = React.useState<TaggerModelInfo[]>([]);
+  const [processors, setProcessors] = React.useState<ProcessorSpecInfo[]>([]);
+  const [unloading, setUnloading] = React.useState(false);
+  const [pendingInsert, setPendingInsert] = React.useState<PendingComposerInsert | null>(null);
+
+  const [activeSessionId, setActiveSessionId] = React.useState<string>(() => {
+    const boundSid = binding?.getState().composer_state?.session_id;
+    return String(boundSid || initialSessionId || "default");
+  });
+  const activeSessionIdRef = React.useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const [externalReloadTick, setExternalReloadTick] = React.useState(0);
+
+  // ComfyUI loosely-coupled runtime state
+  const [wsConnected, setWsConnected] = React.useState(false);
+  const [runtimeAvailable, setRuntimeAvailable] = React.useState(true);
+  const [comfyQueue, setComfyQueue] = React.useState<ComfyQueueSnapshot>({ running: [], pending: [] });
+  const [queueRemaining, setQueueRemaining] = React.useState(0);
+  const [comfyProgress, setComfyProgress] = React.useState<ComfyLiveProgress | null>(null);
+  const [comfyHistory, setComfyHistory] = React.useState<ComfyHistoryEntry[]>([]);
+  const [comfyLoading, setComfyLoading] = React.useState(false);
+  const [comfySubmitting, setComfySubmitting] = React.useState(false);
+  const [loadedWorkflow, setLoadedWorkflow] = React.useState<ComfyLoadedWorkflow | null>(null);
+  const userClearedWorkflowRef = React.useRef(false);
+  const [bindSession, setBindSession] = React.useState(() => readBoolPref("xcn_bind_session", true));
+  const [randomizeSeed, setRandomizeSeed] = React.useState(() =>
+    readBoolPref("xcn_randomize_seed", true)
+  );
+
+  const insertSeqRef = React.useRef(1);
+  const refreshVersion = React.useRef(0);
+  const comfyRefreshTimerRef = React.useRef<number | null>(null);
+
+  const switchTab = React.useCallback((tab: StudioTabId) => {
+    setRoute(resolveStudioRoute(tab));
+  }, []);
+
+  React.useEffect(() => {
+    if (openSeq > 0) {
+      switchTab(initialTab);
+    }
+  }, [openSeq, initialTab, switchTab]);
+
+  const refreshMeta = React.useCallback(async () => {
+    const version = ++refreshVersion.current;
+    const [statusResult, configResult] = await Promise.allSettled([
+      xcnApi.status(),
+      xcnApi.getConfig(),
+    ]);
+    if (version !== refreshVersion.current) return;
+
+    if (statusResult.status === "fulfilled") {
+      setStatusData(statusResult.value);
+      setLifecycle(statusResult.value.lifecycle || null);
+    }
+    if (configResult.status === "fulfilled") {
+      const cfgRes = configResult.value;
+      setConfig(cfgRes.config || null);
+      setLlmModels(cfgRes.llm_models || []);
+      setTaggerModels(cfgRes.tagger_models || []);
+      setProcessors(cfgRes.processors || []);
+      if (Array.isArray(cfgRes.skills)) {
+        setSkills(cfgRes.skills);
+      } else {
+        const sk = await xcnApi.listSkills().catch(() => ({ ok: true, items: [] as SkillItem[] }));
+        if (version === refreshVersion.current) setSkills(sk.items || []);
+      }
+    }
+    const failure = configResult.status === "rejected" ? configResult : statusResult;
+    if (failure.status === "rejected" && version === refreshVersion.current) {
+      const error: unknown = failure.reason;
+      showToast(
+        `加载工作台状态失败 · ${error instanceof Error ? error.message : String(error)}`,
+        true
+      );
+    }
+  }, []);
+
+  const refreshComfyRuntime = React.useCallback(async (silent = false) => {
+    if (!silent) setComfyLoading(true);
+    try {
+      const [qRes, hRes] = await Promise.allSettled([fetchComfyQueue(), fetchComfyHistory(40)]);
+      let okAny = false;
+      if (qRes.status === "fulfilled") {
+        okAny = true;
+        setComfyQueue(qRes.value);
+        setQueueRemaining(qRes.value.running.length + qRes.value.pending.length);
+      }
+      if (hRes.status === "fulfilled") {
+        okAny = true;
+        const items = hRes.value;
+        setComfyHistory(items);
+        // Auto-select latest executable workflow (prefer XCN-aware workflow) if none loaded yet
+        setLoadedWorkflow((prev) => {
+          if (prev || userClearedWorkflowRef.current) return prev;
+          const preferred =
+            items.find((e) => e.apiPrompt && (e.xcnNodeIds.length > 0 || e.echoNodeIds.length > 0)) ||
+            items.find((e) => e.apiPrompt);
+          if (!preferred || !preferred.apiPrompt) return null;
+          return {
+            source: "history",
+            label: `历史 #${preferred.number || preferred.promptId.slice(0, 8)}`,
+            prompt: preferred.apiPrompt,
+            nodeCount: preferred.nodeCount,
+            xcnNodeIds: preferred.xcnNodeIds,
+            echoNodeIds: preferred.echoNodeIds,
+            loadedAt: Date.now(),
+            historyPromptId: preferred.promptId,
+          };
+        });
+      }
+      setRuntimeAvailable(okAny);
+    } finally {
+      if (!silent) setComfyLoading(false);
+    }
+  }, []);
+
+  const scheduleComfyRefresh = React.useCallback(
+    (delayMs = 250) => {
+      if (comfyRefreshTimerRef.current !== null) {
+        window.clearTimeout(comfyRefreshTimerRef.current);
+      }
+      comfyRefreshTimerRef.current = window.setTimeout(() => {
+        comfyRefreshTimerRef.current = null;
+        void refreshComfyRuntime(true);
+      }, delayMs);
+    },
+    [refreshComfyRuntime]
+  );
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    void refreshMeta();
+    void refreshComfyRuntime(false);
+  }, [isOpen, openSeq, refreshMeta, refreshComfyRuntime]);
+
+  // Live SSE listener for Echo / MCP / external session updates
+  React.useEffect(() => {
+    if (!isOpen || typeof EventSource === "undefined") return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(xcnApi.getEventsStreamUrl());
+      const onSessionUpdated = (raw: string) => {
+        try {
+          const data = JSON.parse(raw) as Record<string, unknown>;
+          const sid = String(data.session_id || "").trim();
+          if (!sid || sid === activeSessionIdRef.current) {
+            setExternalReloadTick((t) => t + 1);
+          }
+          if (data.reason === "echo") {
+            const actorName = String(
+              (data.actor as Record<string, unknown> | undefined)?.name || "工作流回流"
+            );
+            const cnt = Number(data.media_count || 0);
+            showToast(`「${actorName}」已回流${cnt > 0 ? ` ${cnt} 项产物` : "结果"}到会话`);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      es.addEventListener("xcn.session_updated", (ev) =>
+        onSessionUpdated((ev as MessageEvent).data)
+      );
+      es.addEventListener("session_updated", (ev) => onSessionUpdated((ev as MessageEvent).data));
+    } catch {
+      // ignore if SSE unavailable
+    }
+    return () => {
+      try {
+        es?.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, [isOpen]);
+
+  // Live ComfyUI WebSocket for queue / node progress / completion
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const disconnect = connectComfyWebSocket({
+      clientId: COMFY_CLIENT_ID,
+      onConnectionChange: (connected) => {
+        setWsConnected(connected);
+        if (connected) {
+          setRuntimeAvailable(true);
+          scheduleComfyRefresh(150);
+        }
+      },
+      onQueueRemaining: (remaining) => {
+        setQueueRemaining(remaining);
+        if (remaining === 0) setComfyProgress(null);
+        scheduleComfyRefresh(200);
+      },
+      onExecuting: ({ node, prompt_id }) => {
+        if (node === null) {
+          setComfyProgress(null);
+          scheduleComfyRefresh(250);
+        } else {
+          setComfyProgress((prev) => ({
+            promptId: prompt_id || prev?.promptId,
+            nodeId: node,
+            value: prev?.nodeId === node ? prev.value : undefined,
+            max: prev?.nodeId === node ? prev.max : undefined,
+          }));
+        }
+      },
+      onProgress: ({ value, max, prompt_id, node }) => {
+        setComfyProgress((prev) => ({
+          promptId: prompt_id || prev?.promptId,
+          nodeId: node || prev?.nodeId,
+          value,
+          max,
+        }));
+      },
+      onExecuted: () => {
+        scheduleComfyRefresh(300);
+      },
+      onExecutionError: ({ exception_message }) => {
+        setComfyProgress(null);
+        showToast(
+          `工作流执行失败${exception_message ? `：${exception_message}` : ""}`,
+          true
+        );
+        scheduleComfyRefresh(250);
+      },
+      onExecutionSuccess: () => {
+        setComfyProgress(null);
+        scheduleComfyRefresh(250);
+      },
+      onXcnSessionUpdated: (data) => {
+        const sid = String(data.session_id || "").trim();
+        if (!sid || sid === activeSessionIdRef.current) {
+          setExternalReloadTick((t) => t + 1);
+        }
+      },
+    });
+    return () => {
+      disconnect();
+      if (comfyRefreshTimerRef.current !== null) {
+        window.clearTimeout(comfyRefreshTimerRef.current);
+        comfyRefreshTimerRef.current = null;
+      }
+    };
+  }, [isOpen, scheduleComfyRefresh]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    tabListRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTab, isOpen]);
+
+  const handleUnloadVram = React.useCallback(async () => {
+    if (unloading) return;
+    setUnloading(true);
+    try {
+      const res = await xcnApi.unloadVram(true);
+      if (res.lifecycle) setLifecycle(res.lifecycle);
+      showToast("已释放本地模型与 ComfyUI 显存");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setUnloading(false);
+    }
+  }, [unloading]);
+
+  const handleInsertToComposer = React.useCallback(
+    (text: string, insertMode: "append" | "replace" = "append") => {
+      const seq = insertSeqRef.current++;
+      setPendingInsert({ seq, text, mode: insertMode });
+      switchTab("compose");
+      showToast("已插入到输入框");
+    },
+    [switchTab]
+  );
+
+  const handleConsumePendingInsert = React.useCallback((seq: number) => {
+    setPendingInsert((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  const handleBindSessionChange = React.useCallback((v: boolean) => {
+    setBindSession(v);
+    writeBoolPref("xcn_bind_session", v);
+  }, []);
+
+  const handleRandomizeSeedChange = React.useCallback((v: boolean) => {
+    setRandomizeSeed(v);
+    writeBoolPref("xcn_randomize_seed", v);
+  }, []);
+
+  const handleImportWorkflowFile = React.useCallback(async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const inspected = inspectApiPrompt(parsed);
+      if (!inspected.valid || !inspected.prompt) {
+        showToast(inspected.error || "无效的工作流 JSON 文件", true);
+        return;
+      }
+      userClearedWorkflowRef.current = false;
+      setLoadedWorkflow({
+        source: "file",
+        label: file.name,
+        prompt: inspected.prompt,
+        nodeCount: inspected.nodeCount,
+        xcnNodeIds: inspected.xcnNodeIds,
+        echoNodeIds: inspected.echoNodeIds,
+        loadedAt: Date.now(),
+      });
+      showToast(`已加载 API 工作流：${file.name}（${inspected.nodeCount} 节点）`);
+    } catch (err) {
+      showToast(`解析工作流失败：${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  }, []);
+
+  const handleClearLoadedWorkflow = React.useCallback(() => {
+    userClearedWorkflowRef.current = true;
+    setLoadedWorkflow(null);
+  }, []);
+
+  const handleSelectHistoryAsWorkflow = React.useCallback((entry: ComfyHistoryEntry) => {
+    if (!entry.apiPrompt) {
+      showToast("该历史记录不含可执行 API 图数据", true);
+      return;
+    }
+    userClearedWorkflowRef.current = false;
+    setLoadedWorkflow({
+      source: "history",
+      label: `历史 #${entry.number || entry.promptId.slice(0, 8)}`,
+      prompt: entry.apiPrompt,
+      nodeCount: entry.nodeCount,
+      xcnNodeIds: entry.xcnNodeIds,
+      echoNodeIds: entry.echoNodeIds,
+      loadedAt: Date.now(),
+      historyPromptId: entry.promptId,
+    });
+    showToast(`已设为运行模板：历史 #${entry.number || entry.promptId.slice(0, 8)}`);
+  }, []);
+
+  const handleRunWorkflow = React.useCallback(
+    async (promptOverride?: ComfyApiPrompt, labelOverride?: string) => {
+      const targetPrompt = promptOverride || loadedWorkflow?.prompt;
+      if (!targetPrompt) {
+        switchTab("runtime");
+        showToast("请先导入 API 工作流或从运行历史中选择一个模板", true);
+        return;
+      }
+      if (comfySubmitting) return;
+      setComfySubmitting(true);
+      try {
+        const res = await submitComfyPrompt(targetPrompt, {
+          clientId: COMFY_CLIENT_ID,
+          sessionId: activeSessionIdRef.current || "default",
+          bindSession,
+          randomizeSeed,
+        });
+        showToast(
+          `已提交运行${labelOverride ? `（${labelOverride}）` : ""} · #${res.number ?? res.prompt_id.slice(0, 8)}`
+        );
+        scheduleComfyRefresh(200);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        setComfySubmitting(false);
+      }
+    },
+    [loadedWorkflow, comfySubmitting, bindSession, randomizeSeed, switchTab, scheduleComfyRefresh]
+  );
+
+  const handleInterrupt = React.useCallback(async () => {
+    try {
+      await interruptComfyExecution();
+      showToast("已发送中断信号给 ComfyUI");
+      scheduleComfyRefresh(250);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [scheduleComfyRefresh]);
+
+  const handleCancelPending = React.useCallback(
+    async (promptId: string) => {
+      try {
+        await cancelComfyQueueItems([promptId]);
+        showToast("已取消排队任务");
+        scheduleComfyRefresh(150);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [scheduleComfyRefresh]
+  );
+
+  const handleClearPending = React.useCallback(async () => {
+    try {
+      await clearComfyPendingQueue();
+      showToast("已清空待执行队列");
+      scheduleComfyRefresh(150);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [scheduleComfyRefresh]);
+
+  const handleDeleteHistoryItem = React.useCallback(
+    async (promptId: string) => {
+      try {
+        await deleteComfyHistoryItems([promptId]);
+        setComfyHistory((prev) => prev.filter((item) => item.promptId !== promptId));
+        showToast("已删除该历史记录");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    []
+  );
+
+  const handleEchoHistoryToSession = React.useCallback(
+    async (entry: ComfyHistoryEntry, singleItem?: ComfyHistoryMediaItem) => {
+      const items = singleItem ? [singleItem] : entry.mediaItems;
+      if (!items.length) {
+        showToast("该历史记录没有可回流的图片或视频", true);
+        return;
+      }
+      const targetSid = activeSessionIdRef.current || "default";
+      try {
+        await xcnApi.echoToSession(targetSid, {
+          role_name: `历史回流 #${entry.number || entry.promptId.slice(0, 6)}`,
+          prompt_id: entry.promptId,
+          attachments: items.map((it) => ({
+            filename: it.filename,
+            subfolder: it.subfolder,
+            type: it.type,
+            name: it.filename,
+            media_type: it.media_type,
+            url: it.url,
+          })),
+        });
+        setExternalReloadTick((t) => t + 1);
+        showToast(`已将 ${items.length} 项产物作为 ECHO 角色回流到当前会话`);
+        switchTab("compose");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [switchTab]
+  );
+
+  const vramMeta = formatVramLabel(lifecycle);
+  const promptsCount = Number(statusData?.db?.prompts ?? 0);
+  const historyCount = Number(statusData?.db?.history ?? 0);
+  const totalTags = Number(statusData?.tags?.total_tags ?? 0);
+  const tagsBadge = totalTags > 1000 ? `${Math.round(totalTags / 1000)}k` : String(totalTags);
+  const wildcardsCount = Number(statusData?.wildcards_count ?? 0);
+  const assetsCount = promptsCount + wildcardsCount + totalTags;
+  const assetsBadge =
+    assetsCount >= 10000 ? `${Math.round(assetsCount / 1000)}k` : assetsCount.toLocaleString();
+
+  const isComfyRunning =
+    comfyQueue.running.length > 0 || queueRemaining > 0 || Boolean(comfyProgress?.nodeId);
+  const progressPct =
+    comfyProgress && comfyProgress.max && comfyProgress.max > 0
+      ? Math.min(100, Math.max(0, Math.round(((comfyProgress.value || 0) / comfyProgress.max) * 100)))
+      : null;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+      {/* Studio Header */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-4 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <div className="flex flex-col">
+            <div className="flex items-center gap-2">
+              <h1
+                id="xcn-studio-title"
+                className="text-sm font-semibold tracking-tight text-foreground"
+              >
+                提示词工作台
+              </h1>
+              {binding ? (
+                <Badge variant="secondary" className="gap-1 text-[10.5px]">
+                  <Link2 className="h-3 w-3" />
+                  {binding.nodeId !== undefined ? `节点 #${binding.nodeId}` : "已绑定"}
+                </Badge>
+              ) : (
+                <Badge variant="secondary" className="text-[10.5px]">
+                  {mode === "standalone" ? "独立 WebUI" : "独立模式"}
+                </Badge>
+              )}
+              {mode === "standalone" && (
+                <span
+                  title={wsConnected ? "已连接 ComfyUI 实时通道" : "ComfyUI WebSocket 未连接"}
+                  className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+                >
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full",
+                      wsConnected ? "bg-success" : "bg-muted-foreground/60"
+                    )}
+                  />
+                  {wsConnected ? "ComfyUI 已连接" : "ComfyUI 离线"}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] text-muted-foreground">
+              XCN Every Prompt · 对话编排 · Echo 回流 · 三级显存调度
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Compact ComfyUI Run / Progress / Interrupt Controls */}
+          {runtimeAvailable && (mode === "standalone" || isComfyRunning || loadedWorkflow) && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-border bg-background px-2 py-1">
+              {isComfyRunning ? (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-primary tabular-nums">
+                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
+                  <span>
+                    {progressPct !== null
+                      ? `${comfyProgress?.value}/${comfyProgress?.max} (${progressPct}%)`
+                      : comfyProgress?.nodeId
+                      ? `节点 #${comfyProgress.nodeId}`
+                      : `队列 ${Math.max(1, queueRemaining)}`}
+                  </span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => switchTab("runtime")}
+                  title={loadedWorkflow ? `当前运行模板：${loadedWorkflow.label}` : "选择或导入 ComfyUI 工作流"}
+                  className="max-w-[140px] truncate text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  {loadedWorkflow ? loadedWorkflow.label : "选择工作流"}
+                </button>
+              )}
+
+              <Button
+                size="xs"
+                variant="default"
+                disabled={comfySubmitting || !loadedWorkflow}
+                onClick={() => void handleRunWorkflow()}
+                title={
+                  loadedWorkflow
+                    ? `运行工作流：${loadedWorkflow.label}`
+                    : "请先在「运行历史」导入 API JSON 或选择历史模板"
+                }
+                className="h-6 px-2 text-[11px]"
+              >
+                {comfySubmitting ? (
+                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" />
+                ) : (
+                  <Play className="h-3 w-3" />
+                )}
+                运行
+              </Button>
+
+              {isComfyRunning && (
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  onClick={() => void handleInterrupt()}
+                  title="中断当前 ComfyUI 执行"
+                  className="h-6 px-2 text-[11px]"
+                >
+                  <Square className="h-2.5 w-2.5" />
+                  中断
+                </Button>
+              )}
+            </div>
+          )}
+
+          <div
+            data-state={lifecycle?.state || "idle"}
+            title={vramMeta.title}
+            className="inline-flex items-center gap-1.5 px-1.5 text-xs text-muted-foreground tabular-nums"
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full",
+                vramMeta.tone === "running"
+                  ? "bg-warning"
+                  : vramMeta.tone === "hot"
+                  ? "bg-info"
+                  : vramMeta.tone === "warm"
+                  ? "bg-primary"
+                  : "bg-success"
+              )}
+              aria-hidden="true"
+            />
+            <span>{vramMeta.text}</span>
+          </div>
+
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={unloading}
+            onClick={() => void handleUnloadVram()}
+            title="释放本插件与 ComfyUI 占用的显存"
+          >
+            <Eraser className="h-3.5 w-3.5 text-muted-foreground" />
+            {unloading ? "释放中..." : "释放显存"}
+          </Button>
+
+          {mode === "dialog" && (
+            <Button size="sm" variant="outline" asChild title="在新标签页以独立 WebUI 模式打开 (/xcn)">
+              <a
+                href={
+                  activeSessionId && activeSessionId !== "default"
+                    ? `/xcn?session=${encodeURIComponent(activeSessionId)}`
+                    : "/xcn"
+                }
+                target="_blank"
+                rel="noreferrer"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
+                独立页
+              </a>
+            </Button>
+          )}
+
+          {mode === "dialog" && onRequestClose && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={onRequestClose}
+              aria-label="关闭工作台"
+            >
+              <X className="h-3.5 w-3.5" />
+              关闭
+            </Button>
+          )}
+        </div>
+      </header>
+
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => switchTab(value as StudioRoute["primary"])}
+        activationMode="manual"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
+        <div className="shrink-0 overflow-x-auto border-b border-border bg-background px-4 py-2">
+          <TabsList ref={tabListRef} aria-label="提示词工作台" className="w-max">
+            <TabsTrigger value="compose" className={TAB_TRIGGER_CLASS}>
+              <MessageSquare className="size-3.5" aria-hidden="true" />
+              会话编排
+            </TabsTrigger>
+            <TabsTrigger value="runtime" className={TAB_TRIGGER_CLASS}>
+              <Activity className="size-3.5" aria-hidden="true" />
+              运行历史
+              {(isComfyRunning || comfyHistory.length > 0) && (
+                <Badge
+                  variant={isComfyRunning ? "default" : "pill"}
+                  className="px-1.5 py-0 text-[10px] tabular-nums"
+                >
+                  {isComfyRunning ? `运行 ${Math.max(1, queueRemaining)}` : comfyHistory.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="assets" className={TAB_TRIGGER_CLASS}>
+              <BookOpen className="size-3.5" aria-hidden="true" />
+              词库词典
+              <Badge variant="pill" className="px-1.5 py-0 text-[10px]">
+                {assetsBadge}
+              </Badge>
+            </TabsTrigger>
+            <TabsTrigger value="history" className={TAB_TRIGGER_CLASS}>
+              <History className="size-3.5" aria-hidden="true" />
+              历史存档
+              <Badge variant="pill" className="px-1.5 py-0 text-[10px]">
+                {historyCount.toLocaleString()}
+              </Badge>
+            </TabsTrigger>
+            <TabsTrigger value="extensions" className={TAB_TRIGGER_CLASS}>
+              <Puzzle className="size-3.5" aria-hidden="true" />
+              规则工具
+            </TabsTrigger>
+            <TabsTrigger value="roles" className={TAB_TRIGGER_CLASS}>
+              <Cpu className="size-3.5" aria-hidden="true" />
+              角色设置
+            </TabsTrigger>
+          </TabsList>
+        </div>
+
+        <TabsContent
+          value="compose"
+          forceMount
+          hidden={activeTab !== "compose"}
+          className={cn(
+            "mt-0 min-h-0 flex-1 flex-col overflow-hidden p-4",
+            activeTab === "compose" && "flex"
+          )}
+        >
+          <ComposeTab
+            active={isOpen && activeTab === "compose"}
+            portalContainer={portalContainer}
+            binding={binding}
+            openTick={openSeq}
+            config={config}
+            skills={skills}
+            llmModels={llmModels}
+            taggerModels={taggerModels}
+            processors={processors}
+            tagCount={totalTags}
+            pendingInsert={pendingInsert}
+            onConsumePendingInsert={handleConsumePendingInsert}
+            onSwitchTab={switchTab}
+            onLifecycleUpdate={setLifecycle}
+            onMetaChanged={() => void refreshMeta()}
+            externalReloadTick={externalReloadTick}
+            initialSessionId={initialSessionId}
+            onActiveSessionChange={setActiveSessionId}
+          />
+        </TabsContent>
+
+        <TabsContent value="runtime" forceMount hidden={activeTab !== "runtime"} className={SCROLL_PANEL_CLASS}>
+          <ComfyRuntimeTab
+            active={isOpen && activeTab === "runtime"}
+            activeSessionId={activeSessionId}
+            wsConnected={wsConnected}
+            runtimeAvailable={runtimeAvailable}
+            queue={comfyQueue}
+            queueRemaining={queueRemaining}
+            progress={comfyProgress}
+            loadedWorkflow={loadedWorkflow}
+            history={comfyHistory}
+            loading={comfyLoading}
+            submitting={comfySubmitting}
+            bindSession={bindSession}
+            randomizeSeed={randomizeSeed}
+            onBindSessionChange={handleBindSessionChange}
+            onRandomizeSeedChange={handleRandomizeSeedChange}
+            onImportWorkflowFile={handleImportWorkflowFile}
+            onClearLoadedWorkflow={handleClearLoadedWorkflow}
+            onRunWorkflow={handleRunWorkflow}
+            onInterrupt={handleInterrupt}
+            onCancelPending={handleCancelPending}
+            onClearPending={handleClearPending}
+            onRefreshAll={() => refreshComfyRuntime(false)}
+            onSelectHistoryAsWorkflow={handleSelectHistoryAsWorkflow}
+            onEchoHistoryToSession={handleEchoHistoryToSession}
+            onDeleteHistoryItem={handleDeleteHistoryItem}
+          />
+        </TabsContent>
+
+        <TabsContent value="assets" forceMount hidden={activeTab !== "assets"} className={SCROLL_PANEL_CLASS}>
+          <AssetsTab
+            active={isOpen && activeTab === "assets"}
+            subTab={route.primary === "assets" ? route.assetSub : "presets"}
+            onSubTabChange={(assetSub) => setRoute({ primary: "assets", assetSub })}
+            portalContainer={portalContainer}
+            config={config}
+            counts={{ prompts: promptsCount, wildcards: wildcardsCount, tagsLabel: tagsBadge }}
+            onConfigSaved={refreshMeta}
+            onInsertToComposer={handleInsertToComposer}
+            onImportComplete={() => void refreshMeta()}
+          />
+        </TabsContent>
+
+        <TabsContent value="history" forceMount hidden={activeTab !== "history"} className={SCROLL_PANEL_CLASS}>
+          <HistoryTab
+            active={isOpen && activeTab === "history"}
+            portalContainer={portalContainer}
+            onInsertToComposer={handleInsertToComposer}
+          />
+        </TabsContent>
+
+        <TabsContent
+          value="extensions"
+          forceMount
+          hidden={activeTab !== "extensions"}
+          className={SCROLL_PANEL_CLASS}
+        >
+          <ExtensionsTab
+            active={isOpen && activeTab === "extensions"}
+            subTab={route.primary === "extensions" ? route.extSub : "rules"}
+            onSubTabChange={(extSub) => setRoute({ primary: "extensions", extSub })}
+            portalContainer={portalContainer}
+            config={config}
+            onConfigSaved={refreshMeta}
+          />
+        </TabsContent>
+
+        <TabsContent
+          value="roles"
+          forceMount
+          hidden={activeTab !== "roles"}
+          className={cn(
+            "mt-0 min-h-0 flex-1 flex-col overflow-hidden",
+            activeTab === "roles" && "flex"
+          )}
+        >
+          <RolesSettingsTab
+            active={isOpen && activeTab === "roles"}
+            portalContainer={portalContainer}
+            config={config}
+            onConfigSaved={refreshMeta}
+            onLifecycleUpdate={setLifecycle}
+            hideSkillsSubTab={true}
+          />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+};

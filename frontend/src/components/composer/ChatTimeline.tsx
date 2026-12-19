@@ -8,6 +8,8 @@ import {
   ChevronRight,
   Copy,
   CornerUpLeft,
+  ExternalLink,
+  Film,
   ImagePlus,
   Loader2,
   Lock,
@@ -147,9 +149,25 @@ function hasDynamicRenderSyntax(rawText?: string | null): boolean {
   );
 }
 
+function isEchoMessage(msg: ChatMessage): boolean {
+  return (
+    msg.actor?.origin === "echo" ||
+    String(msg.actor?.protocol || "").toUpperCase() === "ECHO"
+  );
+}
+
+function isVideoAttachment(att: AttachmentMeta): boolean {
+  if (String(att.media_type || "").toLowerCase() === "video") return true;
+  if (String(att.mime || "").toLowerCase().startsWith("video/")) return true;
+  return /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(String(att.filename || att.name || ""));
+}
+
 function isMessageFixedLocked(msg: ChatMessage): { fixed: boolean; reason: string } {
   const meta = msg.meta || {};
   const actor = msg.actor || ({} as ChatMessage["actor"]);
+  if (isEchoMessage(msg)) {
+    return { fixed: true, reason: "工作流回流结果固定保留，不参与提示词重算" };
+  }
   if (actor.origin === "mcp" || actor.protocol === "MCP" || meta.replayable === false) {
     return { fixed: true, reason: "外部 MCP 或固定消息不可重算" };
   }
@@ -162,6 +180,7 @@ function isMessageFixedLocked(msg: ChatMessage): { fixed: boolean; reason: strin
 function resolveActorDotClass(msg: ChatMessage): string {
   const proto = String(msg.actor?.protocol || "").toUpperCase();
   const eng = String(msg.meta?.engine || msg.actor?.id || "");
+  if (proto === "ECHO" || msg.actor?.origin === "echo") return "bg-primary";
   if (proto === "FN" || eng.startsWith("fn:")) return "bg-success";
   if (proto === "TORCH" || eng.startsWith("tagger")) return "bg-warning";
   if (proto === "MCP" || msg.actor?.origin === "mcp") return "bg-info";
@@ -198,6 +217,16 @@ function formatMetaSummary(msg: ChatMessage): string {
   const meta = msg.meta || {};
   if (meta.streaming) return "";
   const parts: string[] = [];
+  if (isEchoMessage(msg)) {
+    const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+    const vids = atts.filter(isVideoAttachment).length;
+    const imgs = atts.length - vids;
+    if (imgs > 0) parts.push(`${imgs} 张图片`);
+    if (vids > 0) parts.push(`${vids} 个视频`);
+    const t = formatMsgTime(msg.created_at);
+    if (t) parts.push(t);
+    return parts.join(" · ");
+  }
   if (meta.elapsed_ms !== undefined && meta.elapsed_ms !== null) {
     parts.push(`${meta.elapsed_ms}ms`);
   }
@@ -462,7 +491,10 @@ const StepConfigPopover: React.FC<{
   }, [open, msg, priorMessages, defaultFallbackPolicy]);
 
   const imageProducingPrior = React.useMemo(
-    () => priorMessages.filter((m) => Array.isArray(m.attachments) && m.attachments.length > 0),
+    () =>
+      priorMessages.filter(
+        (m) => Array.isArray(m.attachments) && m.attachments.some((a) => !isVideoAttachment(a))
+      ),
     [priorMessages]
   );
 
@@ -986,6 +1018,8 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
     ? ctx.pinnedMessageIdsInTarget.has(Number(msg.id))
     : msg.pinned_order !== null && msg.pinned_order !== undefined;
 
+  const isEcho = isEchoMessage(msg);
+  const hasText = Boolean(String(msg.text || "").trim());
   const actorDot = resolveActorDotClass(msg);
   const speaker = formatSpeakerParts(msg);
   const metaSummary = formatMetaSummary(msg);
@@ -1127,7 +1161,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
             )}
           </div>
 
-          {!isStreaming && (
+          {!isStreaming && !isEcho && (
           <div className="flex flex-wrap items-center gap-1">
             <StepLockButton
               msg={msg}
@@ -1162,8 +1196,153 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
           )}
         </div>
 
-        {/* Output Images produced by this agent step */}
-        {attachments.length > 0 && (
+        {/* Output Media produced by Echo role or regular agent step */}
+        {attachments.length > 0 && isEcho && (
+          <div
+            className={cn(
+              "mb-1.5 grid gap-2",
+              attachments.length === 1
+                ? "grid-cols-1"
+                : ctx.compact
+                ? "grid-cols-2"
+                : "grid-cols-2 sm:grid-cols-3"
+            )}
+          >
+            {attachments.map((att, idx) => {
+              const isVid = isVideoAttachment(att);
+              const mediaUrl =
+                att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`;
+              const isLocalAttachment = mediaUrl.startsWith("/xcn_every_prompt/attachments/");
+              if (isVid) {
+                return (
+                  <div
+                    key={`echo_vid_${att.filename}_${idx}`}
+                    className="col-span-full overflow-hidden rounded-lg border border-border bg-background"
+                  >
+                    <video
+                      src={mediaUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className={cn(
+                        "w-full bg-black object-contain",
+                        ctx.compact ? "max-h-48" : "max-h-80"
+                      )}
+                    />
+                    <div className="flex items-center justify-between gap-2 border-t border-border/70 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                        <Film className="h-3 w-3 shrink-0 text-primary" />
+                        <span className="truncate text-foreground/90">{att.name || att.filename}</span>
+                        {typeof att.size_kb === "number" && att.size_kb > 0 && (
+                          <span className="shrink-0 font-mono text-[10px]">
+                            {att.size_kb >= 1024
+                              ? `${(att.size_kb / 1024).toFixed(1)} MB`
+                              : `${Math.round(att.size_kb)} KB`}
+                          </span>
+                        )}
+                      </span>
+                      <a
+                        href={mediaUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-foreground/85 hover:bg-accent"
+                        title="在新标签页打开视频"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        打开
+                      </a>
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={`echo_img_${att.filename}_${idx}`}
+                  className={cn(
+                    "group relative overflow-hidden rounded-lg border border-border bg-background",
+                    attachments.length === 1 && (ctx.compact ? "max-w-[240px]" : "max-w-[380px]")
+                  )}
+                >
+                  <a
+                    href={mediaUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="点击查看原图"
+                    style={
+                      attachments.length === 1 && att.width && att.height
+                        ? { aspectRatio: `${att.width} / ${att.height}` }
+                        : undefined
+                    }
+                    className={cn(
+                      "flex w-full items-center justify-center overflow-hidden bg-black/30",
+                      attachments.length === 1
+                        ? ctx.compact
+                          ? "max-h-56 min-h-[120px]"
+                          : "max-h-80 min-h-[160px]"
+                        : ctx.compact
+                        ? "h-32"
+                        : "h-44"
+                    )}
+                  >
+                    <img
+                      src={mediaUrl}
+                      alt={att.name || "echo output"}
+                      className={cn(
+                        "h-full w-full",
+                        attachments.length === 1 ? "object-contain" : "object-cover"
+                      )}
+                    />
+                  </a>
+                  <div className="flex items-center justify-between gap-1 border-t border-border/70 bg-card/90 px-2 py-1 text-[10.5px]">
+                    <span className="min-w-0 truncate text-muted-foreground" title={att.name || att.filename}>
+                      {att.width && att.height ? `${att.width}×${att.height}` : att.name || att.filename}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {ctx.onReuseImage && isLocalAttachment && !att.missing && (
+                        <button
+                          type="button"
+                          title="带入下方输入附件区（继续识图/改图）"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            ctx.onReuseImage?.(att);
+                          }}
+                          className="inline-flex h-5 items-center gap-0.5 rounded bg-secondary px-1.5 text-[10px] text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
+                        >
+                          <CornerUpLeft className="h-2.5 w-2.5" />
+                          参考
+                        </button>
+                      )}
+                      {ctx.onExportImageOutput && isLocalAttachment && !att.missing && (
+                        <button
+                          type="button"
+                          title="导出为图片输出端口"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void ctx.onExportImageOutput?.(att, { turnSeq: msg.seq, role: "response" });
+                          }}
+                          className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
+                        >
+                          <ImagePlus className="h-3 w-3" />
+                        </button>
+                      )}
+                      <a
+                        href={mediaUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="新标签页打开原图"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-accent"
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {attachments.length > 0 && !isEcho && (
           <div className="mb-1.5 flex flex-wrap gap-1.5">
             {attachments.map((att, idx) => (
               <div
@@ -1295,7 +1474,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               </Button>
             </div>
           </div>
-        ) : (
+        ) : isEcho && !hasText ? null : (
           <div
             data-xcn-selectable="true"
             data-message-id={msg.id}
@@ -1336,24 +1515,26 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
         {!isError && !isStreaming && (
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex flex-wrap items-center gap-1">
-              <Button
-                size="xs"
-                variant={isPinned ? "secondary" : "outline"}
-                aria-pressed={isPinned}
-                disabled={isBusy}
-                onClick={() => void handleTogglePin()}
-                title={
-                  isPinned
-                    ? `从端口「${ctx.targetStringOutputName}」移出`
-                    : `加入当前文本端口「${ctx.targetStringOutputName}」`
-                }
-                className="h-6 px-2 text-[10.5px]"
-              >
-                <Pin className={cn("h-2.5 w-2.5", isPinned ? "text-primary" : "text-muted-foreground")} />
-                {isPinned ? `已在 ${ctx.targetStringOutputName}` : `拼入 ${ctx.targetStringOutputName}`}
-              </Button>
+              {(!isEcho || hasText) && (
+                <Button
+                  size="xs"
+                  variant={isPinned ? "secondary" : "outline"}
+                  aria-pressed={isPinned}
+                  disabled={isBusy}
+                  onClick={() => void handleTogglePin()}
+                  title={
+                    isPinned
+                      ? `从端口「${ctx.targetStringOutputName}」移出`
+                      : `加入当前文本端口「${ctx.targetStringOutputName}」`
+                  }
+                  className="h-6 px-2 text-[10.5px]"
+                >
+                  <Pin className={cn("h-2.5 w-2.5", isPinned ? "text-primary" : "text-muted-foreground")} />
+                  {isPinned ? `已在 ${ctx.targetStringOutputName}` : `拼入 ${ctx.targetStringOutputName}`}
+                </Button>
+              )}
 
-              {ctx.onCreateOutputFromMessage && (
+              {!isEcho && ctx.onCreateOutputFromMessage && (
                 <Button
                   size="xs"
                   variant="outline"
@@ -1381,62 +1562,70 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 </Button>
               )}
 
-              <Button
-                size="xs"
-                variant={msg.starred ? "secondary" : "outline"}
-                aria-pressed={Boolean(msg.starred)}
-                disabled={isBusy}
-                onClick={() => void handleStar()}
-                title="收藏到提示词库"
-                className="h-6 px-2 text-[10.5px]"
-              >
-                <Star
-                  className={cn(
-                    "h-2.5 w-2.5",
-                    msg.starred ? "fill-warning text-warning" : "text-muted-foreground"
-                  )}
-                />
-                {msg.starred ? "已收藏" : "收藏"}
-              </Button>
+              {!isEcho && (
+                <Button
+                  size="xs"
+                  variant={msg.starred ? "secondary" : "outline"}
+                  aria-pressed={Boolean(msg.starred)}
+                  disabled={isBusy}
+                  onClick={() => void handleStar()}
+                  title="收藏到提示词库"
+                  className="h-6 px-2 text-[10.5px]"
+                >
+                  <Star
+                    className={cn(
+                      "h-2.5 w-2.5",
+                      msg.starred ? "fill-warning text-warning" : "text-muted-foreground"
+                    )}
+                  />
+                  {msg.starred ? "已收藏" : "收藏"}
+                </Button>
+              )}
 
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => ctx.onQuoteMessage(msg)}
-                title={`在输入框中引用 #${msg.seq}`}
-                className="h-6 px-2 text-[10.5px]"
-              >
-                <MessageSquareQuote className="h-2.5 w-2.5 text-muted-foreground" />
-                引用
-              </Button>
+              {(!isEcho || hasText) && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => ctx.onQuoteMessage(msg)}
+                  title={`在输入框中引用 #${msg.seq}`}
+                  className="h-6 px-2 text-[10.5px]"
+                >
+                  <MessageSquareQuote className="h-2.5 w-2.5 text-muted-foreground" />
+                  引用
+                </Button>
+              )}
             </div>
 
             <div className="flex items-center gap-0.5">
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => {
-                  if (isEditing) {
-                    ctx.setEditingMessageId(null);
-                  } else {
-                    ctx.setEditDraft(msg.text || "");
-                    ctx.setEditingMessageId(msg.id);
-                  }
-                }}
-                title="编辑此条内容（编辑后将变为不可重算）"
-                className="h-6 w-6 p-0"
-              >
-                <Pencil className="h-3 w-3" />
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={handleCopy}
-                title="复制内容"
-                className="h-6 w-6 p-0"
-              >
-                <Copy className="h-3 w-3" />
-              </Button>
+              {!isEcho && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    if (isEditing) {
+                      ctx.setEditingMessageId(null);
+                    } else {
+                      ctx.setEditDraft(msg.text || "");
+                      ctx.setEditingMessageId(msg.id);
+                    }
+                  }}
+                  title="编辑此条内容（编辑后将变为不可重算）"
+                  className="h-6 w-6 p-0"
+                >
+                  <Pencil className="h-3 w-3" />
+                </Button>
+              )}
+              {(!isEcho || hasText) && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={handleCopy}
+                  title="复制内容"
+                  className="h-6 w-6 p-0"
+                >
+                  <Copy className="h-3 w-3" />
+                </Button>
+              )}
               <Button
                 size="xs"
                 variant="ghost"

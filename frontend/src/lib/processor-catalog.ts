@@ -19,7 +19,7 @@ export interface ProcessorCap {
 
 export type ProcessorKind = "llm" | "tagger" | "template" | "fn";
 
-export type BadgeProtocol = "LOCAL" | "GGUF" | "TORCH" | "API" | "FN" | "ACP" | "MCP";
+export type BadgeProtocol = "LOCAL" | "GGUF" | "TORCH" | "API" | "FN" | "ACP" | "MCP" | "ECHO";
 export type ContextPolicy = "multi_turn" | "single_turn" | "optional";
 export type ImageCardinality = "merge_all" | "take_first" | "take_last" | "strict_one";
 export type InvocationMode = "active" | "passive";

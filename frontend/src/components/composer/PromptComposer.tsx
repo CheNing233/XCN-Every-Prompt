@@ -46,6 +46,7 @@ import { ModelPickerPopover } from "./ModelPickerPopover";
 
 export type StudioTabId =
   | "compose"
+  | "runtime"
   | "assets"
   | "library"
   | "wildcards"
