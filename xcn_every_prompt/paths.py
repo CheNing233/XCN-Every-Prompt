@@ -57,6 +57,7 @@ CONFIG_FILE = RUNTIME_DIR / "config.json"
 DB_DIR = RUNTIME_DIR / "db"
 DB_PATH = DB_DIR / "every_prompt.db"
 ATTACHMENTS_DIR = RUNTIME_DIR / "attachments"
+TMP_SESSIONS_DIR = RUNTIME_DIR / "tmp_sessions"
 CACHE_DIR = RUNTIME_DIR / "cache"
 TAG_INDEX_DB_PATH = CACHE_DIR / "tag_index.db"
 WILDCARD_INDEX_DIR = CACHE_DIR / "wildcard_idx"
@@ -141,6 +142,10 @@ class PluginLayout:
         return self.runtime_dir / "attachments"
 
     @property
+    def tmp_sessions_dir(self) -> Path:
+        return self.runtime_dir / "tmp_sessions"
+
+    @property
     def cache_dir(self) -> Path:
         return self.runtime_dir / "cache"
 
@@ -172,9 +177,21 @@ class PluginLayout:
             self.runtime_dir,
             self.db_dir,
             self.attachments_dir,
+            self.tmp_sessions_dir,
             self.cache_dir,
             self.wildcard_index_dir,
         ]
+
+    def reset_tmp_sessions_dir(self) -> Path:
+        """Clear and recreate ephemeral attachment directory for in-memory temporary projects."""
+        tmp_dir = self.tmp_sessions_dir
+        try:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        return tmp_dir
 
     def ensure_directories(self) -> None:
         """Create every configurable resource directory and runtime directory idempotently."""
@@ -203,6 +220,7 @@ class PluginLayout:
                 "db_dir": str(self.db_dir),
                 "db_file": str(self.db_path),
                 "attachments": str(self.attachments_dir),
+                "tmp_sessions": str(self.tmp_sessions_dir),
                 "cache": str(self.cache_dir),
                 "tag_index_db": str(self.tag_index_db_path),
                 "wildcard_index": str(self.wildcard_index_dir),

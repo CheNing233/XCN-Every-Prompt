@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .database import PromptDatabase
+from .database import PromptDatabase, TEMP_SESSION_PREFIX, is_temp_project_id
 from .pipeline import AttachmentStore, PromptPipeline
 
 HANDOFF_FORMAT = "xcn-every-prompt-session"
@@ -795,9 +795,10 @@ def _populate_session_from_snapshot(
     portable_outputs: Optional[List[Dict[str, Any]]] = None,
     attachment_remap: Optional[Dict[str, Dict[str, Any]]] = None,
     is_new_session: bool = False,
+    project_id: str = "",
 ) -> Tuple[Dict[str, Any], int]:
     """Create or populate `target_session_id` from QAAAAAA `messages` (or fallback `turns`) and remap ports."""
-    db.ensure_session(target_session_id, title=title)
+    db.ensure_session(target_session_id, title=title, project_id=project_id)
     remap = attachment_remap or {}
     missing_filenames: set = set()
 
@@ -1084,8 +1085,9 @@ def restore_session_snapshot(
     *,
     force_new_session: bool = False,
     attachment_remap: Optional[Dict[str, Dict[str, Any]]] = None,
+    target_project_id: str = "",
 ) -> Dict[str, Any]:
-    """Restore a portable (S, F, O) snapshot into local SQLite safely without overwriting diverged local sessions."""
+    """Restore a portable (S, F, O) snapshot into local SQLite or an in-memory temporary project safely."""
     if not isinstance(snapshot, dict):
         raise ValueError("无效的会话快照格式。")
 
@@ -1102,6 +1104,43 @@ def restore_session_snapshot(
     join_mode = str(sess_meta.get("join_mode") or "newline")
     append_latest = bool(sess_meta.get("append_latest", False))
     replay_config = sess_meta.get("replay_config") if isinstance(sess_meta.get("replay_config"), dict) else {}
+    clean_target_pid = str(target_project_id or "").strip()
+    is_temp_target = is_temp_project_id(clean_target_pid)
+
+    db = pipeline.db
+    missing_attachments = 0
+
+    if is_temp_target:
+        # Isolated restoration into an in-memory temporary project (never touches persistent SQLite sessions)
+        target_sid = f"{TEMP_SESSION_PREFIX}{uuid.uuid4().hex[:10]}"
+        sess, missing_attachments = _populate_session_from_snapshot(
+            db,
+            target_session_id=target_sid,
+            title=orig_title,
+            alias="",
+            join_mode=join_mode,
+            append_latest=append_latest,
+            replay_config=replay_config,
+            messages_data=messages_data,
+            turns_data=turns_data,
+            portable_assembly=portable_asm,
+            portable_outputs=portable_outputs,
+            attachment_remap=attachment_remap,
+            is_new_session=True,
+            project_id=clean_target_pid,
+        )
+        return {
+            "action": "restored_temp",
+            "session_id": target_sid,
+            "project_id": clean_target_pid,
+            "session": sess,
+            "messages": db.list_messages(target_sid),
+            "turns": db.list_turns(target_sid),
+            "images": db.list_session_images(target_sid),
+            "assembled": pipeline.assemble_session_output(target_sid),
+            "snapshot": build_session_snapshot(pipeline, target_sid, max_turns=None),
+            "missing_attachments": missing_attachments,
+        }
 
     incoming_hash = str(snapshot.get("snapshot_hash") or "").strip()
     if not incoming_hash:
@@ -1126,9 +1165,7 @@ def restore_session_snapshot(
                 output=output_o,
             )
 
-    db = pipeline.db
     existing = db.get_session(source_sid) if (source_sid and not force_new_session) else None
-    missing_attachments = 0
 
     if existing is not None:
         existing_msgs = db.list_messages(source_sid)
@@ -1223,6 +1260,7 @@ def restore_session_snapshot(
                 portable_outputs=portable_outputs,
                 attachment_remap=attachment_remap,
                 is_new_session=True,
+                project_id=clean_target_pid,
             )
             action = "forked_copy"
     else:
@@ -1246,6 +1284,7 @@ def restore_session_snapshot(
             portable_outputs=portable_outputs,
             attachment_remap=attachment_remap,
             is_new_session=True,
+            project_id=clean_target_pid,
         )
         action = "restored"
 

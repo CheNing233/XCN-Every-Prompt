@@ -1,0 +1,551 @@
+"""Tests for the 3-tier Harness model (Workflow Project -> Static Session -> ComfyUI Full-Run Snapshot).
+
+Verifies all invariants:
+  1. Persistent XCN Projects ⊆ ComfyUI persisted workflows (isPersisted === true, disk-verified).
+  2. Temporary projects & sessions live purely in process memory + tmp_sessions/ and vanish on restart.
+  3. Only when a workflow is truly persisted on disk (isPersisted === true) can a temp project be promoted.
+  4. Opening a persisted workflow NEVER auto-resurrects deleted sessions or forks `(快照还原)`.
+  5. Snapshot lifecycle strictly tracks a full ComfyUI run (`prompt_id`):
+       start -> read-only replay (static session untouched) -> XCN_Echo attach -> end -> freeze + Option A retention.
+  6. ComfyUI node Cache Hit (XCN_EveryPrompt skipped) still attaches Echo to the active run snapshot.
+  7. Legacy orphan sessions stay in an unowned staging area until moved into a persistent project or deleted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
+
+from xcn_every_prompt.config import ConfigManager
+from xcn_every_prompt.database import (
+    PromptDatabase,
+    is_temp_project_id,
+    is_temp_session_id,
+)
+from xcn_every_prompt.handoff import build_session_snapshot
+from xcn_every_prompt.nodes import XCN_Echo, XCN_EveryPrompt
+from xcn_every_prompt.pipeline import AttachmentStore, PromptPipeline
+from xcn_every_prompt.run_lifecycle import ComfyRunLifecycleManager
+from xcn_every_prompt.wildcards import WildcardEngine
+
+
+class _FakePromptQueue:
+    def __init__(self) -> None:
+        self.currently_running = {}
+
+    def get_current_queue_volatile(self):
+        return (list(self.currently_running.values()), [])
+
+
+class _FakePromptServer:
+    instance = None
+
+    def __init__(self) -> None:
+        self.routes = web.RouteTableDef()
+        self.sent_events = []
+        self.last_prompt_id = ""
+        self.prompt_queue = _FakePromptQueue()
+
+    def send_sync(self, event, data, sid=None):
+        self.sent_events.append((event, data, sid))
+
+
+def _make_isolated_env(tmp_path: Path):
+    cfg_dir = tmp_path / "xcn_data"
+    cfg_mgr = ConfigManager(data_dir=cfg_dir)
+    db = PromptDatabase(db_path=cfg_mgr.db_path, config_manager=cfg_mgr)
+    store = AttachmentStore(cfg_mgr.attachments_dir, tmp_dir=cfg_mgr.layout.tmp_sessions_dir)
+    wc = WildcardEngine(config_manager=cfg_mgr)
+    pipe = PromptPipeline(config_manager=cfg_mgr, db=db, wildcards=wc, attachments=store)
+    workflows_dir = tmp_path / "comfy_user" / "default" / "workflows"
+    workflows_dir.mkdir(parents=True, exist_ok=True)
+    return cfg_mgr, db, store, pipe, workflows_dir
+
+
+def _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, workflows_dir: Path):
+    import xcn_every_prompt.config as cfg_mod
+    import xcn_every_prompt.database as db_mod
+    import xcn_every_prompt.pipeline as pipe_mod
+    import xcn_every_prompt.routes as routes_mod
+    import xcn_every_prompt.run_lifecycle as lc_mod
+
+    fake_srv = _FakePromptServer()
+    _FakePromptServer.instance = fake_srv
+    fake_server_mod = types.ModuleType("server")
+    fake_server_mod.PromptServer = _FakePromptServer
+    monkeypatch.setitem(sys.modules, "server", fake_server_mod)
+
+    fresh_lc = ComfyRunLifecycleManager()
+    monkeypatch.setattr(lc_mod, "_lifecycle_manager", fresh_lc)
+    monkeypatch.setattr(cfg_mod, "_default_config_manager", cfg_mgr)
+    monkeypatch.setattr(db_mod, "_default_db", db)
+    monkeypatch.setattr(pipe_mod, "_default_pipeline", pipe)
+    monkeypatch.setattr(routes_mod, "_ROUTES_REGISTERED", False)
+    monkeypatch.setattr(routes_mod, "_realtime_broadcaster", None)
+
+    assert routes_mod.register_routes(extra_comfy_workflows_dir=workflows_dir) is True
+    app = web.Application()
+    app.add_routes(fake_srv.routes)
+    return app, fake_srv, fresh_lc
+
+
+def test_persistent_project_subset_invariant_and_crud(tmp_path: Path, monkeypatch):
+    cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    wf_a = wf_dir / "anima-t2.json"
+    wf_b = wf_dir / "flux-portrait.json"
+    wf_a.write_text('{"nodes": []}', encoding="utf-8")
+    wf_b.write_text('{"nodes": []}', encoding="utf-8")
+
+    # Seed one legacy orphan session (project_id == "")
+    legacy = db.create_session(title="历史旧会话")
+    assert legacy["project_id"] == ""
+
+    app, _srv, _lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+
+    async def _run():
+        async with TestClient(TestServer(app)) as client:
+            # 1) Reject creating a persistent project for a non-existent workflow
+            r_bad = await client.post(
+                "/xcn_every_prompt/projects",
+                json={"workflow_key": "not_saved_yet.json", "name": "Fake"},
+            )
+            assert r_bad.status == 400
+            bad_data = await r_bad.json()
+            assert bad_data["code"] == "WORKFLOW_NOT_PERSISTED"
+
+            # 2) Scan persisted ComfyUI workflows
+            r_wfs = await client.get("/xcn_every_prompt/comfy/workflows")
+            assert r_wfs.status == 200
+            wf_keys = {w["workflow_key"] for w in (await r_wfs.json())["items"]}
+            assert wf_keys == {"anima-t2.json", "flux-portrait.json"}
+
+            # 3) Create persistent project bound to anima-t2.json
+            r_create = await client.post(
+                "/xcn_every_prompt/projects",
+                json={"workflow_key": "workflows/anima-t2.json", "create_initial_session": True},
+            )
+            assert r_create.status == 200
+            created = await r_create.json()
+            proj = created["project"]
+            assert proj["workflow_key"] == "anima-t2.json"
+            assert proj["is_temporary"] is False
+            assert proj["workflow_exists"] is True
+            assert proj["disconnected"] is False
+            assert created["session"]["project_id"] == proj["id"]
+
+            # 4) Rename project
+            r_patch = await client.patch(
+                f"/xcn_every_prompt/projects/{proj['id']}",
+                json={"name": "Anima 主项目", "pinned": True},
+            )
+            assert r_patch.status == 200
+            assert (await r_patch.json())["project"]["name"] == "Anima 主项目"
+
+            # 5) Legacy orphan session appears in orphan count, and can be moved into proj
+            r_list = await client.get("/xcn_every_prompt/projects")
+            assert (await r_list.json())["orphan_session_count"] == 1
+            r_move = await client.post(
+                f"/xcn_every_prompt/sessions/{legacy['id']}/move",
+                json={"project_id": proj["id"]},
+            )
+            assert r_move.status == 200
+            assert (await r_move.json())["session"]["project_id"] == proj["id"]
+            r_list2 = await client.get("/xcn_every_prompt/projects")
+            assert (await r_list2.json())["orphan_session_count"] == 0
+
+            # 6) External deletion of workflow .json marks project as disconnected (never auto-deletes user data)
+            wf_a.unlink()
+            r_disc = await client.get(f"/xcn_every_prompt/projects/{proj['id']}")
+            assert r_disc.status == 200
+            disc_proj = (await r_disc.json())["project"]
+            assert disc_proj["workflow_exists"] is False
+            assert disc_proj["disconnected"] is True
+
+            # 7) Rebind to existing flux-portrait.json restores connected status
+            r_rebind = await client.patch(
+                f"/xcn_every_prompt/projects/{proj['id']}",
+                json={"workflow_key": "flux-portrait.json"},
+            )
+            assert r_rebind.status == 200
+            rebound = (await r_rebind.json())["project"]
+            assert rebound["workflow_key"] == "flux-portrait.json"
+            assert rebound["disconnected"] is False
+
+            # 8) Deleting XCN project cascades sessions/snapshots but NEVER deletes ComfyUI .json on disk
+            r_del = await client.delete(f"/xcn_every_prompt/projects/{proj['id']}")
+            assert r_del.status == 200
+            assert (await r_del.json())["deleted"] is True
+            assert wf_b.exists() is True
+            assert db.get_session(legacy["id"]) is None
+
+    asyncio.run(_run())
+
+
+def test_temp_project_ephemeral_on_restart_and_strict_promote_on_persist(tmp_path: Path, monkeypatch):
+    cfg_mgr, db, store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    app, _srv, _lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+
+    # Prepare an embedded snapshot (simulating a dragged-in PNG workflow)
+    seed_sess = db.create_session(title="原图提示词")
+    db.add_message(
+        session_id=seed_sess["id"],
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="1girl, moonlight, rooftop",
+        rendered_text="1girl, moonlight, rooftop",
+        text="1girl, moonlight, rooftop",
+        locked=True,
+        pin_immediately=True,
+    )
+    png_embedded_snap = build_session_snapshot(pipe, seed_sess["id"])
+    db.delete_session(seed_sess["id"])
+
+    async def _run():
+        async with TestClient(TestServer(app)) as client:
+            # 1) Dragged-in PNG opens temporary tab -> creates pure in-memory temp project + restored temp session
+            r_res = await client.post(
+                "/xcn_every_prompt/projects/resolve_canvas",
+                json={
+                    "is_persisted": False,
+                    "is_temporary": True,
+                    "workflow_name": "ComfyUI_00042",
+                    "tab_key": "tab_png_42",
+                    "embedded_snapshot": png_embedded_snap,
+                },
+            )
+            assert r_res.status == 200
+            data = await r_res.json()
+            assert data["mode"] == "temporary"
+            tmp_proj = data["project"]
+            tmp_sess = data["session"]
+            assert is_temp_project_id(tmp_proj["id"])
+            assert is_temp_session_id(tmp_sess["id"])
+            assert data["action"] == "restored_temp_from_import"
+
+            # Upload an attachment into the temp session -> must land in tmp_sessions/, not attachments/
+            tmp_att = store.save_bytes(b"\x89PNG\r\n\x1a\nfake", "ref.png", temporary=True)
+            assert (store.tmp_dir / tmp_att["filename"]).exists()
+            assert not (store.base_dir / tmp_att["filename"]).exists()
+            db.add_message(
+                session_id=tmp_sess["id"],
+                kind="user",
+                actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+                raw_text="with ref",
+                rendered_text="with ref",
+                text="with ref",
+                attachments=[tmp_att],
+                locked=True,
+            )
+
+            # 2) Attempt to promote BEFORE workflow is persisted -> MUST FAIL
+            r_premature1 = await client.post(
+                f"/xcn_every_prompt/projects/{tmp_proj['id']}/promote",
+                json={"is_persisted": False, "workflow_key": "saved_later.json"},
+            )
+            assert r_premature1.status == 400
+            assert (await r_premature1.json())["code"] == "WORKFLOW_NOT_PERSISTED"
+
+            # Even if client lies is_persisted=True, disk file does not exist -> MUST FAIL
+            r_premature2 = await client.post(
+                f"/xcn_every_prompt/projects/{tmp_proj['id']}/promote",
+                json={"is_persisted": True, "workflow_key": "saved_later.json"},
+            )
+            assert r_premature2.status == 400
+            assert (await r_premature2.json())["code"] == "WORKFLOW_NOT_PERSISTED"
+
+            # 3) Simulate a second unpromoted temporary project to test restart disappearance
+            r_tmp2 = await client.post(
+                "/xcn_every_prompt/projects/temporary",
+                json={"name": "未保存草稿", "tab_key": "tab_ephemeral", "create_initial_session": True},
+            )
+            assert r_tmp2.status == 200
+            ephemeral_pid = (await r_tmp2.json())["project"]["id"]
+            ephemeral_sid = (await r_tmp2.json())["session"]["id"]
+
+            # 4) User truly saves workflow #1 in ComfyUI -> disk file appears -> promote succeeds atomically!
+            saved_wf = wf_dir / "saved_later.json"
+            saved_wf.write_text('{"nodes": []}', encoding="utf-8")
+            r_prom = await client.post(
+                f"/xcn_every_prompt/projects/{tmp_proj['id']}/promote",
+                json={"is_persisted": True, "workflow_key": "saved_later.json"},
+            )
+            assert r_prom.status == 200
+            prom = await r_prom.json()
+            persisted_proj = prom["project"]
+            assert not is_temp_project_id(persisted_proj["id"])
+            assert persisted_proj["workflow_key"] == "saved_later.json"
+            mapped_sid = prom["session_id_map"][tmp_sess["id"]]
+            assert not is_temp_session_id(mapped_sid)
+            # Temp attachment promoted to persistent attachments/
+            assert (store.base_dir / tmp_att["filename"]).exists()
+            assert not (store.tmp_dir / tmp_att["filename"]).exists()
+            # Original temp project removed from memory
+            assert db.get_project(tmp_proj["id"]) is None
+
+            # 5) Simulate ComfyUI restart (fresh PromptDatabase + fresh AttachmentStore reset on same db_path)
+            db_after_restart = PromptDatabase(db_path=cfg_mgr.db_path, config_manager=cfg_mgr)
+            assert db_after_restart.get_project(ephemeral_pid) is None
+            assert db_after_restart.get_session(ephemeral_sid) is None
+            # Promoted project & session survive restart intact!
+            assert db_after_restart.get_project(persisted_proj["id"]) is not None
+            surv_msgs = db_after_restart.list_messages(mapped_sid)
+            assert len(surv_msgs) == 2
+            assert surv_msgs[0]["text"] == "1girl, moonlight, rooftop"
+
+            # 6) Persisted workflow resolve_canvas NEVER resurrects deleted session or clones `(快照还原)`
+            db.delete_session(mapped_sid)
+            r_no_resurrect = await client.post(
+                "/xcn_every_prompt/projects/resolve_canvas",
+                json={
+                    "is_persisted": True,
+                    "is_temporary": False,
+                    "workflow_key": "saved_later.json",
+                    "session_id": mapped_sid,
+                    "embedded_snapshot": png_embedded_snap,
+                },
+            )
+            assert r_no_resurrect.status == 200
+            nr = await r_no_resurrect.json()
+            assert nr["mode"] == "persisted"
+            assert nr["session"] is None
+            assert nr["sessions"] == []
+            assert db.get_session(mapped_sid) is None
+
+    asyncio.run(_run())
+
+
+def test_comfy_full_run_5step_snapshot_lifecycle_readonly_replay_and_retention(tmp_path: Path, monkeypatch):
+    cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    wf_file = wf_dir / "gen-pipeline.json"
+    wf_file.write_text('{"nodes": []}', encoding="utf-8")
+
+    # Add a wildcard file so unlocked message produces seed-dependent dynamic prompt
+    (cfg_mgr.wildcards_dir / "pose.txt").write_text("standing\nsitting\njumping\nrunning\n", encoding="utf-8")
+
+    proj = db.create_project(workflow_key="gen-pipeline.json", name="生图流水线")
+    sess = db.create_session(title="角色测试", project_id=proj["id"])
+    sid = sess["id"]
+
+    # Add an UNLOCKED dynamic message with {{ seed }} + wildcard
+    msg = db.add_message(
+        session_id=sid,
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="1girl, __pose__, seed={{ seed }}",
+        rendered_text="STATIC_ORIGINAL_RENDERED",
+        text="STATIC_ORIGINAL_TEXT",
+        locked=False,
+        pin_immediately=True,
+        meta={"engine": "direct", "replayable": True},
+    )
+
+    app, fake_srv, lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+    _ = app  # routes registered & lifecycle hooks installed on fake_srv
+
+    cstate_json = json.dumps({"project_id": proj["id"], "session_id": sid, "snapshot_mode": "session"})
+    prompt_graph = {
+        "1": {
+            "class_type": "XCN_EveryPrompt",
+            "inputs": {"composer_state": cstate_json, "seed": 1001},
+        },
+        "2": {"class_type": "XCN_Echo", "inputs": {"session_id": ["1", 1]}},
+    }
+
+    # --- Run 1: Full 5-step ComfyUI execution ---
+    run1_pid = "11111111-1111-4111-8111-111111111111"
+    fake_srv.last_prompt_id = run1_pid
+    fake_srv.prompt_queue.currently_running[1] = (1, run1_pid, prompt_graph, {}, ["2"])
+
+    # Step 1: ComfyUI execution_start
+    fake_srv.send_sync("execution_start", {"prompt_id": run1_pid})
+    snaps = db.list_run_snapshots(sid)
+    assert len(snaps) == 1
+    assert snaps[0]["status"] == "running"
+    assert snaps[0]["prompt_id"] == run1_pid
+
+    # Step 2: XCN_EveryPrompt executes (read-only replay -> snapshot; static session MUST NOT be overwritten!)
+    node = XCN_EveryPrompt(pipeline=pipe)
+    node_out = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=1001,
+        auto_archive=False,
+        composer_state=cstate_json,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="1",
+    )
+    out_prompt = node_out["result"][0]
+    assert "seed=" in out_prompt
+    assert out_prompt != "STATIC_ORIGINAL_TEXT"
+    # Static session message remains untouched!
+    assert db.get_message(msg["id"])["text"] == "STATIC_ORIGINAL_TEXT"
+
+    # Step 3: XCN_Echo executes -> attaches media onto active run snapshot (still no static pollution!)
+    echo_node = XCN_Echo(pipeline=pipe)
+    img_arr = np.full((1, 8, 8, 3), 0.5, dtype=np.float32)
+    echo_node.execute(
+        role_name="出图",
+        save_to_output=False,
+        images=img_arr,
+        session_id=sid,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="2",
+    )
+    assert len(db.list_messages(sid)) == 1
+    snap_mid = db.get_latest_run_snapshot(sid, prompt_id=run1_pid)
+    assert snap_mid is not None
+    assert snap_mid["status"] == "running"
+    assert len(snap_mid["echo_media"]) == 1
+    assert len(snap_mid["replayed_messages"]) == 1
+
+    # Steps 4 & 5: execution_success freezes snapshot
+    fake_srv.send_sync("execution_success", {"prompt_id": run1_pid})
+    snap_done = db.get_run_snapshot(snap_mid["id"])
+    assert snap_done is not None
+    assert snap_done["status"] == "completed"
+    assert snap_done["finished_at"] > 0
+
+    # --- Run 2: ComfyUI Node Cache Hit (Step 2 XCN_EveryPrompt skipped, only Step 1 -> Step 3 -> Step 4) ---
+    run2_pid = "22222222-2222-4222-8222-222222222222"
+    fake_srv.last_prompt_id = run2_pid
+    fake_srv.prompt_queue.currently_running[2] = (2, run2_pid, prompt_graph, {}, ["2"])
+    fake_srv.send_sync("execution_start", {"prompt_id": run2_pid})
+    echo_node.execute(
+        role_name="缓存出图",
+        save_to_output=False,
+        images=img_arr,
+        session_id=sid,
+        _xcn_prompt_graph=prompt_graph,
+        _xcn_unique_id="2",
+    )
+    fake_srv.send_sync("execution_success", {"prompt_id": run2_pid})
+    snap2 = db.get_latest_run_snapshot(sid, prompt_id=run2_pid)
+    assert snap2 is not None
+    assert snap2["status"] == "completed"
+    assert snap2["cached_from_prev"] is True
+    assert len(snap2["echo_media"]) == 1
+
+    # --- Test explicit Apply to Session + Fork from Snapshot ---
+    forked = db.fork_session(sid, from_snapshot_id=snap_done["id"])
+    assert forked["project_id"] == proj["id"]
+    assert forked["parent_session_id"] == sid
+    assert forked["parent_snapshot_id"] == snap_done["id"]
+    forked_msgs = db.list_messages(forked["id"])
+    assert "seed=" in forked_msgs[0]["text"]
+    # Original static session STILL untouched until explicitly applied
+    assert db.get_message(msg["id"])["text"] == "STATIC_ORIGINAL_TEXT"
+
+    db.apply_run_snapshot_to_session(snap_done["id"])
+    assert "seed=" in db.get_message(msg["id"])["text"]
+
+    # --- Test Option A bounded retention (pin 2 snapshots + run 23 more -> keep 2 pinned + 20 unpinned = 22) ---
+    db.set_run_snapshot_pinned(snap_done["id"], True)
+    db.set_run_snapshot_pinned(snap2["id"], True)
+    for idx in range(23):
+        p_id = f"33333333-3333-4333-8333-{idx:012d}"
+        db.begin_run_snapshot(prompt_id=p_id, session_id=sid, project_id=proj["id"], seed=idx)
+        db.finalize_run_snapshots_for_prompt(p_id, status="completed", retention_limit=20)
+
+    all_snaps = db.list_run_snapshots(sid, limit=100)
+    assert len(all_snaps) == 22
+    pinned_ids = {s["id"] for s in all_snaps if s["pinned"]}
+    assert pinned_ids == {snap_done["id"], snap2["id"]}
+
+    # --- Test crash recovery: dangling 'running' snapshot settled as 'interrupted' on startup ---
+    crash_pid = "44444444-4444-4444-8444-444444444444"
+    crashed_snap = db.begin_run_snapshot(prompt_id=crash_pid, session_id=sid, project_id=proj["id"], seed=99)
+    assert crashed_snap["status"] == "running"
+    db_restarted = PromptDatabase(db_path=cfg_mgr.db_path, config_manager=cfg_mgr)
+    settled = db_restarted.get_run_snapshot(crashed_snap["id"])
+    assert settled is not None
+    assert settled["status"] == "interrupted"
+    assert settled["finished_at"] > 0
+
+
+def test_studio_preview_replay_single_overwriteable_snapshot(tmp_path: Path, monkeypatch):
+    cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    wf_file = wf_dir / "studio-preview.json"
+    wf_file.write_text('{"nodes": []}', encoding="utf-8")
+    (cfg_mgr.wildcards_dir / "mood.txt").write_text("calm\nhappy\ndramatic\n", encoding="utf-8")
+
+    proj = db.create_project(workflow_key="studio-preview.json", name="试抽测试项目")
+    sess = db.create_session(title="试抽会话", project_id=proj["id"])
+    sid = sess["id"]
+    msg = db.add_message(
+        session_id=sid,
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="1girl, __mood__, seed={{ seed }}",
+        rendered_text="STATIC_BASE",
+        text="STATIC_BASE",
+        locked=False,
+        pin_immediately=True,
+        meta={"engine": "direct", "replayable": True},
+    )
+
+    app, _srv, _lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+
+    async def _run():
+        async with TestClient(TestServer(app)) as client:
+            # Replay 3 times out of ComfyRun with different seeds
+            for seed_val in (11, 22, 33):
+                r = await client.post(
+                    f"/xcn_every_prompt/sessions/{sid}/replay",
+                    json={"seed": seed_val},
+                )
+                assert r.status == 200
+                body = await r.json()
+                assert body["ok"] is True
+                assert body["preview_snapshot"] is not None
+                assert body["preview_snapshot"]["is_preview"] is True
+                assert body["preview_snapshot"]["seed"] == seed_val
+
+            # Static session MUST remain untouched!
+            assert db.get_message(msg["id"])["text"] == "STATIC_BASE"
+
+            # Formal ComfyRun snapshot list is untouched (0 items); preview_snapshot holds only the latest (seed=33)
+            r_snaps = await client.get(f"/xcn_every_prompt/sessions/{sid}/run_snapshots")
+            assert r_snaps.status == 200
+            snaps_data = await r_snaps.json()
+            assert snaps_data["items"] == []
+            assert snaps_data["preview_snapshot"]["seed"] == 33
+            assert "seed=" in snaps_data["preview_snapshot"]["outputs"][0]["value"]
+
+            # Fork directly from preview snapshot
+            r_fork = await client.post(
+                f"/xcn_every_prompt/sessions/{sid}/fork",
+                json={"from_preview_snapshot": True},
+            )
+            assert r_fork.status == 200
+            forked_sid = (await r_fork.json())["session"]["id"]
+            forked_msgs = db.list_messages(forked_sid)
+            assert "seed=" in forked_msgs[0]["text"]
+            assert db.get_message(msg["id"])["text"] == "STATIC_BASE"
+
+            # Apply preview snapshot explicitly back to static session
+            r_apply = await client.post(f"/xcn_every_prompt/sessions/{sid}/preview_snapshot/apply", json={})
+            assert r_apply.status == 200
+            assert "seed=" in db.get_message(msg["id"])["text"]
+
+            # Preview snapshot is ephemeral: fresh PromptDatabase (restart) has no preview snapshot
+            db_restarted = PromptDatabase(db_path=cfg_mgr.db_path, config_manager=cfg_mgr)
+            assert db_restarted.get_preview_snapshot(sid) is None
+
+            # Manual clear works
+            r_clear = await client.delete(f"/xcn_every_prompt/sessions/{sid}/preview_snapshot")
+            assert r_clear.status == 200
+            assert (await r_clear.json())["cleared"] is True
+            assert db.get_preview_snapshot(sid) is None
+
+    asyncio.run(_run())

@@ -112,10 +112,22 @@ def test_xcn_echo_node_image_and_auto_session_routing(tmp_path: Path):
     assert echo_ui["actor"]["origin"] == "echo"
     assert echo_ui["actor"]["name"] == "出图节点"
     assert echo_ui["count"] == 2
+    assert echo_ui["snapshot_id"] is not None
 
+    # Static session stays untouched by XCN_Echo node run (echo media lives on the run snapshot!)
+    msgs_before_pin = db.list_messages("sess_art")
+    assert len(msgs_before_pin) == 1
+    snaps = db.list_run_snapshots("sess_art")
+    assert len(snaps) == 1
+    assert snaps[0]["id"] == echo_ui["snapshot_id"]
+    assert len(snaps[0]["echo_media"]) == 2
+    assert all(a["media_type"] == "image" for a in snaps[0]["echo_media"])
+
+    # Explicitly pinning snapshot echo materializes it as a locked, non-replayable ECHO message
+    pin_res = db.pin_snapshot_echo_to_session(snaps[0]["id"])
     msgs = db.list_messages("sess_art")
     assert len(msgs) == 2
-    echo_msg = msgs[-1]
+    echo_msg = pin_res["message"]
     assert echo_msg["kind"] == "agent"
     assert echo_msg["locked"] is True
     assert echo_msg["actor"]["protocol"] == "ECHO"

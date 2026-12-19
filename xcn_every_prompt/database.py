@@ -11,8 +11,9 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .paths import DB_PATH, PROMPTS_DIR, RULES_DIR
 from .resource_files import (
@@ -23,8 +24,29 @@ from .resource_files import (
     parse_frontmatter_markdown,
     safe_resource_slug,
 )
+from .workflows_fs import normalize_workflow_key, workflow_display_name
 
 logger = logging.getLogger("xcn_every_prompt.database")
+
+TEMP_PROJECT_PREFIX = "tmp_proj_"
+TEMP_SESSION_PREFIX = "tmp_sess_"
+TEMP_ROW_ID_BASE = 1_000_000_000
+DEFAULT_SNAPSHOT_RETENTION_LIMIT = 20
+
+
+def is_temp_project_id(project_id: Optional[str]) -> bool:
+    return str(project_id or "").strip().startswith(TEMP_PROJECT_PREFIX)
+
+
+def is_temp_session_id(session_id: Optional[str]) -> bool:
+    return str(session_id or "").strip().startswith(TEMP_SESSION_PREFIX)
+
+
+def is_temp_row_id(row_id: Any) -> bool:
+    try:
+        return int(row_id) >= TEMP_ROW_ID_BASE
+    except (TypeError, ValueError):
+        return False
 
 VALID_KINDS = ("full", "prefix", "artist", "negative", "snippet")
 _PROMPT_FILE_EXTS = (".md", ".json", ".txt")
@@ -135,7 +157,14 @@ class PromptDatabase:
         self._lock = threading.RLock()
         self._rules_dir_sig: Optional[Tuple[Tuple[str, int, int], ...]] = None
         self._prompts_dir_sig: Optional[Tuple[Tuple[str, int, int], ...]] = None
+        self._mem_tx_depth = 0
+        self._preview_snapshots: Dict[str, Dict[str, Any]] = {}
+        self._mem_conn = sqlite3.connect(":memory:", timeout=30.0, check_same_thread=False)
+        self._mem_conn.row_factory = sqlite3.Row
+        self._mem_conn.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
+        self._init_temp_schema()
+        self._settle_dangling_running_snapshots()
         self._ensure_defaults()
 
     def _connect(self) -> sqlite3.Connection:
@@ -145,6 +174,169 @@ class PromptDatabase:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    @contextmanager
+    def _tx(self, *, temp: bool = False) -> Iterator[sqlite3.Connection]:
+        """Transaction context routing transparently between persistent SQLite and in-memory temporary SQLite."""
+        if not temp:
+            with self._lock, self._connect() as conn:
+                yield conn
+            return
+        with self._lock:
+            self._mem_tx_depth += 1
+            try:
+                yield self._mem_conn
+                if self._mem_tx_depth == 1:
+                    self._mem_conn.commit()
+            except Exception:
+                if self._mem_tx_depth == 1:
+                    self._mem_conn.rollback()
+                raise
+            finally:
+                self._mem_tx_depth -= 1
+
+    @staticmethod
+    def _workspace_tables_ddl() -> str:
+        return """
+                CREATE TABLE IF NOT EXISTS workflow_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    workflow_key TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'canvas',
+                    tab_key TEXT NOT NULL DEFAULT '',
+                    cached_api_prompt_json TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT '',
+                    parent_session_id TEXT NOT NULL DEFAULT '',
+                    parent_snapshot_id INTEGER,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    join_mode TEXT NOT NULL DEFAULT 'newline',
+                    append_latest INTEGER NOT NULL DEFAULT 0,
+                    assembly_json TEXT NOT NULL DEFAULT '[]',
+                    outputs_json TEXT NOT NULL DEFAULT '[]',
+                    focused_node_id TEXT NOT NULL DEFAULT '',
+                    focused_node_title TEXT NOT NULL DEFAULT '',
+                    focused_at REAL NOT NULL DEFAULT 0,
+                    replay_config_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    engine TEXT NOT NULL DEFAULT 'direct',
+                    model_used TEXT NOT NULL DEFAULT '',
+                    request_json TEXT NOT NULL DEFAULT '{}',
+                    response_text TEXT NOT NULL DEFAULT '',
+                    response_meta_json TEXT NOT NULL DEFAULT '{}',
+                    pinned_order INTEGER,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    muted_from_ctx INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_turns_session ON chat_turns(session_id, seq ASC);
+                CREATE INDEX IF NOT EXISTS idx_chat_turns_pin ON chat_turns(session_id, pinned_order ASC);
+
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    actor_json TEXT NOT NULL DEFAULT '{}',
+                    locked INTEGER NOT NULL DEFAULT 1,
+                    reply_to INTEGER,
+                    input_binding_json TEXT,
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    rendered_text TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL DEFAULT '',
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    muted_from_ctx INTEGER NOT NULL DEFAULT 0,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    pinned_order INTEGER,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, seq ASC);
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_reply ON chat_messages(reply_to);
+
+                CREATE TABLE IF NOT EXISTS run_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    prompt_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    cached_from_prev INTEGER NOT NULL DEFAULT 0,
+                    seed INTEGER NOT NULL DEFAULT 0,
+                    trigger_source TEXT NOT NULL DEFAULT 'comfy_queue',
+                    replayed_seqs_json TEXT NOT NULL DEFAULT '[]',
+                    replayed_messages_json TEXT NOT NULL DEFAULT '[]',
+                    outputs_json TEXT NOT NULL DEFAULT '[]',
+                    echo_media_json TEXT NOT NULL DEFAULT '[]',
+                    snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    error_node_id TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    started_at REAL NOT NULL DEFAULT 0,
+                    finished_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_run_snapshots_session ON run_snapshots(session_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_run_snapshots_prompt_session ON run_snapshots(prompt_id, session_id);
+        """
+
+    def _init_temp_schema(self) -> None:
+        """Initialize pure in-memory workspace tables (ephemeral: lost on ComfyUI restart)."""
+        with self._tx(temp=True) as conn:
+            conn.executescript(self._workspace_tables_ddl())
+            # Seed AUTOINCREMENT sequences above TEMP_ROW_ID_BASE so in-memory row IDs never collide with SQLite disk IDs
+            for tbl in ("chat_messages", "chat_turns", "run_snapshots"):
+                existing = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (tbl,)).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)",
+                        (tbl, TEMP_ROW_ID_BASE),
+                    )
+                elif int(existing["seq"]) < TEMP_ROW_ID_BASE:
+                    conn.execute(
+                        "UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
+                        (TEMP_ROW_ID_BASE, tbl),
+                    )
+
+    def _settle_dangling_running_snapshots(self) -> int:
+        """Finalize any 'running' snapshots left behind by an abrupt crash/kill as 'interrupted'."""
+        now = _now_ts()
+        with self._tx(temp=False) as conn:
+            cur = conn.execute(
+                """
+                UPDATE run_snapshots
+                SET status = 'interrupted',
+                    finished_at = CASE WHEN finished_at <= 0 THEN ? ELSE finished_at END,
+                    error_message = CASE WHEN error_message = '' THEN '上次运行未正常结束（进程重启或中断）' ELSE error_message END
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            return int(cur.rowcount or 0)
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -290,14 +482,38 @@ class PromptDatabase:
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, seq ASC);
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_reply ON chat_messages(reply_to);
 
+                CREATE TABLE IF NOT EXISTS workflow_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    workflow_key TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'canvas',
+                    tab_key TEXT NOT NULL DEFAULT '',
+                    cached_api_prompt_json TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS run_snapshots (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    prompt_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    cached_from_prev INTEGER NOT NULL DEFAULT 0,
                     seed INTEGER NOT NULL DEFAULT 0,
                     trigger_source TEXT NOT NULL DEFAULT 'comfy_queue',
                     replayed_seqs_json TEXT NOT NULL DEFAULT '[]',
+                    replayed_messages_json TEXT NOT NULL DEFAULT '[]',
                     outputs_json TEXT NOT NULL DEFAULT '[]',
+                    echo_media_json TEXT NOT NULL DEFAULT '[]',
                     snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    error_node_id TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    started_at REAL NOT NULL DEFAULT 0,
+                    finished_at REAL NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
                 );
@@ -320,6 +536,16 @@ class PromptDatabase:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN outputs_json TEXT NOT NULL DEFAULT '[]'")
             if "alias" not in cols:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
+            if "project_id" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT ''")
+            if "parent_session_id" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''")
+            if "parent_snapshot_id" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN parent_snapshot_id INTEGER")
+            if "pinned" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            if "archived" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
             if "focused_node_id" not in cols:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN focused_node_id TEXT NOT NULL DEFAULT ''")
             if "focused_node_title" not in cols:
@@ -328,6 +554,38 @@ class PromptDatabase:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN focused_at REAL NOT NULL DEFAULT 0")
             if "replay_config_json" not in cols:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN replay_config_json TEXT NOT NULL DEFAULT '{}'")
+            snap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(run_snapshots)").fetchall()}
+            if "project_id" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN project_id TEXT NOT NULL DEFAULT ''")
+            if "prompt_id" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN prompt_id TEXT NOT NULL DEFAULT ''")
+            if "status" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'")
+            if "pinned" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            if "cached_from_prev" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN cached_from_prev INTEGER NOT NULL DEFAULT 0")
+            if "replayed_messages_json" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN replayed_messages_json TEXT NOT NULL DEFAULT '[]'")
+            if "echo_media_json" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN echo_media_json TEXT NOT NULL DEFAULT '[]'")
+            if "error_node_id" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN error_node_id TEXT NOT NULL DEFAULT ''")
+            if "error_message" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN error_message TEXT NOT NULL DEFAULT ''")
+            if "started_at" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN started_at REAL NOT NULL DEFAULT 0")
+            if "finished_at" not in snap_cols:
+                conn.execute("ALTER TABLE run_snapshots ADD COLUMN finished_at REAL NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_projects_key ON workflow_projects(LOWER(workflow_key)) WHERE workflow_key != ''"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_sessions_project ON chat_sessions(project_id, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_run_snapshots_prompt_session ON run_snapshots(prompt_id, session_id)"
+            )
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_alias ON chat_sessions(LOWER(alias)) WHERE alias != ''"
             )
@@ -2016,10 +2274,41 @@ class PromptDatabase:
         return -1
 
     @staticmethod
+    def _row_to_project(
+        row: sqlite3.Row,
+        *,
+        is_temporary: Optional[bool] = None,
+        session_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        keys = row.keys()
+        pid = str(row["id"])
+        temp_flag = is_temp_project_id(pid) if is_temporary is None else bool(is_temporary)
+        raw_api = str(row["cached_api_prompt_json"] or "") if "cached_api_prompt_json" in keys else ""
+        has_cached_api = bool(raw_api.strip())
+        out: Dict[str, Any] = {
+            "id": pid,
+            "name": str(row["name"] or ""),
+            "workflow_key": str(row["workflow_key"] or "") if "workflow_key" in keys else "",
+            "is_temporary": temp_flag,
+            "source_type": str(row["source_type"] or "canvas") if "source_type" in keys else "canvas",
+            "tab_key": str(row["tab_key"] or "") if "tab_key" in keys else "",
+            "has_cached_api_prompt": has_cached_api,
+            "pinned": bool(row["pinned"]) if "pinned" in keys else False,
+            "archived": bool(row["archived"]) if "archived" in keys else False,
+            "created_at": float(row["created_at"] or 0.0),
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
+        if session_count is not None:
+            out["session_count"] = int(session_count)
+        return out
+
+    @staticmethod
     def _row_to_session(
         row: sqlite3.Row,
         turn_count: Optional[int] = None,
         message_count: Optional[int] = None,
+        snapshot_count: Optional[int] = None,
+        running_snapshot_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         keys = row.keys()
         try:
@@ -2044,10 +2333,19 @@ class PromptDatabase:
         norm_outputs = PromptDatabase._normalize_outputs(raw_outputs, fallback_assembly=norm_asm)
         primary_idx = PromptDatabase._first_string_output_index(norm_outputs)
         primary_items = list(norm_outputs[primary_idx]["items"]) if primary_idx >= 0 else norm_asm
+        sid = str(row["id"])
+        pid = str(row["project_id"] or "") if "project_id" in keys else ""
+        parent_snap = row["parent_snapshot_id"] if "parent_snapshot_id" in keys else None
         out = {
-            "id": row["id"],
+            "id": sid,
             "title": row["title"],
             "alias": str(row["alias"] or "") if "alias" in keys else "",
+            "project_id": pid,
+            "is_temporary": is_temp_session_id(sid) or is_temp_project_id(pid),
+            "parent_session_id": str(row["parent_session_id"] or "") if "parent_session_id" in keys else "",
+            "parent_snapshot_id": int(parent_snap) if parent_snap is not None else None,
+            "pinned": bool(row["pinned"]) if "pinned" in keys else False,
+            "archived": bool(row["archived"]) if "archived" in keys else False,
             "join_mode": row["join_mode"] or "newline",
             "append_latest": bool(row["append_latest"]),
             "assembly_items": primary_items,
@@ -2065,6 +2363,10 @@ class PromptDatabase:
             out["turn_count"] = turn_count
         if message_count is not None:
             out["message_count"] = message_count
+        if snapshot_count is not None:
+            out["snapshot_count"] = int(snapshot_count)
+        if running_snapshot_count is not None:
+            out["running_snapshot_count"] = int(running_snapshot_count)
         return out
 
     @staticmethod
@@ -2118,26 +2420,49 @@ class PromptDatabase:
 
     @staticmethod
     def _row_to_run_snapshot(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = row.keys()
         try:
             replayed_seqs = json.loads(row["replayed_seqs_json"] or "[]")
         except Exception:
             replayed_seqs = []
         try:
+            replayed_messages = json.loads(row["replayed_messages_json"] or "[]") if "replayed_messages_json" in keys else []
+        except Exception:
+            replayed_messages = []
+        try:
             outputs = json.loads(row["outputs_json"] or "[]")
         except Exception:
             outputs = []
         try:
+            echo_media = json.loads(row["echo_media_json"] or "[]") if "echo_media_json" in keys else []
+        except Exception:
+            echo_media = []
+        try:
             snapshot = json.loads(row["snapshot_json"] or "{}")
         except Exception:
             snapshot = {}
+        sid = str(row["session_id"])
+        snap_id = int(row["id"])
         return {
-            "id": int(row["id"]),
-            "session_id": row["session_id"],
+            "id": snap_id,
+            "session_id": sid,
+            "project_id": str(row["project_id"] or "") if "project_id" in keys else "",
+            "prompt_id": str(row["prompt_id"] or "") if "prompt_id" in keys else "",
+            "status": str(row["status"] or "completed") if "status" in keys else "completed",
+            "pinned": bool(row["pinned"]) if "pinned" in keys else False,
+            "cached_from_prev": bool(row["cached_from_prev"]) if "cached_from_prev" in keys else False,
+            "is_temporary": is_temp_session_id(sid) or is_temp_row_id(snap_id),
             "seed": _from_sqlite_i64(row["seed"]),
             "trigger_source": row["trigger_source"],
             "replayed_seqs": replayed_seqs if isinstance(replayed_seqs, list) else [],
+            "replayed_messages": replayed_messages if isinstance(replayed_messages, list) else [],
             "outputs": outputs if isinstance(outputs, list) else [],
+            "echo_media": echo_media if isinstance(echo_media, list) else [],
             "snapshot": snapshot if isinstance(snapshot, dict) else {},
+            "error_node_id": str(row["error_node_id"] or "") if "error_node_id" in keys else "",
+            "error_message": str(row["error_message"] or "") if "error_message" in keys else "",
+            "started_at": float(row["started_at"] or row["created_at"] or 0.0) if "started_at" in keys else float(row["created_at"] or 0.0),
+            "finished_at": float(row["finished_at"] or 0.0) if "finished_at" in keys else 0.0,
             "created_at": row["created_at"],
         }
 
@@ -2171,51 +2496,660 @@ class PromptDatabase:
             "updated_at": row["updated_at"],
         }
 
+    # --- Workflow Projects (Persistent ⊆ ComfyUI isPersisted workflows; Ephemeral in-memory) ---
+
+    def create_project(
+        self,
+        workflow_key: str,
+        name: str = "",
+        *,
+        source_type: str = "canvas",
+        cached_api_prompt: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a persistent XCN Project strongly bound to a persisted ComfyUI workflow key.
+
+        Note: Callers MUST verify the workflow file exists on disk (`isPersisted === true`)
+        before calling this method.
+        """
+        norm_key = normalize_workflow_key(workflow_key)
+        if not norm_key:
+            raise ValueError("持久项目必须绑定有效的已保存 ComfyUI 工作流路径 (workflow_key)。")
+        final_name = (name or "").strip() or workflow_display_name(norm_key) or norm_key
+        now = _now_ts()
+        cached_json = json.dumps(cached_api_prompt, ensure_ascii=False) if isinstance(cached_api_prompt, dict) else ""
+        with self._tx(temp=False) as conn:
+            existing = conn.execute(
+                "SELECT * FROM workflow_projects WHERE LOWER(workflow_key) = LOWER(?)",
+                (norm_key,),
+            ).fetchone()
+            if existing is not None:
+                scnt = conn.execute(
+                    "SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (existing["id"],)
+                ).fetchone()[0]
+                return self._row_to_project(existing, is_temporary=False, session_count=scnt)
+            pid = f"proj_{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO workflow_projects(
+                    id, name, workflow_key, source_type, tab_key, cached_api_prompt_json,
+                    pinned, archived, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, '', ?, 0, 0, ?, ?)
+                """,
+                (pid, final_name, norm_key, str(source_type or "canvas"), cached_json, now, now),
+            )
+            row = conn.execute("SELECT * FROM workflow_projects WHERE id = ?", (pid,)).fetchone()
+            return self._row_to_project(row, is_temporary=False, session_count=0)
+
+    def create_temp_project(
+        self,
+        name: str = "",
+        *,
+        source_type: str = "canvas_draft",
+        tab_key: str = "",
+        cached_api_prompt: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a pure in-memory temporary project (never written to SQLite; lost on restart)."""
+        clean_tab = str(tab_key or "").strip()[:160]
+        now = _now_ts()
+        cached_json = json.dumps(cached_api_prompt, ensure_ascii=False) if isinstance(cached_api_prompt, dict) else ""
+        with self._tx(temp=True) as conn:
+            if clean_tab:
+                existing = conn.execute(
+                    "SELECT * FROM workflow_projects WHERE tab_key = ?", (clean_tab,)
+                ).fetchone()
+                if existing is not None:
+                    scnt = conn.execute(
+                        "SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (existing["id"],)
+                    ).fetchone()[0]
+                    return self._row_to_project(existing, is_temporary=True, session_count=scnt)
+            cnt = conn.execute("SELECT COUNT(*) FROM workflow_projects").fetchone()[0]
+            final_name = (name or "").strip() or f"临时工作流 #{cnt + 1}"
+            pid = f"{TEMP_PROJECT_PREFIX}{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO workflow_projects(
+                    id, name, workflow_key, source_type, tab_key, cached_api_prompt_json,
+                    pinned, archived, created_at, updated_at
+                )
+                VALUES (?, ?, '', ?, ?, ?, 0, 0, ?, ?)
+                """,
+                (pid, final_name, str(source_type or "canvas_draft"), clean_tab, cached_json, now, now),
+            )
+            row = conn.execute("SELECT * FROM workflow_projects WHERE id = ?", (pid,)).fetchone()
+            return self._row_to_project(row, is_temporary=True, session_count=0)
+
+    def get_project(self, project_id: str) -> Optional[Dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        if not pid:
+            return None
+        is_tmp = is_temp_project_id(pid)
+        with self._tx(temp=is_tmp) as conn:
+            row = conn.execute("SELECT * FROM workflow_projects WHERE id = ?", (pid,)).fetchone()
+            if not row:
+                return None
+            scnt = conn.execute("SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (pid,)).fetchone()[0]
+            return self._row_to_project(row, is_temporary=is_tmp, session_count=scnt)
+
+    def get_project_cached_api_prompt(self, project_id: str) -> Optional[Dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        if not pid:
+            return None
+        with self._tx(temp=is_temp_project_id(pid)) as conn:
+            row = conn.execute(
+                "SELECT cached_api_prompt_json FROM workflow_projects WHERE id = ?", (pid,)
+            ).fetchone()
+            if not row or not str(row["cached_api_prompt_json"] or "").strip():
+                return None
+            try:
+                parsed = json.loads(row["cached_api_prompt_json"])
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+
+    def get_project_by_workflow_key(self, workflow_key: str) -> Optional[Dict[str, Any]]:
+        norm_key = normalize_workflow_key(workflow_key)
+        if not norm_key:
+            return None
+        with self._tx(temp=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM workflow_projects WHERE LOWER(workflow_key) = LOWER(?)",
+                (norm_key,),
+            ).fetchone()
+            if not row:
+                return None
+            scnt = conn.execute(
+                "SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (row["id"],)
+            ).fetchone()[0]
+            return self._row_to_project(row, is_temporary=False, session_count=scnt)
+
+    def get_temp_project_by_tab_key(self, tab_key: str) -> Optional[Dict[str, Any]]:
+        clean_tab = str(tab_key or "").strip()
+        if not clean_tab:
+            return None
+        with self._tx(temp=True) as conn:
+            row = conn.execute("SELECT * FROM workflow_projects WHERE tab_key = ?", (clean_tab,)).fetchone()
+            if not row:
+                return None
+            scnt = conn.execute(
+                "SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (row["id"],)
+            ).fetchone()[0]
+            return self._row_to_project(row, is_temporary=True, session_count=scnt)
+
+    def list_projects(
+        self,
+        *,
+        include_temporary: bool = True,
+        include_archived: bool = True,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        arch_clause = "" if include_archived else "WHERE p.archived = 0"
+        with self._tx(temp=False) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.*, COUNT(s.id) AS session_count
+                FROM workflow_projects p
+                LEFT JOIN chat_sessions s ON s.project_id = p.id
+                {arch_clause}
+                GROUP BY p.id
+                ORDER BY p.pinned DESC, p.archived ASC, p.updated_at DESC
+                """
+            ).fetchall()
+            for r in rows:
+                out.append(self._row_to_project(r, is_temporary=False, session_count=int(r["session_count"] or 0)))
+
+        if include_temporary:
+            with self._tx(temp=True) as conn:
+                t_rows = conn.execute(
+                    """
+                    SELECT p.*, COUNT(s.id) AS session_count
+                    FROM workflow_projects p
+                    LEFT JOIN chat_sessions s ON s.project_id = p.id
+                    GROUP BY p.id
+                    ORDER BY p.updated_at DESC
+                    """
+                ).fetchall()
+                for r in t_rows:
+                    out.append(self._row_to_project(r, is_temporary=True, session_count=int(r["session_count"] or 0)))
+        return out
+
+    def update_project(self, project_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        pid = str(project_id or "").strip()
+        if not pid:
+            return None
+        is_tmp = is_temp_project_id(pid)
+        now = _now_ts()
+        with self._tx(temp=is_tmp) as conn:
+            row = conn.execute("SELECT * FROM workflow_projects WHERE id = ?", (pid,)).fetchone()
+            if not row:
+                return None
+            name = str(patch.get("name", row["name"])).strip() or row["name"]
+            wf_key = str(row["workflow_key"] or "")
+            if "workflow_key" in patch and not is_tmp:
+                norm_key = normalize_workflow_key(str(patch.get("workflow_key") or ""))
+                if not norm_key:
+                    raise ValueError("持久项目的 workflow_key 不能为空。")
+                clash = conn.execute(
+                    "SELECT id FROM workflow_projects WHERE LOWER(workflow_key) = LOWER(?) AND id != ?",
+                    (norm_key, pid),
+                ).fetchone()
+                if clash:
+                    raise ValueError(f"工作流 '{norm_key}' 已被其他项目绑定。")
+                wf_key = norm_key
+            tab_key = str(patch.get("tab_key", row["tab_key"]) or "")[:160]
+            pinned = 1 if patch.get("pinned", bool(row["pinned"])) else 0
+            archived = 1 if patch.get("archived", bool(row["archived"])) else 0
+            cached_json = str(row["cached_api_prompt_json"] or "")
+            if "cached_api_prompt" in patch:
+                cap = patch.get("cached_api_prompt")
+                cached_json = json.dumps(cap, ensure_ascii=False) if isinstance(cap, dict) else ""
+            conn.execute(
+                """
+                UPDATE workflow_projects
+                SET name = ?, workflow_key = ?, tab_key = ?, cached_api_prompt_json = ?,
+                    pinned = ?, archived = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (name, wf_key, tab_key, cached_json, pinned, archived, now, pid),
+            )
+            updated = conn.execute("SELECT * FROM workflow_projects WHERE id = ?", (pid,)).fetchone()
+            scnt = conn.execute("SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (pid,)).fetchone()[0]
+            return self._row_to_project(updated, is_temporary=is_tmp, session_count=scnt)
+
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """Delete an XCN project and cascade-delete its sessions/messages/snapshots (never touches ComfyUI .json file)."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            return {"deleted": False, "deleted_session_ids": []}
+        is_tmp = is_temp_project_id(pid)
+        with self._tx(temp=is_tmp) as conn:
+            sess_rows = conn.execute(
+                "SELECT id FROM chat_sessions WHERE project_id = ?", (pid,)
+            ).fetchall()
+            deleted_sids = [str(r["id"]) for r in sess_rows]
+            for sid in deleted_sids:
+                self._preview_snapshots.pop(sid, None)
+                conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
+                conn.execute("DELETE FROM chat_turns WHERE session_id = ?", (sid,))
+                conn.execute("DELETE FROM run_snapshots WHERE session_id = ?", (sid,))
+                conn.execute("DELETE FROM chat_sessions WHERE id = ?", (sid,))
+            cur = conn.execute("DELETE FROM workflow_projects WHERE id = ?", (pid,))
+            return {"deleted": cur.rowcount > 0, "deleted_session_ids": deleted_sids}
+
+    def clear_temp_projects(self) -> Dict[str, Any]:
+        """Wipe all in-memory temporary projects, temporary sessions, and temporary snapshots."""
+        with self._tx(temp=True) as conn:
+            p_rows = conn.execute("SELECT id FROM workflow_projects").fetchall()
+            s_rows = conn.execute("SELECT id FROM chat_sessions").fetchall()
+            for r in s_rows:
+                self._preview_snapshots.pop(str(r["id"]), None)
+            conn.execute("DELETE FROM run_snapshots")
+            conn.execute("DELETE FROM chat_messages")
+            conn.execute("DELETE FROM chat_turns")
+            conn.execute("DELETE FROM chat_sessions")
+            conn.execute("DELETE FROM workflow_projects")
+            return {
+                "deleted_project_ids": [str(r["id"]) for r in p_rows],
+                "deleted_session_ids": [str(r["id"]) for r in s_rows],
+            }
+
+    @staticmethod
+    def _rewrite_message_id_refs(outputs: List[Dict[str, Any]], id_map: Dict[int, int]) -> List[Dict[str, Any]]:
+        if not id_map:
+            return outputs
+        rewritten: List[Dict[str, Any]] = []
+        for o in outputs:
+            if not isinstance(o, dict):
+                continue
+            oc = dict(o)
+            if oc.get("kind") == "string" and isinstance(oc.get("items"), list):
+                new_items = []
+                for it in oc["items"]:
+                    if not isinstance(it, dict):
+                        continue
+                    ic = dict(it)
+                    if ic.get("type") == "turn" and ic.get("turn_id") is not None:
+                        old_id = int(ic["turn_id"])
+                        if old_id in id_map:
+                            ic["turn_id"] = id_map[old_id]
+                            if ic.get("id") == f"turn_{old_id}":
+                                ic["id"] = f"turn_{id_map[old_id]}"
+                    elif ic.get("type") == "message" and ic.get("message_id") is not None:
+                        old_id = int(ic["message_id"])
+                        if old_id in id_map:
+                            ic["message_id"] = id_map[old_id]
+                            if ic.get("id") == f"msg_{old_id}":
+                                ic["id"] = f"msg_{id_map[old_id]}"
+                    if ic.get("source_turn_id") is not None and int(ic["source_turn_id"]) in id_map:
+                        ic["source_turn_id"] = id_map[int(ic["source_turn_id"])]
+                    if ic.get("source_message_id") is not None and int(ic["source_message_id"]) in id_map:
+                        ic["source_message_id"] = id_map[int(ic["source_message_id"])]
+                    new_items.append(ic)
+                oc["items"] = new_items
+            elif oc.get("kind") == "image" and oc.get("message_id") is not None:
+                old_id = int(oc["message_id"])
+                if old_id in id_map:
+                    oc["message_id"] = id_map[old_id]
+            rewritten.append(oc)
+        return rewritten
+
+    def promote_temp_project(
+        self,
+        temp_project_id: str,
+        workflow_key: str,
+        *,
+        name: str = "",
+        attachment_promoter: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Atomically promote an in-memory temporary project into SQLite once workflow is persisted (`isPersisted=true`).
+
+        Caller MUST verify `workflow_key` exists on disk before calling.
+        If a persistent project for `workflow_key` already exists, temporary sessions are merged into it.
+        """
+        tpid = str(temp_project_id or "").strip()
+        if not is_temp_project_id(tpid):
+            raise ValueError("只能对临时项目 (tmp_proj_*) 执行持久化提升。")
+        norm_key = normalize_workflow_key(workflow_key)
+        if not norm_key:
+            raise ValueError("提升为持久项目必须提供已保存的 workflow_key。")
+
+        now = _now_ts()
+        with self._lock:
+            # 1) Snapshot everything out of the in-memory DB
+            with self._tx(temp=True) as tconn:
+                prow = tconn.execute("SELECT * FROM workflow_projects WHERE id = ?", (tpid,)).fetchone()
+                if not prow:
+                    raise KeyError(f"临时项目不存在: {tpid}")
+                temp_proj = self._row_to_project(prow, is_temporary=True)
+                cached_api_json = str(prow["cached_api_prompt_json"] or "")
+                t_sessions = tconn.execute(
+                    "SELECT * FROM chat_sessions WHERE project_id = ? ORDER BY created_at ASC",
+                    (tpid,),
+                ).fetchall()
+                session_bundles: List[Dict[str, Any]] = []
+                for srow in t_sessions:
+                    tsid = str(srow["id"])
+                    tmsgs = tconn.execute(
+                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
+                        (tsid,),
+                    ).fetchall()
+                    tsnaps = tconn.execute(
+                        "SELECT * FROM run_snapshots WHERE session_id = ? ORDER BY id ASC",
+                        (tsid,),
+                    ).fetchall()
+                    session_bundles.append(
+                        {
+                            "session": self._row_to_session(srow),
+                            "messages": [self._row_to_message(m) for m in tmsgs],
+                            "snapshots": [self._row_to_run_snapshot(sn) for sn in tsnaps],
+                        }
+                    )
+
+            # 2) Promote any referenced temporary attachments on disk (tmp_sessions/ -> attachments/)
+            if callable(attachment_promoter):
+                seen_fnames = set()
+                for b in session_bundles:
+                    for m in b["messages"]:
+                        for att in m.get("attachments") or []:
+                            fn = str(att.get("filename") or "").strip()
+                            if fn and fn not in seen_fnames:
+                                seen_fnames.add(fn)
+                                attachment_promoter(fn)
+                    for o in (b["session"].get("outputs") or []):
+                        if isinstance(o, dict) and o.get("kind") == "image":
+                            fn = str(o.get("filename") or "").strip()
+                            if fn and fn not in seen_fnames:
+                                seen_fnames.add(fn)
+                                attachment_promoter(fn)
+                    for sn in b["snapshots"]:
+                        for em in sn.get("echo_media") or []:
+                            fn = str(em.get("filename") or "").strip()
+                            if fn and fn not in seen_fnames:
+                                seen_fnames.add(fn)
+                                attachment_promoter(fn)
+
+            # 3) Write atomically into persistent SQLite
+            session_id_map: Dict[str, str] = {}
+            promoted_sessions: List[Dict[str, Any]] = []
+            merged = False
+            with self._tx(temp=False) as dconn:
+                existing_proj = dconn.execute(
+                    "SELECT * FROM workflow_projects WHERE LOWER(workflow_key) = LOWER(?)",
+                    (norm_key,),
+                ).fetchone()
+                if existing_proj is not None:
+                    target_pid = str(existing_proj["id"])
+                    merged = True
+                    if cached_api_json and not str(existing_proj["cached_api_prompt_json"] or "").strip():
+                        dconn.execute(
+                            "UPDATE workflow_projects SET cached_api_prompt_json = ?, updated_at = ? WHERE id = ?",
+                            (cached_api_json, now, target_pid),
+                        )
+                else:
+                    target_pid = f"proj_{uuid.uuid4().hex[:10]}"
+                    final_proj_name = (
+                        (name or "").strip()
+                        or workflow_display_name(norm_key)
+                        or temp_proj["name"]
+                        or norm_key
+                    )
+                    dconn.execute(
+                        """
+                        INSERT INTO workflow_projects(
+                            id, name, workflow_key, source_type, tab_key, cached_api_prompt_json,
+                            pinned, archived, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, 'canvas', '', ?, 0, 0, ?, ?)
+                        """,
+                        (target_pid, final_proj_name, norm_key, cached_api_json, now, now),
+                    )
+
+                for b in session_bundles:
+                    old_s = b["session"]
+                    old_sid = old_s["id"]
+                    new_sid = f"sess_{uuid.uuid4().hex[:10]}"
+                    session_id_map[old_sid] = new_sid
+
+                    alias_val = str(old_s.get("alias") or "").strip()
+                    if alias_val:
+                        clash = dconn.execute(
+                            "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != ''",
+                            (alias_val,),
+                        ).fetchone()
+                        if clash:
+                            alias_val = ""
+
+                    dconn.execute(
+                        """
+                        INSERT INTO chat_sessions(
+                            id, title, alias, project_id, parent_session_id, parent_snapshot_id,
+                            pinned, archived, join_mode, append_latest, assembly_json, outputs_json,
+                            focused_node_id, focused_node_title, focused_at, replay_config_json,
+                            created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_sid,
+                            old_s["title"],
+                            alias_val,
+                            target_pid,
+                            1 if old_s.get("pinned") else 0,
+                            1 if old_s.get("archived") else 0,
+                            old_s.get("join_mode") or "newline",
+                            1 if old_s.get("append_latest") else 0,
+                            old_s.get("focused_node_id") or "",
+                            old_s.get("focused_node_title") or "",
+                            float(old_s.get("focused_at") or 0.0),
+                            json.dumps(old_s.get("replay_config") or {}, ensure_ascii=False),
+                            float(old_s.get("created_at") or now),
+                            now,
+                        ),
+                    )
+
+                    msg_id_map: Dict[int, int] = {}
+                    for m in b["messages"]:
+                        old_mid = int(m["id"])
+                        mapped_reply = msg_id_map.get(int(m["reply_to"])) if m.get("reply_to") is not None else None
+                        ib = m.get("input_binding")
+                        if isinstance(ib, dict):
+                            ib = dict(ib)
+                            tf = ib.get("text_from")
+                            if isinstance(tf, dict) and tf.get("message_id") is not None:
+                                tf_old = int(tf["message_id"])
+                                if tf_old in msg_id_map:
+                                    ib["text_from"] = {**tf, "message_id": msg_id_map[tf_old]}
+                            if isinstance(ib.get("images_from"), list):
+                                new_imgs = []
+                                for imf in ib["images_from"]:
+                                    if isinstance(imf, dict) and imf.get("message_id") is not None:
+                                        im_old = int(imf["message_id"])
+                                        new_imgs.append(
+                                            {**imf, "message_id": msg_id_map.get(im_old, im_old)}
+                                        )
+                                    else:
+                                        new_imgs.append(imf)
+                                ib["images_from"] = new_imgs
+
+                        cur = dconn.execute(
+                            """
+                            INSERT INTO chat_messages(
+                                session_id, seq, kind, actor_json, locked, reply_to, input_binding_json,
+                                raw_text, rendered_text, text, attachments_json, muted_from_ctx, starred,
+                                pinned_order, meta_json, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_sid,
+                                int(m["seq"]),
+                                m["kind"],
+                                json.dumps(m.get("actor") or {}, ensure_ascii=False),
+                                1 if m.get("locked", True) else 0,
+                                mapped_reply,
+                                json.dumps(ib, ensure_ascii=False) if isinstance(ib, dict) else None,
+                                str(m.get("raw_text") or ""),
+                                str(m.get("rendered_text") or ""),
+                                str(m.get("text") or ""),
+                                json.dumps(m.get("attachments") or [], ensure_ascii=False),
+                                1 if m.get("muted_from_ctx") else 0,
+                                1 if m.get("starred") else 0,
+                                m.get("pinned_order"),
+                                json.dumps(m.get("meta") or {}, ensure_ascii=False),
+                                float(m.get("created_at") or now),
+                                float(m.get("updated_at") or now),
+                            ),
+                        )
+                        msg_id_map[old_mid] = int(cur.lastrowid)
+
+                    rewritten_outputs = self._rewrite_message_id_refs(old_s.get("outputs") or [], msg_id_map)
+                    pidx = self._first_string_output_index(rewritten_outputs)
+                    rewritten_asm = list(rewritten_outputs[pidx]["items"]) if pidx >= 0 else []
+                    dconn.execute(
+                        "UPDATE chat_sessions SET assembly_json = ?, outputs_json = ? WHERE id = ?",
+                        (
+                            json.dumps(rewritten_asm, ensure_ascii=False),
+                            json.dumps(rewritten_outputs, ensure_ascii=False) if old_s.get("has_explicit_outputs") else "[]",
+                            new_sid,
+                        ),
+                    )
+
+                    for sn in b["snapshots"]:
+                        dconn.execute(
+                            """
+                            INSERT INTO run_snapshots(
+                                session_id, project_id, prompt_id, status, pinned, cached_from_prev,
+                                seed, trigger_source, replayed_seqs_json, replayed_messages_json,
+                                outputs_json, echo_media_json, snapshot_json, error_node_id,
+                                error_message, started_at, finished_at, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_sid,
+                                target_pid,
+                                str(sn.get("prompt_id") or ""),
+                                str(sn.get("status") or "completed"),
+                                1 if sn.get("pinned") else 0,
+                                1 if sn.get("cached_from_prev") else 0,
+                                _to_sqlite_i64(sn.get("seed", 0)),
+                                str(sn.get("trigger_source") or "comfy_queue"),
+                                json.dumps(sn.get("replayed_seqs") or [], ensure_ascii=False),
+                                json.dumps(sn.get("replayed_messages") or [], ensure_ascii=False),
+                                json.dumps(sn.get("outputs") or [], ensure_ascii=False),
+                                json.dumps(sn.get("echo_media") or [], ensure_ascii=False),
+                                json.dumps(sn.get("snapshot") or {}, ensure_ascii=False),
+                                str(sn.get("error_node_id") or ""),
+                                str(sn.get("error_message") or ""),
+                                float(sn.get("started_at") or sn.get("created_at") or now),
+                                float(sn.get("finished_at") or 0.0),
+                                float(sn.get("created_at") or now),
+                            ),
+                        )
+
+                    new_srow = dconn.execute("SELECT * FROM chat_sessions WHERE id = ?", (new_sid,)).fetchone()
+                    promoted_sessions.append(
+                        self._row_to_session(new_srow, message_count=len(b["messages"]), snapshot_count=len(b["snapshots"]))
+                    )
+
+                prow_final = dconn.execute("SELECT * FROM workflow_projects WHERE id = ?", (target_pid,)).fetchone()
+                scnt_final = dconn.execute(
+                    "SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (target_pid,)
+                ).fetchone()[0]
+                final_project = self._row_to_project(prow_final, is_temporary=False, session_count=scnt_final)
+
+            # 4) Migrate any in-memory preview snapshots to new promoted session IDs & remove temp project
+            for old_sid, new_sid in session_id_map.items():
+                prev_snap = self._preview_snapshots.pop(old_sid, None)
+                if prev_snap is not None:
+                    self._preview_snapshots[new_sid] = {
+                        **prev_snap,
+                        "session_id": new_sid,
+                        "project_id": final_project["id"],
+                        "is_temporary": False,
+                    }
+            self.delete_project(tpid)
+            return {
+                "project": final_project,
+                "merged": merged,
+                "session_id_map": session_id_map,
+                "sessions": promoted_sessions,
+            }
+
+    # --- Chat Sessions (Persistent & In-Memory Temporary) ---
+
     def resolve_session_id(self, id_or_alias: str) -> Optional[str]:
-        """Resolve a session ID or case-insensitive alias to a canonical session_id."""
+        """Resolve a session ID or case-insensitive alias across persistent and in-memory temporary stores."""
         key = (id_or_alias or "").strip()
         if not key:
             return None
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT id FROM chat_sessions WHERE id = ?", (key,)).fetchone()
-            if row:
-                return str(row["id"])
-            row = conn.execute(
-                "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != ''",
-                (key,),
-            ).fetchone()
-            return str(row["id"]) if row else None
+        stores = (True, False) if is_temp_session_id(key) else (False, True)
+        for is_tmp in stores:
+            with self._tx(temp=is_tmp) as conn:
+                row = conn.execute("SELECT id FROM chat_sessions WHERE id = ?", (key,)).fetchone()
+                if row:
+                    return str(row["id"])
+                row = conn.execute(
+                    "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != ''",
+                    (key,),
+                ).fetchone()
+                if row:
+                    return str(row["id"])
+        return None
+
+    def _hydrate_session_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
+        sid = str(row["id"])
+        msgs = [
+            self._row_to_message(r)
+            for r in conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (sid,)
+            ).fetchall()
+        ]
+        turns_cnt = len(self.project_turns_from_messages(msgs))
+        snap_row = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_cnt
+            FROM run_snapshots WHERE session_id = ?
+            """,
+            (sid,),
+        ).fetchone()
+        scnt = int(snap_row["total"] or 0) if snap_row else 0
+        rcnt = int(snap_row["running_cnt"] or 0) if snap_row else 0
+        return self._row_to_session(
+            row,
+            turn_count=turns_cnt,
+            message_count=len(msgs),
+            snapshot_count=scnt,
+            running_snapshot_count=rcnt,
+        )
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Read-only lookup for an existing chat session without implicitly creating it."""
         sid = (session_id or "").strip()
         if not sid:
             return None
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
             if not row:
                 return None
-            mcnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (sid,)).fetchone()[0]
-            turns_cnt = len(self.project_turns_from_messages(
-                [self._row_to_message(r) for r in conn.execute(
-                    "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (sid,)
-                ).fetchall()]
-            ))
-            return self._row_to_session(row, turn_count=turns_cnt, message_count=mcnt)
+            return self._hydrate_session_row(conn, row)
 
-    def ensure_session(self, session_id: Optional[str] = None, title: str = "默认会话") -> Dict[str, Any]:
+    def ensure_session(
+        self,
+        session_id: Optional[str] = None,
+        title: str = "默认会话",
+        *,
+        project_id: str = "",
+    ) -> Dict[str, Any]:
         sid = (session_id or "").strip() or "default"
+        is_tmp = is_temp_session_id(sid)
+        pid = str(project_id or "").strip()
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_tmp) as conn:
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
             if row:
-                mcnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (sid,)).fetchone()[0]
-                turns_cnt = len(self.project_turns_from_messages(
-                    [self._row_to_message(r) for r in conn.execute(
-                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (sid,)
-                    ).fetchall()]
-                ))
-                return self._row_to_session(row, turn_count=turns_cnt, message_count=mcnt)
+                return self._hydrate_session_row(conn, row)
             final_title = (title or "").strip()
             if not final_title or (sid != "default" and final_title == "默认会话"):
                 if sid == "default":
@@ -2225,19 +3159,33 @@ class PromptDatabase:
                     final_title = f"会话 #{cnt + 1}"
             conn.execute(
                 """
-                INSERT INTO chat_sessions(id, title, join_mode, append_latest, created_at, updated_at)
-                VALUES (?, ?, 'newline', 0, ?, ?)
+                INSERT INTO chat_sessions(id, title, project_id, join_mode, append_latest, created_at, updated_at)
+                VALUES (?, ?, ?, 'newline', 0, ?, ?)
                 """,
-                (sid, final_title, now, now),
+                (sid, final_title, pid, now, now),
             )
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
-            return self._row_to_session(row, turn_count=0, message_count=0)
+            return self._row_to_session(row, turn_count=0, message_count=0, snapshot_count=0, running_snapshot_count=0)
 
-    def create_session(self, title: str = "", *, alias: str = "") -> Dict[str, Any]:
-        sid = f"sess_{uuid.uuid4().hex[:10]}"
+    def create_session(
+        self,
+        title: str = "",
+        *,
+        alias: str = "",
+        project_id: str = "",
+        parent_session_id: str = "",
+        parent_snapshot_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        pid = str(project_id or "").strip()
+        is_tmp = is_temp_project_id(pid)
+        sid = f"{TEMP_SESSION_PREFIX if is_tmp else 'sess_'}{uuid.uuid4().hex[:10]}"
         now = _now_ts()
         clean_alias = re.sub(r"[\r\n\t]+", " ", str(alias or "")).strip()[:64]
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_tmp) as conn:
+            if pid:
+                prow = conn.execute("SELECT id FROM workflow_projects WHERE id = ?", (pid,)).fetchone()
+                if not prow:
+                    raise ValueError(f"目标项目不存在: {pid}")
             if clean_alias:
                 clash = conn.execute(
                     "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != ''",
@@ -2245,81 +3193,207 @@ class PromptDatabase:
                 ).fetchone()
                 if clash:
                     raise ValueError(f"会话别名 '{clean_alias}' 已被占用。")
-            cnt = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
+            if pid:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM chat_sessions WHERE project_id = ?", (pid,)
+                ).fetchone()[0]
+            else:
+                cnt = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
             final_title = (title or "").strip() or f"会话 #{cnt + 1}"
             conn.execute(
                 """
-                INSERT INTO chat_sessions(id, title, alias, join_mode, append_latest, created_at, updated_at)
-                VALUES (?, ?, ?, 'newline', 0, ?, ?)
+                INSERT INTO chat_sessions(
+                    id, title, alias, project_id, parent_session_id, parent_snapshot_id,
+                    join_mode, append_latest, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'newline', 0, ?, ?)
                 """,
-                (sid, final_title, clean_alias, now, now),
+                (
+                    sid,
+                    final_title,
+                    clean_alias,
+                    pid,
+                    str(parent_session_id or ""),
+                    int(parent_snapshot_id) if parent_snapshot_id is not None else None,
+                    now,
+                    now,
+                ),
             )
+            if pid:
+                conn.execute("UPDATE workflow_projects SET updated_at = ? WHERE id = ?", (now, pid))
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
-            return self._row_to_session(row, turn_count=0, message_count=0)
+            return self._row_to_session(row, turn_count=0, message_count=0, snapshot_count=0, running_snapshot_count=0)
 
-    def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT s.*, COUNT(m.id) AS message_count
-                FROM chat_sessions s
-                LEFT JOIN chat_messages m ON m.session_id = s.id
-                GROUP BY s.id
-                ORDER BY s.updated_at DESC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-            if not rows:
-                return [self.ensure_session("default")]
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                mcnt = int(r["message_count"] or 0)
-                tcnt = len(self.project_turns_from_messages(
-                    [self._row_to_message(mr) for mr in conn.execute(
-                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (r["id"],)
-                    ).fetchall()]
-                )) if mcnt else 0
-                out.append(self._row_to_session(r, turn_count=tcnt, message_count=mcnt))
-            return out
+    def _query_sessions_from_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        limit: int,
+        project_id: Optional[str],
+        include_archived: bool,
+        orphan_only: bool,
+        order_by_focus: bool,
+    ) -> List[Dict[str, Any]]:
+        conds: List[str] = []
+        params: List[Any] = []
+        if orphan_only:
+            conds.append("COALESCE(s.project_id, '') = ''")
+        elif project_id is not None:
+            conds.append("s.project_id = ?")
+            params.append(project_id)
+        if not include_archived:
+            conds.append("s.archived = 0")
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        order = (
+            "ORDER BY s.focused_at DESC, s.pinned DESC, s.archived ASC, s.updated_at DESC"
+            if order_by_focus
+            else "ORDER BY s.pinned DESC, s.archived ASC, s.updated_at DESC"
+        )
+        rows = conn.execute(
+            f"""
+            SELECT s.*,
+                   COALESCE(p.name, '') AS project_name,
+                   COALESCE(p.workflow_key, '') AS workflow_key
+            FROM chat_sessions s
+            LEFT JOIN workflow_projects p ON p.id = s.project_id
+            {where}
+            {order}
+            LIMIT ?
+            """,
+            (*params, int(limit)),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = self._hydrate_session_row(conn, r)
+            item["project_name"] = str(r["project_name"] or "")
+            item["workflow_key"] = str(r["workflow_key"] or "")
+            out.append(item)
+        return out
 
-    def list_sessions_with_focus(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_sessions(
+        self,
+        limit: int = 100,
+        *,
+        project_id: Optional[str] = None,
+        include_temporary: bool = True,
+        include_archived: bool = True,
+        orphan_only: bool = False,
+        ensure_default: bool = False,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        pid_clean = str(project_id).strip() if project_id is not None else None
+        if pid_clean is not None and is_temp_project_id(pid_clean):
+            with self._tx(temp=True) as conn:
+                return self._query_sessions_from_conn(
+                    conn,
+                    limit=limit,
+                    project_id=pid_clean,
+                    include_archived=include_archived,
+                    orphan_only=False,
+                    order_by_focus=False,
+                )
+
+        with self._tx(temp=False) as conn:
+            out.extend(
+                self._query_sessions_from_conn(
+                    conn,
+                    limit=limit,
+                    project_id=pid_clean,
+                    include_archived=include_archived,
+                    orphan_only=orphan_only,
+                    order_by_focus=False,
+                )
+            )
+        if include_temporary and pid_clean is None and not orphan_only:
+            with self._tx(temp=True) as tconn:
+                out.extend(
+                    self._query_sessions_from_conn(
+                        tconn,
+                        limit=limit,
+                        project_id=None,
+                        include_archived=include_archived,
+                        orphan_only=False,
+                        order_by_focus=False,
+                    )
+                )
+            out.sort(key=lambda s: (0 if s.get("pinned") else 1, 1 if s.get("archived") else 0, -float(s.get("updated_at") or 0.0)))
+            out = out[: int(limit)]
+
+        if not out and ensure_default and pid_clean is None and not orphan_only:
+            return [self.ensure_session("default")]
+        return out
+
+    def list_sessions_with_focus(
+        self,
+        limit: int = 100,
+        *,
+        project_id: Optional[str] = None,
+        include_temporary: bool = True,
+        include_archived: bool = True,
+        orphan_only: bool = False,
+        ensure_default: bool = False,
+    ) -> List[Dict[str, Any]]:
         """List sessions with the most recently focused canvas session sorted to the top."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT s.*, COUNT(m.id) AS message_count
-                FROM chat_sessions s
-                LEFT JOIN chat_messages m ON m.session_id = s.id
-                GROUP BY s.id
-                ORDER BY s.focused_at DESC, s.updated_at DESC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-            if not rows:
-                sess = self.ensure_session("default")
-                sess["focused"] = False
-                return [sess]
-            top_focused_id = rows[0]["id"] if float(rows[0]["focused_at"] or 0) > 0 else None
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                mcnt = int(r["message_count"] or 0)
-                tcnt = len(self.project_turns_from_messages(
-                    [self._row_to_message(mr) for mr in conn.execute(
-                        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (r["id"],)
-                    ).fetchall()]
-                )) if mcnt else 0
-                item = self._row_to_session(r, turn_count=tcnt, message_count=mcnt)
-                item["focused"] = bool(top_focused_id and r["id"] == top_focused_id)
-                out.append(item)
-            return out
+        out: List[Dict[str, Any]] = []
+        pid_clean = str(project_id).strip() if project_id is not None else None
+        if pid_clean is not None and is_temp_project_id(pid_clean):
+            with self._tx(temp=True) as conn:
+                out = self._query_sessions_from_conn(
+                    conn,
+                    limit=limit,
+                    project_id=pid_clean,
+                    include_archived=include_archived,
+                    orphan_only=False,
+                    order_by_focus=True,
+                )
+        else:
+            with self._tx(temp=False) as conn:
+                out.extend(
+                    self._query_sessions_from_conn(
+                        conn,
+                        limit=limit,
+                        project_id=pid_clean,
+                        include_archived=include_archived,
+                        orphan_only=orphan_only,
+                        order_by_focus=True,
+                    )
+                )
+            if include_temporary and pid_clean is None and not orphan_only:
+                with self._tx(temp=True) as tconn:
+                    out.extend(
+                        self._query_sessions_from_conn(
+                            tconn,
+                            limit=limit,
+                            project_id=None,
+                            include_archived=include_archived,
+                            orphan_only=False,
+                            order_by_focus=True,
+                        )
+                    )
+                out.sort(
+                    key=lambda s: (
+                        -float(s.get("focused_at") or 0.0),
+                        0 if s.get("pinned") else 1,
+                        1 if s.get("archived") else 0,
+                        -float(s.get("updated_at") or 0.0),
+                    )
+                )
+                out = out[: int(limit)]
+
+        if not out and ensure_default and pid_clean is None and not orphan_only:
+            sess = self.ensure_session("default")
+            sess["focused"] = False
+            return [sess]
+        top_focused_id = out[0]["id"] if out and float(out[0].get("focused_at") or 0.0) > 0 else None
+        for item in out:
+            item["focused"] = bool(top_focused_id and item["id"] == top_focused_id)
+        return out
 
     def set_session_alias(self, session_id: str, alias: str) -> Dict[str, Any]:
         self.ensure_session(session_id)
         clean_alias = re.sub(r"[\r\n\t]+", " ", str(alias or "")).strip()[:64]
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             if clean_alias:
                 clash = conn.execute(
                     "SELECT id FROM chat_sessions WHERE LOWER(alias) = LOWER(?) AND alias != '' AND id != ?",
@@ -2332,7 +3406,7 @@ class PromptDatabase:
                 (clean_alias, now, session_id),
             )
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
-            return self._row_to_session(row)
+            return self._hydrate_session_row(conn, row)
 
     def set_session_focus(
         self,
@@ -2344,7 +3418,7 @@ class PromptDatabase:
     ) -> Dict[str, Any]:
         self.ensure_session(session_id)
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
             try:
                 rcfg = json.loads(row["replay_config_json"] or "{}")
@@ -2373,7 +3447,7 @@ class PromptDatabase:
                 ),
             )
             updated = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
-            return self._row_to_session(updated)
+            return self._hydrate_session_row(conn, updated)
 
     @staticmethod
     def validate_outputs_mutation(
@@ -2497,13 +3571,28 @@ class PromptDatabase:
 
     def update_session(self, session_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         self.ensure_session(session_id)
-        with self._lock, self._connect() as conn:
+        is_tmp = is_temp_session_id(session_id)
+        with self._tx(temp=is_tmp) as conn:
             row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
             title = str(patch.get("title", row["title"])).strip() or row["title"]
             join_mode = str(patch.get("join_mode", row["join_mode"]))
             if join_mode not in ("newline", "comma"):
                 join_mode = "newline"
             append_latest = 1 if patch.get("append_latest", bool(row["append_latest"])) else 0
+            pinned_val = 1 if patch.get("pinned", bool(row["pinned"])) else 0
+            archived_val = 1 if patch.get("archived", bool(row["archived"])) else 0
+            project_id_val = str(row["project_id"] or "")
+            if "project_id" in patch:
+                new_pid = str(patch.get("project_id") or "").strip()
+                if is_tmp and not is_temp_project_id(new_pid):
+                    raise ValueError("临时会话不能直接归属持久项目，请先在 ComfyUI 中保存工作流 (isPersisted=true)。")
+                if not is_tmp and is_temp_project_id(new_pid):
+                    raise ValueError("持久会话不能移入临时项目。")
+                if new_pid:
+                    prow = conn.execute("SELECT id FROM workflow_projects WHERE id = ?", (new_pid,)).fetchone()
+                    if not prow:
+                        raise ValueError(f"目标项目不存在: {new_pid}")
+                project_id_val = new_pid
             existing_sess = self._row_to_session(row)
             existing_asm = existing_sess["assembly_items"]
             existing_outputs = existing_sess["outputs"]
@@ -2598,13 +3687,17 @@ class PromptDatabase:
             conn.execute(
                 """
                 UPDATE chat_sessions
-                SET title = ?, alias = ?, join_mode = ?, append_latest = ?, assembly_json = ?,
+                SET title = ?, alias = ?, project_id = ?, pinned = ?, archived = ?,
+                    join_mode = ?, append_latest = ?, assembly_json = ?,
                     outputs_json = ?, replay_config_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     title,
                     alias_val,
+                    project_id_val,
+                    pinned_val,
+                    archived_val,
                     join_mode,
                     append_latest,
                     assembly_json,
@@ -2614,24 +3707,594 @@ class PromptDatabase:
                     session_id,
                 ),
             )
+            if "project_id" in patch:
+                conn.execute(
+                    "UPDATE run_snapshots SET project_id = ? WHERE session_id = ?",
+                    (project_id_val, session_id),
+                )
             updated = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
-            mcnt = conn.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (session_id,)).fetchone()[0]
-            turns_cnt = len(self.project_turns_from_messages(
-                [self._row_to_message(r) for r in conn.execute(
-                    "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC", (session_id,)
-                ).fetchall()]
-            ))
-            return self._row_to_session(updated, turn_count=turns_cnt, message_count=mcnt)
+            return self._hydrate_session_row(conn, updated)
+
+    def move_session_to_project(self, session_id: str, target_project_id: str) -> Dict[str, Any]:
+        """Move a persistent session (including legacy orphan sessions) into a target persistent project."""
+        sid = str(session_id or "").strip()
+        pid = str(target_project_id or "").strip()
+        if is_temp_session_id(sid):
+            raise ValueError("临时会话不能手动移入持久项目，请在 ComfyUI 中保存工作流 (isPersisted=true)。")
+        if not pid or is_temp_project_id(pid):
+            raise ValueError("目标项目必须是已绑定工作流的持久项目。")
+        if self.get_session(sid) is None:
+            raise KeyError(f"会话不存在: {sid}")
+        return self.update_session(sid, {"project_id": pid})
+
+    def fork_session(
+        self,
+        source_session_id: str,
+        *,
+        title: str = "",
+        up_to_message_id: Optional[int] = None,
+        from_snapshot_id: Optional[int] = None,
+        from_preview_snapshot: bool = False,
+        target_project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fork a session (optionally truncated to a message, or materialized from a run/preview snapshot)."""
+        src_sid = str(source_session_id or "").strip()
+        src = self.get_session(src_sid)
+        if src is None:
+            raise KeyError(f"源会话不存在: {src_sid}")
+        is_tmp = is_temp_session_id(src_sid)
+        dest_pid = str(target_project_id if target_project_id is not None else src.get("project_id") or "").strip()
+        if is_tmp and not is_temp_project_id(dest_pid):
+            dest_pid = str(src.get("project_id") or "")
+        if not is_tmp and is_temp_project_id(dest_pid):
+            raise ValueError("持久会话不能 Fork 到临时项目中。")
+
+        src_msgs = self.list_messages(src_sid)
+        snap_obj: Optional[Dict[str, Any]] = None
+        if from_preview_snapshot:
+            snap_obj = self.get_preview_snapshot(src_sid)
+            if snap_obj is None:
+                raise KeyError("当前会话没有临时试抽快照。")
+        elif from_snapshot_id is not None:
+            snap_obj = self.get_run_snapshot(int(from_snapshot_id))
+            if snap_obj is None or snap_obj.get("session_id") != src_sid:
+                raise KeyError(f"快照不存在或不属于该会话: {from_snapshot_id}")
+
+        replayed_by_seq: Dict[int, Dict[str, Any]] = {}
+        if snap_obj is not None:
+            for rm in snap_obj.get("replayed_messages") or []:
+                if isinstance(rm, dict) and rm.get("seq") is not None:
+                    replayed_by_seq[int(rm["seq"])] = rm
+
+        kept_msgs: List[Dict[str, Any]] = []
+        for m in src_msgs:
+            mc = dict(m)
+            rm = replayed_by_seq.get(int(m["seq"]))
+            if rm is not None:
+                if "rendered_text" in rm:
+                    mc["rendered_text"] = str(rm.get("rendered_text") or "")
+                if "text" in rm:
+                    mc["text"] = str(rm.get("text") or "")
+                if isinstance(rm.get("attachments"), list):
+                    mc["attachments"] = [dict(a) for a in rm["attachments"] if isinstance(a, dict)]
+            kept_msgs.append(mc)
+            if up_to_message_id is not None and int(m["id"]) == int(up_to_message_id):
+                break
+
+        base_title = str(src.get("title") or src_sid).strip()
+        if title.strip():
+            new_title = title.strip()
+        elif from_preview_snapshot and snap_obj is not None:
+            new_title = f"{base_title} (试抽分叉)"
+        elif snap_obj is not None:
+            new_title = f"{base_title} (快照 #{snap_obj['id']} 分叉)"
+        else:
+            new_title = f"{base_title} (分叉)"
+
+        created = self.create_session(
+            title=new_title,
+            project_id=dest_pid,
+            parent_session_id=src_sid,
+            parent_snapshot_id=(
+                int(snap_obj["id"])
+                if (snap_obj is not None and not from_preview_snapshot and int(snap_obj["id"]) > 0)
+                else None
+            ),
+        )
+        new_sid = created["id"]
+        now = _now_ts()
+
+        with self._tx(temp=is_tmp) as conn:
+            id_map: Dict[int, int] = {}
+            for m in kept_msgs:
+                old_mid = int(m["id"])
+                mapped_reply = id_map.get(int(m["reply_to"])) if m.get("reply_to") is not None else None
+                ib = m.get("input_binding")
+                if isinstance(ib, dict):
+                    ib = dict(ib)
+                    tf = ib.get("text_from")
+                    if isinstance(tf, dict) and tf.get("message_id") is not None:
+                        tf_old = int(tf["message_id"])
+                        if tf_old in id_map:
+                            ib["text_from"] = {**tf, "message_id": id_map[tf_old]}
+                    if isinstance(ib.get("images_from"), list):
+                        ib["images_from"] = [
+                            (
+                                {**imf, "message_id": id_map[int(imf["message_id"])]}
+                                if isinstance(imf, dict)
+                                and imf.get("message_id") is not None
+                                and int(imf["message_id"]) in id_map
+                                else imf
+                            )
+                            for imf in ib["images_from"]
+                        ]
+                cur = conn.execute(
+                    """
+                    INSERT INTO chat_messages(
+                        session_id, seq, kind, actor_json, locked, reply_to, input_binding_json,
+                        raw_text, rendered_text, text, attachments_json, muted_from_ctx, starred,
+                        pinned_order, meta_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_sid,
+                        int(m["seq"]),
+                        m["kind"],
+                        json.dumps(m.get("actor") or {}, ensure_ascii=False),
+                        1 if m.get("locked", True) else 0,
+                        mapped_reply,
+                        json.dumps(ib, ensure_ascii=False) if isinstance(ib, dict) else None,
+                        str(m.get("raw_text") or ""),
+                        str(m.get("rendered_text") or ""),
+                        str(m.get("text") or ""),
+                        json.dumps(m.get("attachments") or [], ensure_ascii=False),
+                        1 if m.get("muted_from_ctx") else 0,
+                        1 if m.get("starred") else 0,
+                        m.get("pinned_order"),
+                        json.dumps(m.get("meta") or {}, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                id_map[old_mid] = int(cur.lastrowid)
+
+            rewritten_outputs = self._rewrite_message_id_refs(src.get("outputs") or [], id_map)
+            pidx = self._first_string_output_index(rewritten_outputs)
+            rewritten_asm = list(rewritten_outputs[pidx]["items"]) if pidx >= 0 else []
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET join_mode = ?, append_latest = ?, assembly_json = ?, outputs_json = ?,
+                    replay_config_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    src.get("join_mode") or "newline",
+                    1 if src.get("append_latest") else 0,
+                    json.dumps(rewritten_asm, ensure_ascii=False),
+                    json.dumps(rewritten_outputs, ensure_ascii=False) if src.get("has_explicit_outputs") else "[]",
+                    json.dumps(src.get("replay_config") or {}, ensure_ascii=False),
+                    now,
+                    new_sid,
+                ),
+            )
+            row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (new_sid,)).fetchone()
+            return self._hydrate_session_row(conn, row)
 
     def delete_session(self, session_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            self._preview_snapshots.pop(session_id, None)
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM chat_turns WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM run_snapshots WHERE session_id = ?", (session_id,))
             cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
             return cur.rowcount > 0
 
-    # --- Run Snapshots ---
+    # --- Single-Slot Ephemeral Preview Snapshot (Out-of-ComfyRun Studio Replay / Dry-Run) ---
+
+    def upsert_preview_snapshot(
+        self,
+        *,
+        session_id: str,
+        seed: int = 0,
+        replayed_seqs: Optional[List[int]] = None,
+        replayed_messages: Optional[List[Dict[str, Any]]] = None,
+        outputs: Optional[List[Dict[str, Any]]] = None,
+        snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Overwrite the single in-memory preview snapshot slot for `session_id` (always at most 1 per session)."""
+        sid = str(session_id or "").strip()
+        sess = self.get_session(sid)
+        now = _now_ts()
+        entry: Dict[str, Any] = {
+            "id": -1,
+            "session_id": sid,
+            "project_id": str((sess or {}).get("project_id") or ""),
+            "prompt_id": "",
+            "status": "preview",
+            "is_preview": True,
+            "pinned": False,
+            "cached_from_prev": False,
+            "is_temporary": True,
+            "seed": int(seed),
+            "trigger_source": "preview_replay",
+            "replayed_seqs": list(replayed_seqs or []),
+            "replayed_messages": list(replayed_messages or []),
+            "outputs": list(outputs or []),
+            "echo_media": [],
+            "snapshot": dict(snapshot or {}),
+            "error_node_id": "",
+            "error_message": "",
+            "started_at": now,
+            "finished_at": now,
+            "created_at": now,
+        }
+        with self._lock:
+            self._preview_snapshots[sid] = entry
+            return dict(entry)
+
+    def get_preview_snapshot(self, session_id: str) -> Optional[Dict[str, Any]]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            snap = self._preview_snapshots.get(sid)
+            return dict(snap) if snap is not None else None
+
+    def clear_preview_snapshot(self, session_id: str) -> bool:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            return self._preview_snapshots.pop(sid, None) is not None
+
+    def apply_preview_snapshot_to_session(self, session_id: str) -> Dict[str, Any]:
+        """Explicit user action: commit the session's preview snapshot replayed outputs back into the static session."""
+        sid = str(session_id or "").strip()
+        snap = self.get_preview_snapshot(sid)
+        if snap is None:
+            raise KeyError("当前会话没有可应用的临时试抽快照。")
+        replayed_msgs = snap.get("replayed_messages") or []
+        now = _now_ts()
+        updated_seqs: List[int] = []
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            for rm in replayed_msgs:
+                if not isinstance(rm, dict) or rm.get("seq") is None:
+                    continue
+                seq = int(rm["seq"])
+                row = conn.execute(
+                    "SELECT * FROM chat_messages WHERE session_id = ? AND seq = ?",
+                    (sid, seq),
+                ).fetchone()
+                if not row:
+                    continue
+                new_rendered = str(rm.get("rendered_text", row["rendered_text"]))
+                new_text = str(rm.get("text", row["text"]))
+                new_atts = (
+                    json.dumps([dict(a) for a in rm["attachments"] if isinstance(a, dict)], ensure_ascii=False)
+                    if isinstance(rm.get("attachments"), list)
+                    else row["attachments_json"]
+                )
+                conn.execute(
+                    """
+                    UPDATE chat_messages
+                    SET rendered_text = ?, text = ?, attachments_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_rendered, new_text, new_atts, now, int(row["id"])),
+                )
+                updated_seqs.append(seq)
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
+        return {"session_id": sid, "updated_seqs": updated_seqs}
+
+    # --- Run Snapshots (Bound to ComfyUI full run prompt_id; Option A: frozen + bounded retention) ---
+
+    def _enforce_snapshot_retention_locked(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        retention_limit: int = DEFAULT_SNAPSHOT_RETENTION_LIMIT,
+    ) -> int:
+        """Option A retention policy: keep at most `retention_limit` unpinned finalized snapshots per session."""
+        limit = max(1, int(retention_limit or DEFAULT_SNAPSHOT_RETENTION_LIMIT))
+        rows = conn.execute(
+            """
+            SELECT id FROM run_snapshots
+            WHERE session_id = ? AND pinned = 0 AND status != 'running'
+            ORDER BY created_at DESC, id DESC
+            """,
+            (session_id,),
+        ).fetchall()
+        if len(rows) <= limit:
+            return 0
+        to_delete = [int(r["id"]) for r in rows[limit:]]
+        placeholders = ",".join("?" for _ in to_delete)
+        cur = conn.execute(f"DELETE FROM run_snapshots WHERE id IN ({placeholders})", to_delete)
+        return int(cur.rowcount or 0)
+
+    def begin_run_snapshot(
+        self,
+        *,
+        prompt_id: str,
+        session_id: str,
+        project_id: str = "",
+        seed: int = 0,
+        trigger_source: str = "comfy_queue",
+        cached_from_prev: bool = False,
+        outputs: Optional[List[Dict[str, Any]]] = None,
+        snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Step 1 of ComfyUI run lifecycle: open (or reuse) a 'running' snapshot for `(prompt_id, session_id)`."""
+        sid = str(session_id or "").strip()
+        pid_run = str(prompt_id or "").strip()
+        sess = self.get_session(sid)
+        if sess is None:
+            sess = self.ensure_session(sid, project_id=project_id)
+        eff_project_id = str(project_id or sess.get("project_id") or "").strip()
+        now = _now_ts()
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            if pid_run:
+                existing = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE prompt_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1",
+                    (pid_run, sid),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_run_snapshot(existing)
+            cur = conn.execute(
+                """
+                INSERT INTO run_snapshots(
+                    session_id, project_id, prompt_id, status, pinned, cached_from_prev,
+                    seed, trigger_source, replayed_seqs_json, replayed_messages_json,
+                    outputs_json, echo_media_json, snapshot_json, error_node_id,
+                    error_message, started_at, finished_at, created_at
+                )
+                VALUES (?, ?, ?, 'running', 0, ?, ?, ?, '[]', '[]', ?, '[]', ?, '', '', ?, 0, ?)
+                """,
+                (
+                    sid,
+                    eff_project_id,
+                    pid_run,
+                    1 if cached_from_prev else 0,
+                    _to_sqlite_i64(seed),
+                    str(trigger_source or "comfy_queue"),
+                    json.dumps(list(outputs or []), ensure_ascii=False),
+                    json.dumps(dict(snapshot or {}), ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_run_snapshot(row)
+
+    def update_run_snapshot_execution(
+        self,
+        *,
+        prompt_id: str,
+        session_id: str,
+        project_id: str = "",
+        seed: int = 0,
+        trigger_source: str = "comfy_queue",
+        replayed_seqs: Optional[List[int]] = None,
+        replayed_messages: Optional[List[Dict[str, Any]]] = None,
+        outputs: Optional[List[Dict[str, Any]]] = None,
+        snapshot: Optional[Dict[str, Any]] = None,
+        cached_from_prev: bool = False,
+        finalize_immediately: bool = False,
+        retention_limit: int = DEFAULT_SNAPSHOT_RETENTION_LIMIT,
+    ) -> Dict[str, Any]:
+        """Step 2 of ComfyUI run lifecycle: record XCN_EveryPrompt replay output into the active run snapshot."""
+        sid = str(session_id or "").strip()
+        pid_run = str(prompt_id or "").strip()
+        sess = self.get_session(sid) or self.ensure_session(sid, project_id=project_id)
+        eff_project_id = str(project_id or sess.get("project_id") or "").strip()
+        now = _now_ts()
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            existing = None
+            if pid_run:
+                existing = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE prompt_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1",
+                    (pid_run, sid),
+                ).fetchone()
+            status_val = "completed" if finalize_immediately else "running"
+            fin_at = now if finalize_immediately else 0.0
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE run_snapshots
+                    SET project_id = CASE WHEN project_id = '' THEN ? ELSE project_id END,
+                        seed = ?,
+                        cached_from_prev = ?,
+                        replayed_seqs_json = ?,
+                        replayed_messages_json = ?,
+                        outputs_json = ?,
+                        snapshot_json = ?,
+                        status = CASE WHEN status = 'running' THEN ? ELSE status END,
+                        finished_at = CASE WHEN status = 'running' AND ? > 0 THEN ? ELSE finished_at END
+                    WHERE id = ?
+                    """,
+                    (
+                        eff_project_id,
+                        _to_sqlite_i64(seed),
+                        1 if cached_from_prev else 0,
+                        json.dumps(list(replayed_seqs or []), ensure_ascii=False),
+                        json.dumps(list(replayed_messages or []), ensure_ascii=False),
+                        json.dumps(list(outputs or []), ensure_ascii=False),
+                        json.dumps(dict(snapshot or {}), ensure_ascii=False),
+                        status_val,
+                        fin_at,
+                        fin_at,
+                        int(existing["id"]),
+                    ),
+                )
+                snap_id = int(existing["id"])
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO run_snapshots(
+                        session_id, project_id, prompt_id, status, pinned, cached_from_prev,
+                        seed, trigger_source, replayed_seqs_json, replayed_messages_json,
+                        outputs_json, echo_media_json, snapshot_json, error_node_id,
+                        error_message, started_at, finished_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, '[]', ?, '', '', ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        eff_project_id,
+                        pid_run,
+                        status_val,
+                        1 if cached_from_prev else 0,
+                        _to_sqlite_i64(seed),
+                        str(trigger_source or "comfy_queue"),
+                        json.dumps(list(replayed_seqs or []), ensure_ascii=False),
+                        json.dumps(list(replayed_messages or []), ensure_ascii=False),
+                        json.dumps(list(outputs or []), ensure_ascii=False),
+                        json.dumps(dict(snapshot or {}), ensure_ascii=False),
+                        now,
+                        fin_at,
+                        now,
+                    ),
+                )
+                snap_id = int(cur.lastrowid)
+            if finalize_immediately:
+                self._enforce_snapshot_retention_locked(conn, sid, retention_limit)
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (snap_id,)).fetchone()
+            return self._row_to_run_snapshot(row)
+
+    def append_run_snapshot_echo(
+        self,
+        *,
+        session_id: str,
+        media_items: List[Dict[str, Any]],
+        prompt_id: str = "",
+        role_name: str = "工作流回流",
+        caption: str = "",
+        node_id: str = "",
+        retention_limit: int = DEFAULT_SNAPSHOT_RETENTION_LIMIT,
+    ) -> Optional[Dict[str, Any]]:
+        """Step 3 of ComfyUI run lifecycle: attach XCN_Echo media onto the active `(prompt_id, session_id)` snapshot."""
+        sid = str(session_id or "").strip()
+        if not sid or not media_items:
+            return None
+        pid_run = str(prompt_id or "").strip()
+        sess = self.get_session(sid)
+        if sess is None:
+            return None
+        now = _now_ts()
+        enriched: List[Dict[str, Any]] = []
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            entry.setdefault("role_name", str(role_name or "工作流回流"))
+            if caption:
+                entry.setdefault("caption", str(caption))
+            if node_id:
+                entry.setdefault("node_id", str(node_id))
+            if pid_run:
+                entry.setdefault("prompt_id", pid_run)
+            entry.setdefault("created_at", now)
+            enriched.append(entry)
+        if not enriched:
+            return None
+
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            target_row = None
+            if pid_run:
+                target_row = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE prompt_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1",
+                    (pid_run, sid),
+                ).fetchone()
+            if target_row is None:
+                target_row = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE session_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+            if target_row is None:
+                eff_status = "running" if pid_run else "completed"
+                cur = conn.execute(
+                    """
+                    INSERT INTO run_snapshots(
+                        session_id, project_id, prompt_id, status, pinned, cached_from_prev,
+                        seed, trigger_source, replayed_seqs_json, replayed_messages_json,
+                        outputs_json, echo_media_json, snapshot_json, error_node_id,
+                        error_message, started_at, finished_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, 0, 1, 0, 'comfy_echo', '[]', '[]', '[]', ?, '{}', '', '', ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        str(sess.get("project_id") or ""),
+                        pid_run,
+                        eff_status,
+                        json.dumps(enriched, ensure_ascii=False),
+                        now,
+                        0.0 if eff_status == "running" else now,
+                        now,
+                    ),
+                )
+                snap_id = int(cur.lastrowid)
+                if eff_status != "running":
+                    self._enforce_snapshot_retention_locked(conn, sid, retention_limit)
+            else:
+                snap_id = int(target_row["id"])
+                try:
+                    existing_media = json.loads(target_row["echo_media_json"] or "[]")
+                    if not isinstance(existing_media, list):
+                        existing_media = []
+                except Exception:
+                    existing_media = []
+                existing_media.extend(enriched)
+                conn.execute(
+                    "UPDATE run_snapshots SET echo_media_json = ? WHERE id = ?",
+                    (json.dumps(existing_media, ensure_ascii=False), snap_id),
+                )
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (snap_id,)).fetchone()
+            return self._row_to_run_snapshot(row)
+
+    def finalize_run_snapshots_for_prompt(
+        self,
+        prompt_id: str,
+        *,
+        status: str = "completed",
+        error_node_id: str = "",
+        error_message: str = "",
+        retention_limit: int = DEFAULT_SNAPSHOT_RETENTION_LIMIT,
+    ) -> List[Dict[str, Any]]:
+        """Steps 4 & 5 of ComfyUI run lifecycle: freeze all running snapshots for `prompt_id` and enforce Option A retention."""
+        pid_run = str(prompt_id or "").strip()
+        if not pid_run:
+            return []
+        eff_status = status if status in ("completed", "error", "interrupted") else "completed"
+        now = _now_ts()
+        finalized: List[Dict[str, Any]] = []
+        for is_tmp in (False, True):
+            with self._tx(temp=is_tmp) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE prompt_id = ? AND status = 'running'",
+                    (pid_run,),
+                ).fetchall()
+                touched_sids = set()
+                for r in rows:
+                    snap_id = int(r["id"])
+                    sid = str(r["session_id"])
+                    touched_sids.add(sid)
+                    conn.execute(
+                        """
+                        UPDATE run_snapshots
+                        SET status = ?, error_node_id = ?, error_message = ?, finished_at = ?
+                        WHERE id = ?
+                        """,
+                        (eff_status, str(error_node_id or ""), str(error_message or ""), now, snap_id),
+                    )
+                    updated = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (snap_id,)).fetchone()
+                    if updated:
+                        finalized.append(self._row_to_run_snapshot(updated))
+                for sid in touched_sids:
+                    self._enforce_snapshot_retention_locked(conn, sid, retention_limit)
+        return finalized
 
     def add_run_snapshot(
         self,
@@ -2640,149 +4303,348 @@ class PromptDatabase:
         seed: int = 0,
         trigger_source: str = "comfy_queue",
         replayed_seqs: Optional[List[int]] = None,
+        replayed_messages: Optional[List[Dict[str, Any]]] = None,
         outputs: Optional[List[Dict[str, Any]]] = None,
         snapshot: Optional[Dict[str, Any]] = None,
+        prompt_id: str = "",
+        status: str = "completed",
+        retention_limit: int = DEFAULT_SNAPSHOT_RETENTION_LIMIT,
     ) -> Dict[str, Any]:
-        self.ensure_session(session_id)
+        sess = self.ensure_session(session_id)
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        eff_status = status if status in ("running", "completed", "error", "interrupted") else "completed"
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO run_snapshots(
-                    session_id, seed, trigger_source, replayed_seqs_json, outputs_json, snapshot_json, created_at
+                    session_id, project_id, prompt_id, status, pinned, cached_from_prev,
+                    seed, trigger_source, replayed_seqs_json, replayed_messages_json,
+                    outputs_json, echo_media_json, snapshot_json, error_node_id,
+                    error_message, started_at, finished_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, '[]', ?, '', '', ?, ?, ?)
                 """,
                 (
                     session_id,
+                    str(sess.get("project_id") or ""),
+                    str(prompt_id or ""),
+                    eff_status,
                     _to_sqlite_i64(seed),
                     str(trigger_source or "comfy_queue"),
                     json.dumps(list(replayed_seqs or []), ensure_ascii=False),
+                    json.dumps(list(replayed_messages or []), ensure_ascii=False),
                     json.dumps(list(outputs or []), ensure_ascii=False),
                     json.dumps(dict(snapshot or {}), ensure_ascii=False),
                     now,
+                    0.0 if eff_status == "running" else now,
+                    now,
                 ),
             )
-            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (cur.lastrowid,)).fetchone()
+            snap_id = int(cur.lastrowid)
+            if eff_status != "running":
+                self._enforce_snapshot_retention_locked(conn, session_id, retention_limit)
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (snap_id,)).fetchone()
             return self._row_to_run_snapshot(row)
 
+    def get_run_snapshot(self, snapshot_id: int) -> Optional[Dict[str, Any]]:
+        sid_int = int(snapshot_id)
+        with self._tx(temp=is_temp_row_id(sid_int)) as conn:
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (sid_int,)).fetchone()
+            return self._row_to_run_snapshot(row) if row else None
+
+    def get_latest_run_snapshot(self, session_id: str, *, prompt_id: str = "") -> Optional[Dict[str, Any]]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            if prompt_id:
+                row = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE session_id = ? AND prompt_id = ? ORDER BY id DESC LIMIT 1",
+                    (sid, prompt_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM run_snapshots WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+            return self._row_to_run_snapshot(row) if row else None
+
     def list_run_snapshots(
-        self, session_id: str, limit: int = 20, *, exclude_final_only: bool = False,
+        self, session_id: str, limit: int = 30, *, exclude_final_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        if not exclude_final_only:
-            self.ensure_session(session_id)
+        sid = str(session_id or "").strip()
+        if not sid:
+            return []
         privacy_filter = f"AND {_PUBLIC_SNAPSHOT_SESSION}" if exclude_final_only else ""
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
             rows = conn.execute(
                 f"""
                 SELECT rs.* FROM run_snapshots rs
                 LEFT JOIN chat_sessions s ON s.id = rs.session_id
                 WHERE rs.session_id = ? {privacy_filter}
-                ORDER BY rs.created_at DESC, rs.id DESC LIMIT ?
+                ORDER BY CASE WHEN rs.status = 'running' THEN 0 ELSE 1 END,
+                         rs.pinned DESC, rs.created_at DESC, rs.id DESC
+                LIMIT ?
                 """,
-                (session_id, int(limit)),
+                (sid, int(limit)),
             ).fetchall()
             return [self._row_to_run_snapshot(r) for r in rows]
+
+    def set_run_snapshot_pinned(self, snapshot_id: int, pinned: bool) -> Optional[Dict[str, Any]]:
+        sid_int = int(snapshot_id)
+        with self._tx(temp=is_temp_row_id(sid_int)) as conn:
+            cur = conn.execute(
+                "UPDATE run_snapshots SET pinned = ? WHERE id = ?",
+                (1 if pinned else 0, sid_int),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM run_snapshots WHERE id = ?", (sid_int,)).fetchone()
+            return self._row_to_run_snapshot(row) if row else None
+
+    def delete_run_snapshot(self, snapshot_id: int) -> bool:
+        sid_int = int(snapshot_id)
+        with self._tx(temp=is_temp_row_id(sid_int)) as conn:
+            cur = conn.execute("DELETE FROM run_snapshots WHERE id = ?", (sid_int,))
+            return cur.rowcount > 0
+
+    def prune_unpinned_run_snapshots(self, session_id: str, *, keep_latest: int = 0) -> int:
+        """Delete unpinned finalized snapshots for a session, optionally keeping the newest `keep_latest`."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            rows = conn.execute(
+                """
+                SELECT id FROM run_snapshots
+                WHERE session_id = ? AND pinned = 0 AND status != 'running'
+                ORDER BY created_at DESC, id DESC
+                """,
+                (sid,),
+            ).fetchall()
+            keep = max(0, int(keep_latest))
+            to_delete = [int(r["id"]) for r in rows[keep:]]
+            if not to_delete:
+                return 0
+            placeholders = ",".join("?" for _ in to_delete)
+            cur = conn.execute(f"DELETE FROM run_snapshots WHERE id IN ({placeholders})", to_delete)
+            return int(cur.rowcount or 0)
+
+    def apply_run_snapshot_to_session(self, snapshot_id: int) -> Dict[str, Any]:
+        """Explicit user action: apply a snapshot's dynamic replayed message outputs back into its static session."""
+        snap = self.get_run_snapshot(int(snapshot_id))
+        if snap is None:
+            raise KeyError(f"快照不存在: {snapshot_id}")
+        sid = snap["session_id"]
+        replayed_msgs = snap.get("replayed_messages") or []
+        now = _now_ts()
+        updated_seqs: List[int] = []
+        with self._tx(temp=is_temp_session_id(sid)) as conn:
+            for rm in replayed_msgs:
+                if not isinstance(rm, dict) or rm.get("seq") is None:
+                    continue
+                seq = int(rm["seq"])
+                row = conn.execute(
+                    "SELECT * FROM chat_messages WHERE session_id = ? AND seq = ?",
+                    (sid, seq),
+                ).fetchone()
+                if not row:
+                    continue
+                new_rendered = str(rm.get("rendered_text", row["rendered_text"]))
+                new_text = str(rm.get("text", row["text"]))
+                new_atts = (
+                    json.dumps([dict(a) for a in rm["attachments"] if isinstance(a, dict)], ensure_ascii=False)
+                    if isinstance(rm.get("attachments"), list)
+                    else row["attachments_json"]
+                )
+                conn.execute(
+                    """
+                    UPDATE chat_messages
+                    SET rendered_text = ?, text = ?, attachments_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_rendered, new_text, new_atts, now, int(row["id"])),
+                )
+                updated_seqs.append(seq)
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, sid))
+        return {"session_id": sid, "snapshot_id": int(snapshot_id), "updated_seqs": updated_seqs}
+
+    def pin_snapshot_echo_to_session(
+        self,
+        snapshot_id: int,
+        *,
+        media_index: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Explicit user action: materialize Echo media from a run snapshot into a static session message."""
+        snap = self.get_run_snapshot(int(snapshot_id))
+        if snap is None:
+            raise KeyError(f"快照不存在: {snapshot_id}")
+        sid = snap["session_id"]
+        media = list(snap.get("echo_media") or [])
+        if not media:
+            raise ValueError("该快照中没有可固定进会话的回流媒体。")
+        if media_index is not None:
+            idx = int(media_index)
+            if idx < 0 or idx >= len(media):
+                raise ValueError(f"媒体索引超出范围: {idx}")
+            chosen = [media[idx]]
+        else:
+            chosen = media
+
+        first = chosen[0] if isinstance(chosen[0], dict) else {}
+        role_name = str(first.get("role_name") or "工作流回流").strip() or "工作流回流"
+        caption = str(first.get("caption") or "").strip()
+        if not caption:
+            img_cnt = sum(1 for a in chosen if a.get("media_type") != "video")
+            vid_cnt = sum(1 for a in chosen if a.get("media_type") == "video")
+            parts = []
+            if img_cnt:
+                parts.append(f"{img_cnt} 张图片")
+            if vid_cnt:
+                parts.append(f"{vid_cnt} 个视频")
+            caption = f"来自快照 #{snap['id']} 的固定回流产物（{' / '.join(parts) or '媒体'}）"
+
+        actor = {
+            "id": f"echo:{safe_resource_slug(role_name, fallback='echo')}",
+            "name": role_name,
+            "origin": "echo",
+            "protocol": "ECHO",
+        }
+        msg = self.add_message(
+            session_id=sid,
+            kind="agent",
+            actor=actor,
+            raw_text=caption,
+            rendered_text=caption,
+            text=caption,
+            attachments=chosen,
+            locked=True,
+            muted_from_ctx=True,
+            meta={
+                "replayable": False,
+                "source": "snapshot_echo_pin",
+                "snapshot_id": int(snap["id"]),
+                "prompt_id": str(snap.get("prompt_id") or ""),
+                "echo_role": role_name,
+            },
+        )
+        return {"session_id": sid, "snapshot_id": int(snap["id"]), "message": msg}
 
     def list_all_run_snapshots(
         self, session_id: str = "", limit: int = 50, *, exclude_final_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        """List recent run snapshots across all sessions (or a single session/alias), enriched with session_title."""
+        """List recent run snapshots across sessions (or a single session/alias), enriched with session_title."""
         sid_raw = str(session_id or "").strip()
         target_sid = ""
         if sid_raw:
             resolved = self.resolve_session_id(sid_raw)
             target_sid = resolved if resolved else sid_raw
-        conditions = []
-        params = []
-        if target_sid:
-            conditions.append("rs.session_id = ?")
-            params.append(target_sid)
-        if exclude_final_only:
-            conditions.append(_PUBLIC_SNAPSHOT_SESSION)
-        where = "WHERE " + " AND ".join(conditions) if conditions else ""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT rs.*, COALESCE(s.title, '') AS session_title
-                FROM run_snapshots rs
-                LEFT JOIN chat_sessions s ON s.id = rs.session_id
-                {where}
-                ORDER BY rs.created_at DESC, rs.id DESC
-                LIMIT ?
-                """,
-                (*params, int(limit)),
-            ).fetchall()
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                item = self._row_to_run_snapshot(r)
-                item["session_title"] = str(r["session_title"] or "")
-                out.append(item)
-            return out
+        stores = (True,) if (target_sid and is_temp_session_id(target_sid)) else (False, True)
+        out: List[Dict[str, Any]] = []
+        for is_tmp in stores:
+            conditions = []
+            params: List[Any] = []
+            if target_sid:
+                conditions.append("rs.session_id = ?")
+                params.append(target_sid)
+            if exclude_final_only:
+                conditions.append(_PUBLIC_SNAPSHOT_SESSION)
+            where = "WHERE " + " AND ".join(conditions) if conditions else ""
+            with self._tx(temp=is_tmp) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT rs.*, COALESCE(s.title, '') AS session_title
+                    FROM run_snapshots rs
+                    LEFT JOIN chat_sessions s ON s.id = rs.session_id
+                    {where}
+                    ORDER BY rs.created_at DESC, rs.id DESC
+                    LIMIT ?
+                    """,
+                    (*params, int(limit)),
+                ).fetchall()
+                for r in rows:
+                    item = self._row_to_run_snapshot(r)
+                    item["session_title"] = str(r["session_title"] or "")
+                    out.append(item)
+        out.sort(key=lambda x: (-float(x.get("created_at") or 0.0), -int(x.get("id") or 0)))
+        return out[: int(limit)]
 
     def find_sessions_for_attachment(self, filename: str) -> List[Dict[str, Any]]:
-        """Find sessions that reference an attachment in messages, image bindings, or outputs."""
+        """Find sessions (persistent and temporary) referencing an attachment in messages, bindings, outputs, or snapshots."""
         fname = Path(str(filename or "")).name
         if not fname:
             return []
-        matched_ids = set()
-        with self._lock, self._connect() as conn:
-            msg_rows = conn.execute(
-                """
-                SELECT session_id, attachments_json, input_binding_json FROM chat_messages
-                WHERE attachments_json LIKE ? OR input_binding_json LIKE ?
-                """,
-                (f"%{fname}%", f"%{fname}%"),
-            ).fetchall()
-            for r in msg_rows:
-                try:
-                    atts = json.loads(r["attachments_json"] or "[]")
-                    if any(isinstance(a, dict) and Path(str(a.get("filename") or "")).name == fname for a in atts):
-                        matched_ids.add(r["session_id"])
-                        continue
-                except Exception:
-                    pass
-                try:
-                    binding = json.loads(r["input_binding_json"] or "{}")
-                    if any(
-                        isinstance(src, dict)
-                        and str(src.get("type") or "").lower() in ("attachment", "message")
-                        and Path(str(src.get("filename") or "")).name == fname
-                        for src in binding.get("images_from") or []
-                    ):
-                        matched_ids.add(r["session_id"])
-                except (AttributeError, TypeError, ValueError):
-                    pass
-            sess_rows = conn.execute(
-                "SELECT * FROM chat_sessions WHERE outputs_json LIKE ?",
-                (f"%{fname}%",),
-            ).fetchall()
-            for r in sess_rows:
-                try:
-                    outs = json.loads(r["outputs_json"] or "[]")
-                    if any(
-                        isinstance(o, dict)
-                        and o.get("kind") == "image"
-                        and Path(str(o.get("filename") or "")).name == fname
-                        for o in outs
-                    ):
-                        matched_ids.add(r["id"])
-                except Exception:
-                    pass
-            if not matched_ids:
-                return []
-            placeholders = ",".join("?" for _ in matched_ids)
-            rows = conn.execute(
-                f"SELECT * FROM chat_sessions WHERE id IN ({placeholders})",
-                tuple(matched_ids),
-            ).fetchall()
-            return [self._row_to_session(r) for r in rows]
+        results: List[Dict[str, Any]] = []
+        for is_tmp in (False, True):
+            matched_ids = set()
+            with self._tx(temp=is_tmp) as conn:
+                msg_rows = conn.execute(
+                    """
+                    SELECT session_id, attachments_json, input_binding_json FROM chat_messages
+                    WHERE attachments_json LIKE ? OR input_binding_json LIKE ?
+                    """,
+                    (f"%{fname}%", f"%{fname}%"),
+                ).fetchall()
+                for r in msg_rows:
+                    try:
+                        atts = json.loads(r["attachments_json"] or "[]")
+                        if any(isinstance(a, dict) and Path(str(a.get("filename") or "")).name == fname for a in atts):
+                            matched_ids.add(r["session_id"])
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        binding = json.loads(r["input_binding_json"] or "{}")
+                        if any(
+                            isinstance(src, dict)
+                            and str(src.get("type") or "").lower() in ("attachment", "message")
+                            and Path(str(src.get("filename") or "")).name == fname
+                            for src in binding.get("images_from") or []
+                        ):
+                            matched_ids.add(r["session_id"])
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                snap_rows = conn.execute(
+                    "SELECT session_id, echo_media_json FROM run_snapshots WHERE echo_media_json LIKE ?",
+                    (f"%{fname}%",),
+                ).fetchall()
+                for r in snap_rows:
+                    try:
+                        media = json.loads(r["echo_media_json"] or "[]")
+                        if any(isinstance(a, dict) and Path(str(a.get("filename") or "")).name == fname for a in media):
+                            matched_ids.add(r["session_id"])
+                    except Exception:
+                        pass
+                sess_rows = conn.execute(
+                    "SELECT * FROM chat_sessions WHERE outputs_json LIKE ?",
+                    (f"%{fname}%",),
+                ).fetchall()
+                for r in sess_rows:
+                    try:
+                        outs = json.loads(r["outputs_json"] or "[]")
+                        if any(
+                            isinstance(o, dict)
+                            and o.get("kind") == "image"
+                            and Path(str(o.get("filename") or "")).name == fname
+                            for o in outs
+                        ):
+                            matched_ids.add(r["id"])
+                    except Exception:
+                        pass
+                if matched_ids:
+                    placeholders = ",".join("?" for _ in matched_ids)
+                    rows = conn.execute(
+                        f"SELECT * FROM chat_sessions WHERE id IN ({placeholders})",
+                        tuple(matched_ids),
+                    ).fetchall()
+                    results.extend(self._row_to_session(r) for r in rows)
+        return results
 
     # --- Atomic Messages CRUD (QAAAAAA) ---
 
     def list_messages(self, session_id: str) -> List[Dict[str, Any]]:
         self.ensure_session(session_id)
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             rows = conn.execute(
                 "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
                 (session_id,),
@@ -2790,7 +4652,7 @@ class PromptDatabase:
             return [self._row_to_message(r) for r in rows]
 
     def get_message(self, message_id: int) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_row_id(message_id)) as conn:
             row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(message_id),)).fetchone()
             return self._row_to_message(row) if row else None
 
@@ -2824,7 +4686,7 @@ class PromptDatabase:
         )
         eff_locked = True if not is_replayable else bool(locked)
 
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             max_seq = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE session_id = ?",
                 (session_id,),
@@ -2952,8 +4814,10 @@ class PromptDatabase:
         mark_edited: bool = True,
         expected_updated_at: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        is_tmp = is_temp_row_id(message_id)
+        with self._tx(temp=is_tmp) as conn:
+            if not is_tmp:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(message_id),)).fetchone()
             if not row:
                 return None
@@ -3130,8 +4994,10 @@ class PromptDatabase:
         if not pending_updates:
             return [], []
         now = _now_ts()
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        is_tmp = is_temp_row_id(pending_updates[0][0])
+        with self._tx(temp=is_tmp) as conn:
+            if not is_tmp:
+                conn.execute("BEGIN IMMEDIATE")
             prepared: List[Tuple[int, int, str, str, str, str, str, bool, Any]] = []
             for p_mid, p_mseq, p_patch, p_exp_ts, p_is_fb in pending_updates:
                 row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(p_mid),)).fetchone()
@@ -3209,7 +5075,7 @@ class PromptDatabase:
 
     def delete_message(self, message_id: int) -> bool:
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_row_id(message_id)) as conn:
             row = conn.execute(
                 "SELECT session_id, meta_json FROM chat_messages WHERE id = ?", (int(message_id),)
             ).fetchone()
@@ -3239,7 +5105,7 @@ class PromptDatabase:
     def lock_all_messages(self, session_id: str) -> List[Dict[str, Any]]:
         self.ensure_session(session_id)
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             conn.execute(
                 "UPDATE chat_messages SET locked = 1, updated_at = ? WHERE session_id = ?",
                 (now, session_id),
@@ -3583,7 +5449,7 @@ class PromptDatabase:
 
     def clear_pins(self, session_id: str) -> None:
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             conn.execute("UPDATE chat_messages SET pinned_order = NULL WHERE session_id = ?", (session_id,))
             srow = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
             outputs_json = "[]"
@@ -3614,7 +5480,7 @@ class PromptDatabase:
                 seen.add(tid)
                 ordered_ids.append(tid)
 
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_session_id(session_id)) as conn:
             existing_pinned = [
                 int(r["id"])
                 for r in conn.execute(
@@ -3663,7 +5529,7 @@ class PromptDatabase:
 
     def delete_turn(self, turn_id: int) -> bool:
         now = _now_ts()
-        with self._lock, self._connect() as conn:
+        with self._tx(temp=is_temp_row_id(turn_id)) as conn:
             row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (int(turn_id),)).fetchone()
             if not row:
                 return False

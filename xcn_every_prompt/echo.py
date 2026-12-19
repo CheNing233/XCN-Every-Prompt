@@ -16,11 +16,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .database import PromptDatabase, get_database
+from .database import PromptDatabase, get_database, is_temp_session_id
 from .engines.wd14_engine import normalize_to_pil
 from .image_meta import build_pnginfo
 from .pipeline import AttachmentStore, PromptPipeline, get_pipeline, parse_composer_state
 from .resource_files import safe_resource_slug
+from .run_lifecycle import get_run_lifecycle_manager
 
 logger = logging.getLogger("xcn_every_prompt.echo")
 
@@ -580,14 +581,21 @@ def record_echo_message(
     extra_pnginfo: Any = None,
     node_id: str = "",
     prompt_id: str = "",
+    target_mode: str = "snapshot",
     pipeline: Optional[PromptPipeline] = None,
     comfy_output_dir: Optional[Path] = None,
     emit_event: bool = True,
 ) -> Dict[str, Any]:
-    """Persist echoed images/videos into a session as a passive ECHO Role message and broadcast live update."""
+    """Attach echoed images/videos onto the active run snapshot (`target_mode='snapshot'`)
+    or explicitly materialize into a static session message (`target_mode='message'`)."""
     pipe = pipeline if pipeline is not None else get_pipeline()
     db = pipe.db
     store = pipe.attachments
+
+    resolved_sid = db.resolve_session_id(session_id) or str(session_id or "default").strip() or "default"
+    if db.get_session(resolved_sid) is None:
+        db.ensure_session(resolved_sid)
+    is_tmp_sess = is_temp_session_id(resolved_sid)
 
     eff_filename = str(filename if filename is not None else (filename_prefix or "XCN_Echo")).strip() or "XCN_Echo"
     _, safe_stem = _split_output_path_and_stem(output_path, eff_filename, fallback_stem="XCN_Echo")
@@ -646,7 +654,12 @@ def record_echo_message(
         else None
     )
     for idx, pil_img in enumerate(pil_list, start=1):
-        att = store.save_pil(pil_img, original_name=f"{safe_stem}_{idx:02d}.png", pnginfo=att_pnginfo)
+        att = store.save_pil(
+            pil_img,
+            original_name=f"{safe_stem}_{idx:02d}.png",
+            pnginfo=att_pnginfo,
+            temporary=is_tmp_sess,
+        )
         att["media_type"] = "image"
         att["mime"] = "image/png"
         att["source"] = "echo"
@@ -678,7 +691,12 @@ def record_echo_message(
                 extra_pnginfo=extra_pnginfo,
             )
             for idx, pil_img in enumerate(_iter_pil_images(video), start=1):
-                att = store.save_pil(pil_img, original_name=f"{safe_stem}_frame_{idx:02d}.png", pnginfo=vid_pnginfo)
+                att = store.save_pil(
+                    pil_img,
+                    original_name=f"{safe_stem}_frame_{idx:02d}.png",
+                    pnginfo=vid_pnginfo,
+                    temporary=is_tmp_sess,
+                )
                 att["media_type"] = "image"
                 att["mime"] = "image/png"
                 att["source"] = "echo"
@@ -715,8 +733,28 @@ def record_echo_message(
     else:
         media_kind = "text"
 
-    resolved_sid = db.resolve_session_id(session_id) or str(session_id or "default").strip() or "default"
-    db.ensure_session(resolved_sid)
+    eff_mode = str(target_mode or "snapshot").strip().lower()
+    if eff_mode == "snapshot":
+        lifecycle = get_run_lifecycle_manager()
+        eff_prompt_id = str(prompt_id or "").strip() or lifecycle.get_active_prompt_id()
+        snap = lifecycle.on_echo_received(
+            session_id=resolved_sid,
+            media_items=collected_atts,
+            prompt_id=eff_prompt_id,
+            role_name=clean_role_name,
+            caption=(caption or "").strip(),
+            node_id=str(node_id or ""),
+            pipeline=pipe,
+        )
+        return {
+            "session_id": resolved_sid,
+            "snapshot": snap,
+            "message": None,
+            "actor": actor,
+            "attachments": collected_atts,
+            "ui_images": ui_images,
+            "ui_videos": ui_videos,
+        }
 
     meta: Dict[str, Any] = {
         "engine": actor["id"],
@@ -762,6 +800,7 @@ def record_echo_message(
 
     return {
         "session_id": resolved_sid,
+        "snapshot": None,
         "message": msg,
         "actor": actor,
         "attachments": collected_atts,

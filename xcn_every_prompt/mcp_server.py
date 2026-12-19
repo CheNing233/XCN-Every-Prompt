@@ -187,11 +187,12 @@ def cancel_remote_run(run_id: str) -> None:
 MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "xcn_list_sessions",
-        "description": "列出 XCN Every Prompt 会话列表，画布当前聚焦的活跃会话置顶。final_only 隐私会话会自动脱敏。",
+        "description": "列出 XCN Every Prompt 会话列表（含所属工作流项目信息），画布当前聚焦的活跃会话置顶。final_only 隐私会话会自动脱敏。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "project_id": {"type": "string", "description": "可选：按工作流项目 ID 筛选会话"},
             },
         },
     },
@@ -809,7 +810,8 @@ def _tool_list_sessions(
     except (TypeError, ValueError):
         limit = 20
 
-    sessions = db.list_sessions_with_focus(limit=limit)
+    project_filter = str(args.get("project_id") or "").strip() or None
+    sessions = db.list_sessions_with_focus(limit=limit, project_id=project_filter, ensure_default=False)
     out_items: List[Dict[str, Any]] = []
     for s in sessions:
         sid = s["id"]
@@ -819,12 +821,16 @@ def _tool_list_sessions(
                 "id": sid,
                 "alias": s.get("alias") or "",
                 "title": s.get("title") or sid,
+                "project_id": s.get("project_id") or "",
+                "project_name": s.get("project_name") or "",
+                "is_temporary": bool(s.get("is_temporary", False)),
                 "focused": bool(s.get("focused", False)),
                 "focused_node_id": s.get("focused_node_id") or "",
                 "focused_node_title": s.get("focused_node_title") or "",
                 "snapshot_mode": "final_only",
                 "privacy_mode": "final_only",
                 "message_count": s.get("message_count", 0),
+                "snapshot_count": s.get("snapshot_count", 0),
                 "outputs_summary": [
                     {"id": o.get("id"), "name": o.get("name"), "kind": o.get("kind"), "redacted": True}
                     for o in (s.get("outputs") or [])
@@ -853,12 +859,16 @@ def _tool_list_sessions(
                 "id": sid,
                 "alias": s.get("alias") or "",
                 "title": s.get("title") or sid,
+                "project_id": s.get("project_id") or "",
+                "project_name": s.get("project_name") or "",
+                "is_temporary": bool(s.get("is_temporary", False)),
                 "focused": bool(s.get("focused", False)),
                 "focused_node_id": s.get("focused_node_id") or "",
                 "focused_node_title": s.get("focused_node_title") or "",
                 "snapshot_mode": s.get("privacy_mode") or "session",
                 "privacy_mode": s.get("privacy_mode") or "session",
                 "message_count": s.get("message_count", len(msgs)),
+                "snapshot_count": s.get("snapshot_count", 0),
                 "outputs_summary": [
                     {
                         "id": o.get("id"),

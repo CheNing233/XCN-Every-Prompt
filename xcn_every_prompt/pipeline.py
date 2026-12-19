@@ -150,29 +150,63 @@ def _is_transient_api_error(exc: Exception) -> bool:
 
 
 class AttachmentStore:
-    """Safe local storage for image attachments pasted/dropped into the Composer node."""
+    """Safe local storage for image attachments pasted/dropped into the Composer node.
 
-    def __init__(self, base_dir: Optional[Path] = None) -> None:
-        self.base_dir = Path(base_dir) if base_dir else get_config_manager().attachments_dir
+    - Persistent sessions store attachments in `runtime/attachments/`.
+    - Ephemeral in-memory temporary sessions store attachments in `runtime/tmp_sessions/`,
+      which is wiped automatically on ComfyUI startup and promoted on `isPersisted=true`.
+    """
+
+    def __init__(self, base_dir: Optional[Path] = None, tmp_dir: Optional[Path] = None) -> None:
+        cfg_mgr = get_config_manager()
+        self.base_dir = Path(base_dir) if base_dir else cfg_mgr.attachments_dir
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        if tmp_dir is not None:
+            self.tmp_dir = Path(tmp_dir)
+        elif base_dir is not None:
+            self.tmp_dir = self.base_dir.parent / "tmp_sessions"
+        else:
+            self.tmp_dir = cfg_mgr.layout.tmp_sessions_dir
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    def resolve_safe(self, filename: str) -> Optional[Path]:
-        name = Path(str(filename or "")).name
+    def reset_tmp_dir(self) -> None:
+        """Clear all ephemeral temporary session attachments (called on ComfyUI startup)."""
+        import shutil
+
+        try:
+            if self.tmp_dir.exists():
+                shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _resolve_in_root(root: Path, name: str) -> Optional[Path]:
         if not name or not SAFE_ATTACHMENT_NAME_RE.match(name):
             return None
-        candidate = (self.base_dir / name).resolve()
+        candidate = (root / name).resolve()
         try:
-            candidate.relative_to(self.base_dir.resolve())
+            candidate.relative_to(root.resolve())
         except ValueError:
             return None
         return candidate if candidate.is_file() else None
 
-    def save_bytes(self, data: bytes, original_name: str = "image.png") -> Dict[str, Any]:
+    def resolve_safe(self, filename: str) -> Optional[Path]:
+        name = Path(str(filename or "")).name
+        found = self._resolve_in_root(self.base_dir, name)
+        if found is not None:
+            return found
+        return self._resolve_in_root(self.tmp_dir, name)
+
+    def save_bytes(self, data: bytes, original_name: str = "image.png", *, temporary: bool = False) -> Dict[str, Any]:
         ext = Path(original_name).suffix.lower()
         if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
             ext = ".png"
-        fname = f"att_{uuid.uuid4().hex[:12]}{ext}"
-        dest = self.base_dir / fname
+        prefix = "tmpatt_" if temporary else "att_"
+        fname = f"{prefix}{uuid.uuid4().hex[:12]}{ext}"
+        target_dir = self.tmp_dir if temporary else self.base_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / fname
         dest.write_bytes(data)
         w, h = _probe_image_dimensions(dest)
         meta: Dict[str, Any] = {
@@ -181,12 +215,21 @@ class AttachmentStore:
             "url": f"/xcn_every_prompt/attachments/{fname}",
             "size_kb": round(len(data) / 1024, 1),
         }
+        if temporary:
+            meta["temporary"] = True
         if w is not None and h is not None:
             meta["width"] = w
             meta["height"] = h
         return meta
 
-    def save_pil(self, pil_img: Any, original_name: str = "wired_image.png", pnginfo: Any = None) -> Dict[str, Any]:
+    def save_pil(
+        self,
+        pil_img: Any,
+        original_name: str = "wired_image.png",
+        pnginfo: Any = None,
+        *,
+        temporary: bool = False,
+    ) -> Dict[str, Any]:
         import io
 
         buf = io.BytesIO()
@@ -194,7 +237,23 @@ class AttachmentStore:
             pil_img.save(buf, format="PNG", pnginfo=pnginfo)
         else:
             pil_img.save(buf, format="PNG")
-        return self.save_bytes(buf.getvalue(), original_name)
+        return self.save_bytes(buf.getvalue(), original_name, temporary=temporary)
+
+    def promote_attachment(self, filename: str) -> bool:
+        """Move an ephemeral attachment from `tmp_sessions/` into persistent `attachments/`."""
+        import shutil
+
+        name = Path(str(filename or "")).name
+        src = self._resolve_in_root(self.tmp_dir, name)
+        if src is None:
+            return False
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.base_dir / name
+        try:
+            shutil.move(str(src), str(dest))
+            return True
+        except OSError:
+            return False
 
     def delete(self, filename: str) -> bool:
         target = self.resolve_safe(filename)
@@ -367,7 +426,12 @@ class PromptPipeline:
         self.wildcards = wildcards or get_wildcard_engine()
         self.wd14 = wd14 or get_wd14_engine()
         self.llm = llm or get_llm_engine()
-        self.attachments = attachments or AttachmentStore(self.config_manager.attachments_dir)
+        self.attachments = attachments or AttachmentStore(
+            self.config_manager.attachments_dir,
+            tmp_dir=self.config_manager.layout.tmp_sessions_dir,
+        )
+        if attachments is None:
+            self.attachments.reset_tmp_dir()
         self._local_exec_lock = threading.Lock()
         self._diag_lock = threading.Lock()
         self._last_diagnostics: Dict[str, Dict[str, Any]] = {}
@@ -1126,6 +1190,7 @@ class PromptPipeline:
         draft_prompt: str = "",
         seed: int = 0,
         external_text: str = "",
+        messages_override: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Evaluate all outputs O(String, j) = F_j(S) and O(Image, k) = F_k(S) for session S."""
         state = parse_composer_state(composer_state)
@@ -1212,7 +1277,7 @@ class PromptPipeline:
             }
 
         session = self.db.ensure_session(session_id)
-        messages = self.db.list_messages(session_id)
+        messages = list(messages_override) if messages_override is not None else self.db.list_messages(session_id)
         messages_by_id = {int(m["id"]): m for m in messages}
         turns = self.db.project_turns_from_messages(messages)
         turns_by_id = {int(t["id"]): t for t in turns}
@@ -2408,6 +2473,7 @@ class PromptPipeline:
         composer_state: Any = None,
         fallback_policy_default: Optional[str] = None,
         max_images_override: Optional[int] = None,
+        commit_to_session: bool = True,
     ) -> Dict[str, Any]:
         """Sequentially replay unlocked messages #1..#N while respecting locked boundaries & 4-layer fallbacks."""
         state = parse_composer_state(composer_state)
@@ -2962,47 +3028,104 @@ class PromptPipeline:
                     meta["status"] = "error"
                     meta["error_code"] = code
                     meta["error_message"] = str(exc)
-                    try:
-                        self.db.update_message(
-                            mid,
-                            {"meta": meta},
-                            mark_edited=False,
-                            expected_updated_at=msg.get("updated_at"),
-                        )
-                    except MessageUpdateConflict:
-                        # Preserve a concurrent edit when recording the replay error.
-                        pass
+                    if commit_to_session:
+                        try:
+                            self.db.update_message(
+                                mid,
+                                {"meta": meta},
+                                mark_edited=False,
+                                expected_updated_at=msg.get("updated_at"),
+                            )
+                        except MessageUpdateConflict:
+                            # Preserve a concurrent edit when recording the replay error.
+                            pass
                     self.set_last_diagnostic(session_id, diag)
                     raise ReplayContractError(diag) from exc
 
-            # Atomically verify no concurrent manual edits occurred and commit staged updates
-            try:
-                replayed_seqs, fallback_seqs = self.db.commit_replay_updates(pending_updates)
-            except ValueError as exc:
-                diag = {
-                    "ok": False,
-                    "code": "CONCURRENT_EDIT_CONFLICT",
-                    "expected": "unmodified messages during replay",
-                    "actual": str(exc),
-                    "hint": str(exc),
+            # Build dynamic replayed message payloads (for snapshot recording and/or optional static commit)
+            patch_by_id: Dict[int, Dict[str, Any]] = {}
+            replayed_messages_delta: List[Dict[str, Any]] = []
+            replayed_seqs: List[int] = []
+            fallback_seqs: List[int] = []
+            for p_mid, p_mseq, p_patch, _p_exp_ts, p_is_fb in pending_updates:
+                orig_m = msg_by_id_all.get(int(p_mid)) or {}
+                merged_meta = dict(orig_m.get("meta") or {})
+                if isinstance(p_patch.get("meta"), dict):
+                    merged_meta.update(p_patch["meta"])
+                for ck in p_patch.get("clear_meta_keys") or []:
+                    merged_meta.pop(str(ck), None)
+                staged_copy = {
+                    **orig_m,
+                    "rendered_text": str(p_patch.get("rendered_text", orig_m.get("rendered_text", ""))),
+                    "text": str(p_patch.get("text", orig_m.get("text", ""))),
+                    "attachments": (
+                        [dict(a) for a in p_patch["attachments"] if isinstance(a, dict)]
+                        if isinstance(p_patch.get("attachments"), list)
+                        else list(orig_m.get("attachments") or [])
+                    ),
+                    "meta": merged_meta,
                 }
-                self.set_last_diagnostic(session_id, diag)
-                raise ReplayContractError(diag) from exc
+                patch_by_id[int(p_mid)] = staged_copy
+                replayed_messages_delta.append(
+                    {
+                        "id": int(p_mid),
+                        "seq": int(p_mseq),
+                        "kind": str(orig_m.get("kind") or "agent"),
+                        "actor": dict(orig_m.get("actor") or {}),
+                        "rendered_text": staged_copy["rendered_text"],
+                        "text": staged_copy["text"],
+                        "attachments": staged_copy["attachments"],
+                        "fallback_used": bool(p_is_fb),
+                    }
+                )
+                if p_is_fb:
+                    fallback_seqs.append(int(p_mseq))
+                else:
+                    replayed_seqs.append(int(p_mseq))
 
-            self.set_last_diagnostic(session_id, None)
-            assembled = self.assemble_session_output(
-                session_id,
-                composer_state=state,
-                seed=seed,
-                external_text=external_text,
-            )
+            if commit_to_session:
+                # Atomically verify no concurrent manual edits occurred and commit staged updates into static session
+                try:
+                    replayed_seqs, fallback_seqs = self.db.commit_replay_updates(pending_updates)
+                except ValueError as exc:
+                    diag = {
+                        "ok": False,
+                        "code": "CONCURRENT_EDIT_CONFLICT",
+                        "expected": "unmodified messages during replay",
+                        "actual": str(exc),
+                        "hint": str(exc),
+                    }
+                    self.set_last_diagnostic(session_id, diag)
+                    raise ReplayContractError(diag) from exc
+
+                self.set_last_diagnostic(session_id, None)
+                final_messages = self.db.list_messages(session_id)
+                assembled = self.assemble_session_output(
+                    session_id,
+                    composer_state=state,
+                    seed=seed,
+                    external_text=external_text,
+                )
+            else:
+                # Read-only replay (Session -> Snapshot): keep static chat_messages untouched!
+                self.set_last_diagnostic(session_id, None)
+                final_messages = [patch_by_id.get(int(m["id"]), m) for m in all_messages]
+                assembled = self.assemble_session_output(
+                    session_id,
+                    composer_state=state,
+                    seed=seed,
+                    external_text=external_text,
+                    messages_override=final_messages,
+                )
+
             return {
                 "ok": True,
                 "session_id": session_id,
                 "replayed_seqs": replayed_seqs,
                 "fallback_seqs": fallback_seqs,
+                "replayed_messages": replayed_messages_delta,
                 "dependency_notices": dependency_notices,
-                "messages": self.db.list_messages(session_id),
+                "messages": final_messages,
                 "assembled": assembled,
                 "prompt": assembled["prompt"],
                 "negative": assembled["negative"],
@@ -3030,6 +3153,7 @@ class PromptPipeline:
         composer_state: Any = None,
         wired_image: Any = None,
         external_text: Optional[str] = None,
+        commit_to_session: bool = False,
     ) -> Dict[str, Any]:
         """ComfyUI Queue execution entrypoint honoring strict 4-way precedence."""
         state = parse_composer_state(composer_state)
@@ -3082,6 +3206,7 @@ class PromptPipeline:
                 external_text=external_text or "",
                 wired_image=wired_image,
                 composer_state=state,
+                commit_to_session=commit_to_session,
             )
             assembled = replay_res["assembled"]
             history_entry = None
@@ -3099,6 +3224,7 @@ class PromptPipeline:
                 "turn": None,
                 "replayed_seqs": replay_res["replayed_seqs"],
                 "fallback_seqs": replay_res["fallback_seqs"],
+                "replayed_messages": replay_res.get("replayed_messages") or [],
                 "dependency_notices": replay_res["dependency_notices"],
                 "assembled": assembled,
                 "prompt": assembled["prompt"],

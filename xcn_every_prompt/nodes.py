@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .config import get_config_manager
 from .database import get_database
@@ -14,6 +14,7 @@ from .handoff import build_session_snapshot
 from .lifecycle import get_lifecycle_manager
 from .pipeline import PromptPipeline, ReplayContractError, get_pipeline, parse_composer_state
 from .processors import resolve_processor
+from .run_lifecycle import get_run_lifecycle_manager
 from .template_engine import template_uses_external, template_uses_skill
 
 LLM_TASK_CHOICES = [
@@ -490,6 +491,7 @@ class XCN_EveryPrompt:
                 composer_state=composer_state,
                 wired_image=image,
                 external_text=external_text,
+                commit_to_session=False,
             )
         except ReplayContractError as err:
             self.pipeline.set_last_diagnostic(sid, err.diagnostic)
@@ -548,6 +550,7 @@ class XCN_EveryPrompt:
         out_seed = int(seed)
         output_tuple = (first_prompt, out_session_id, out_seed, *extra_dyn)
 
+        recorded_snapshot: Optional[Dict[str, Any]] = None
         if not is_pure_final and snapshot_mode != "final_only":
             snap_obj = None
             try:
@@ -559,15 +562,19 @@ class XCN_EveryPrompt:
                     seed=seed,
                     external_text=external_text or "",
                 )
-                if auto_archive:
-                    self.pipeline.db.add_run_snapshot(
-                        session_id=sid,
-                        seed=seed,
-                        trigger_source="comfy_queue",
-                        replayed_seqs=result.get("replayed_seqs") or [],
-                        outputs=assembled.get("outputs") or [],
-                        snapshot=snap_obj,
-                    )
+                sess_obj = self.pipeline.db.get_session(sid)
+                eff_project_id = str((sess_obj or {}).get("project_id") or state.get("project_id") or "").strip()
+                recorded_snapshot = get_run_lifecycle_manager().on_xcn_node_executed(
+                    session_id=sid,
+                    project_id=eff_project_id,
+                    seed=seed,
+                    replayed_seqs=result.get("replayed_seqs") or [],
+                    replayed_messages=result.get("replayed_messages") or [],
+                    outputs=assembled.get("outputs") or [],
+                    snapshot=snap_obj,
+                    prompt_graph=_xcn_prompt_graph if isinstance(_xcn_prompt_graph, dict) else None,
+                    pipeline=self.pipeline,
+                )
             except Exception:
                 pass
 
@@ -679,7 +686,7 @@ class XCN_EveryPrompt:
                                         break
                             break
 
-        ui_payload = {
+        ui_payload: Dict[str, Any] = {
             "preview_prompt": [final_prompt],
             "engine_used": [result.get("engine_used", engine)],
             "model_used": [result.get("model_used", "")],
@@ -687,6 +694,9 @@ class XCN_EveryPrompt:
             "replayed_seqs": [result.get("replayed_seqs") or []],
             "fallback_seqs": [result.get("fallback_seqs") or []],
         }
+        if recorded_snapshot is not None:
+            ui_payload["snapshot_id"] = [recorded_snapshot["id"]]
+            ui_payload["snapshot_status"] = [recorded_snapshot.get("status") or "running"]
         if result.get("turn"):
             ui_payload["turn_added"] = [result["turn"]]
         return {
@@ -840,6 +850,7 @@ class XCN_Echo:
             prompt_graph=_xcn_prompt_graph,
             extra_pnginfo=_xcn_extra_pnginfo,
             node_id=str(_xcn_unique_id or ""),
+            target_mode="snapshot",
             pipeline=self.pipeline,
             emit_event=True,
         )
@@ -847,7 +858,8 @@ class XCN_Echo:
             "xcn_echo": [
                 {
                     "session_id": res["session_id"],
-                    "message_id": res["message"]["id"],
+                    "snapshot_id": res["snapshot"]["id"] if res.get("snapshot") else None,
+                    "message_id": res["message"]["id"] if res.get("message") else None,
                     "actor": res["actor"],
                     "count": len(res["attachments"]),
                 }

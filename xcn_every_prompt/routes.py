@@ -17,7 +17,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .config import get_config_manager
-from .database import MessageUpdateConflict, get_database
+from .database import (
+    MessageUpdateConflict,
+    get_database,
+    is_temp_project_id,
+    is_temp_session_id,
+)
 from .echo import _get_comfy_dirs, record_echo_message
 from .image_meta import (
     copy_png_bytes_to_windows_clipboard,
@@ -60,6 +65,14 @@ from .tag_dict import get_tag_dictionary
 from .template_engine import validate_prompt_template
 from .wildcards import get_wildcard_engine
 from .workflow_importer import extract_prompts_from_workflow
+from .workflows_fs import (
+    list_persisted_workflows,
+    normalize_workflow_key,
+    resolve_comfy_workflows_dir,
+    resolve_workflow_file,
+    workflow_display_name,
+)
+from .run_lifecycle import get_run_lifecycle_manager
 
 logger = logging.getLogger("xcn_every_prompt.routes")
 
@@ -628,12 +641,17 @@ def _rerun_single_message(
 _retry_failed_agent_message = _rerun_single_message
 
 
-def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> bool:
+def register_routes(
+    *,
+    extra_comfy_input_dirs: Optional[List[Path]] = None,
+    extra_comfy_workflows_dir: Optional[Path] = None,
+) -> bool:
     """Register all `/xcn_every_prompt/*` endpoints on ComfyUI's PromptServer."""
     global _ROUTES_REGISTERED, _realtime_broadcaster
     if _ROUTES_REGISTERED:
         return True
     injected_input_dirs: List[Path] = [Path(d) for d in (extra_comfy_input_dirs or [])]
+    injected_workflows_dir: Optional[Path] = Path(extra_comfy_workflows_dir) if extra_comfy_workflows_dir else None
 
     try:
         from aiohttp import web  # type: ignore
@@ -645,6 +663,9 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
     server_inst = getattr(PromptServer, "instance", None)
     if server_inst is None or not hasattr(server_inst, "routes"):
         return False
+
+    # Install ComfyUI full-run lifecycle hooks (execution_start / success / error / interrupted)
+    get_run_lifecycle_manager().install_hooks(server_inst)
 
     raw_routes = server_inst.routes
     main_loop_ref: Dict[str, Optional[asyncio.AbstractEventLoop]] = {"loop": None}
@@ -1598,7 +1619,8 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
                 im.verify()
             if fmt not in ALLOWED_PIL_FORMATS:
                 return _json_err(f"Unsupported image format: {fmt}", status=400)
-            meta = store.save_bytes(data, fname)
+            req_sid = str(request.query.get("session_id") or "").strip()
+            meta = store.save_bytes(data, fname, temporary=is_temp_session_id(req_sid))
             return web.json_response({"ok": True, "attachment": meta})
         except Exception as e:
             return _json_err(f"Attachment upload failed: {e}")
@@ -1692,8 +1714,482 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         except Exception as exc:
             return _json_err(f"Invalid image file: {exc}", status=400)
 
-        meta = get_pipeline().attachments.save_bytes(raw_bytes, src.name)
+        req_sid = str(body.get("session_id") or request.query.get("session_id") or "").strip()
+        meta = get_pipeline().attachments.save_bytes(raw_bytes, src.name, temporary=is_temp_session_id(req_sid))
         return web.json_response({"ok": True, "attachment": meta})
+
+    # --- ComfyUI Persisted Workflows & XCN Workflow Projects (Persistent ⊆ isPersisted; Ephemeral in-memory) ---
+
+    def _enrich_project_item(request: web.Request, proj: Dict[str, Any]) -> Dict[str, Any]:
+        item = dict(proj)
+        if item.get("is_temporary"):
+            item["workflow_exists"] = False
+            item["disconnected"] = False
+            return item
+        exists, norm_key, _ = resolve_workflow_file(
+            str(item.get("workflow_key") or ""),
+            request=request,
+            workflows_dir=injected_workflows_dir,
+        )
+        if norm_key:
+            item["workflow_key"] = norm_key
+        item["workflow_exists"] = bool(exists)
+        item["disconnected"] = not bool(exists)
+        return item
+
+    @routes.get("/xcn_every_prompt/comfy/workflows")
+    async def ep_comfy_workflows_list(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        wf_root, wf_items = list_persisted_workflows(request=request, workflows_dir=injected_workflows_dir)
+        db = get_database()
+        projects = db.list_projects(include_temporary=False, include_archived=True)
+        by_key = {str(p.get("workflow_key") or "").lower(): p for p in projects if p.get("workflow_key")}
+        out: List[Dict[str, Any]] = []
+        for wf in wf_items:
+            bound = by_key.get(str(wf["workflow_key"]).lower())
+            out.append(
+                {
+                    **wf,
+                    "bound_project_id": bound["id"] if bound else "",
+                    "bound_project_name": bound["name"] if bound else "",
+                }
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "workflows_dir": str(wf_root) if wf_root is not None else "",
+                "items": out,
+            }
+        )
+
+    @routes.get("/xcn_every_prompt/projects")
+    async def ep_projects_list(request):
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        include_temp = str(request.query.get("include_temporary") or "1").strip().lower() not in ("0", "false", "no")
+        include_arch = str(request.query.get("include_archived") or "1").strip().lower() not in ("0", "false", "no")
+        db = get_database()
+        raw_items = db.list_projects(include_temporary=include_temp, include_archived=include_arch)
+        items = [_enrich_project_item(request, p) for p in raw_items]
+        orphans = db.list_sessions(limit=500, orphan_only=True, include_temporary=False, include_archived=True)
+        wf_root = resolve_comfy_workflows_dir(request=request, override_dir=injected_workflows_dir)
+        return web.json_response(
+            {
+                "ok": True,
+                "items": items,
+                "orphan_session_count": len(orphans),
+                "workflows_dir": str(wf_root) if wf_root is not None else "",
+            }
+        )
+
+    @routes.post("/xcn_every_prompt/projects")
+    async def ep_projects_create(request):
+        """Create a persistent XCN Project strictly bound to an existing ComfyUI persisted workflow."""
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        raw_key = str(body.get("workflow_key") or "").strip()
+        exists, norm_key, _ = resolve_workflow_file(
+            raw_key, request=request, workflows_dir=injected_workflows_dir
+        )
+        if not exists or not norm_key:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "WORKFLOW_NOT_PERSISTED",
+                    "error": f"找不到已保存的 ComfyUI 工作流文件「{raw_key or '(空)'}」。持久项目必须强归属 isPersisted=true 的工作流。",
+                },
+                status=400,
+            )
+        db = get_database()
+        try:
+            proj = db.create_project(
+                workflow_key=norm_key,
+                name=str(body.get("name") or "").strip(),
+                source_type=str(body.get("source_type") or "canvas"),
+                cached_api_prompt=body.get("cached_api_prompt") if isinstance(body.get("cached_api_prompt"), dict) else None,
+            )
+            created_sess = None
+            if bool(body.get("create_initial_session", False)):
+                existing_sessions = db.list_sessions(limit=5, project_id=proj["id"], include_temporary=False)
+                if not existing_sessions:
+                    created_sess = db.create_session(
+                        title=str(body.get("initial_session_title") or "会话 #1"),
+                        project_id=proj["id"],
+                    )
+            enriched = _enrich_project_item(request, proj)
+            broadcast_event("xcn.projects_updated", {"project_id": proj["id"], "reason": "create_project"})
+            return web.json_response({"ok": True, "project": enriched, "session": created_sess})
+        except ValueError as e:
+            return _json_err(str(e), status=400)
+
+    @routes.post("/xcn_every_prompt/projects/temporary")
+    async def ep_projects_create_temp(request):
+        """Create or reuse a pure in-memory temporary project (never written to SQLite; lost on restart)."""
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        db = get_database()
+        pipe = get_pipeline()
+        name = str(body.get("name") or "").strip()
+        source_type = str(body.get("source_type") or "canvas_draft").strip() or "canvas_draft"
+        tab_key = str(body.get("tab_key") or "").strip()
+        cached_api = body.get("cached_api_prompt") if isinstance(body.get("cached_api_prompt"), dict) else None
+
+        proj = db.create_temp_project(
+            name=name,
+            source_type=source_type,
+            tab_key=tab_key,
+            cached_api_prompt=cached_api,
+        )
+        session_obj = None
+        restored_action = ""
+        embedded_snap = body.get("embedded_snapshot")
+        final_snap = body.get("final_snapshot")
+        existing_temp_sessions = db.list_sessions(limit=20, project_id=proj["id"], include_temporary=True)
+
+        if existing_temp_sessions:
+            session_obj = existing_temp_sessions[0]
+            restored_action = "reused_temp"
+        elif isinstance(embedded_snap, dict):
+            res = restore_session_snapshot(
+                pipe,
+                embedded_snap,
+                force_new_session=True,
+                target_project_id=proj["id"],
+            )
+            session_obj = res.get("session")
+            restored_action = str(res.get("action") or "restored_temp")
+        elif isinstance(final_snap, dict) and str(final_snap.get("prompt") or "").strip():
+            session_obj = db.create_session(title=f"{proj['name']} (终稿复原)", project_id=proj["id"])
+            prompt_txt = str(final_snap.get("prompt") or "").strip()
+            db.add_message(
+                session_id=session_obj["id"],
+                kind="user",
+                actor=db._default_user_actor(),
+                raw_text=prompt_txt,
+                rendered_text=prompt_txt,
+                text=prompt_txt,
+                locked=True,
+                pin_immediately=True,
+                meta={"source": "final_snapshot_restore", "replayable": False},
+            )
+            session_obj = db.get_session(session_obj["id"])
+            restored_action = "restored_final_temp"
+        elif bool(body.get("create_initial_session", True)):
+            session_obj = db.create_session(title="临时会话 #1", project_id=proj["id"])
+            restored_action = "created_temp"
+
+        proj_refreshed = _enrich_project_item(request, db.get_project(proj["id"]) or proj)
+        broadcast_event("xcn.projects_updated", {"project_id": proj["id"], "reason": "create_temp_project"})
+        return web.json_response(
+            {
+                "ok": True,
+                "project": proj_refreshed,
+                "session": session_obj,
+                "action": restored_action,
+            }
+        )
+
+    @routes.post("/xcn_every_prompt/projects/resolve_canvas")
+    async def ep_projects_resolve_canvas(request):
+        """Authoritative canvas lifecycle resolver enforcing:
+          - isPersisted===true & disk file exists -> bind/register persistent project; NEVER auto-resurrect deleted sessions or fork snapshots.
+          - Otherwise -> isolate inside an in-memory temporary project (auto-restoring imported PNG/workflow snapshots safely inside it).
+        """
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        is_persisted_flag = bool(body.get("is_persisted", False))
+        is_temporary_flag = bool(body.get("is_temporary", not is_persisted_flag))
+        raw_wf_key = str(body.get("workflow_key") or "").strip()
+        wf_name = str(body.get("workflow_name") or "").strip()
+        tab_key = str(body.get("tab_key") or "").strip()
+        req_sid = str(body.get("session_id") or "").strip()
+        embedded_snap = body.get("embedded_snapshot")
+        final_snap = body.get("final_snapshot")
+        cached_api = body.get("cached_api_prompt") if isinstance(body.get("cached_api_prompt"), dict) else None
+
+        db = get_database()
+        pipe = get_pipeline()
+
+        # Case 1: Persisted ComfyUI workflow (verified on disk!)
+        if is_persisted_flag and not is_temporary_flag and raw_wf_key:
+            exists, norm_key, _ = resolve_workflow_file(
+                raw_wf_key, request=request, workflows_dir=injected_workflows_dir
+            )
+            if exists and norm_key:
+                proj = db.get_project_by_workflow_key(norm_key)
+                if proj is None:
+                    proj = db.create_project(
+                        workflow_key=norm_key,
+                        name=wf_name or workflow_display_name(norm_key),
+                        source_type="canvas",
+                        cached_api_prompt=cached_api,
+                    )
+                    broadcast_event("xcn.projects_updated", {"project_id": proj["id"], "reason": "bind_canvas_project"})
+                elif cached_api is not None:
+                    proj = db.update_project(proj["id"], {"cached_api_prompt": cached_api}) or proj
+
+                proj_sessions = db.list_sessions_with_focus(
+                    limit=200, project_id=proj["id"], include_temporary=False, include_archived=True
+                )
+                selected_sess = None
+                if req_sid and not is_temp_session_id(req_sid) and not _is_recently_deleted(req_sid):
+                    cand = db.get_session(req_sid)
+                    if cand is not None:
+                        if cand.get("project_id") == proj["id"]:
+                            selected_sess = cand
+                        elif not cand.get("project_id"):
+                            # Legacy orphan session referenced by a persisted workflow -> keep readable without duplicating
+                            selected_sess = cand
+                if selected_sess is None and proj_sessions:
+                    non_arch = [s for s in proj_sessions if not s.get("archived")]
+                    selected_sess = non_arch[0] if non_arch else proj_sessions[0]
+
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "mode": "persisted",
+                        "project": _enrich_project_item(request, db.get_project(proj["id"]) or proj),
+                        "session": selected_sess,
+                        "sessions": proj_sessions,
+                        "action": "bound_persisted" if selected_sess else "bound_persisted_empty",
+                    }
+                )
+
+        # Case 2: Non-persisted / temporary workflow tab (e.g. PNG drag-drop, JSON import, unsaved draft)
+        source_type = (
+            "png_import"
+            if (isinstance(embedded_snap, dict) or isinstance(final_snap, dict))
+            else "canvas_draft"
+        )
+        existing_temp = db.get_temp_project_by_tab_key(tab_key) if tab_key else None
+        if existing_temp is not None:
+            proj = existing_temp
+            if cached_api is not None:
+                proj = db.update_project(proj["id"], {"cached_api_prompt": cached_api}) or proj
+            temp_sessions = db.list_sessions_with_focus(
+                limit=50, project_id=proj["id"], include_temporary=True, include_archived=True
+            )
+            selected_sess = None
+            if req_sid and is_temp_session_id(req_sid) and not _is_recently_deleted(req_sid):
+                cand = db.get_session(req_sid)
+                if cand is not None and cand.get("project_id") == proj["id"]:
+                    selected_sess = cand
+            if selected_sess is None and temp_sessions:
+                selected_sess = temp_sessions[0]
+            return web.json_response(
+                {
+                    "ok": True,
+                    "mode": "temporary",
+                    "project": _enrich_project_item(request, proj),
+                    "session": selected_sess,
+                    "sessions": temp_sessions,
+                    "action": "reused_temp",
+                }
+            )
+
+        proj = db.create_temp_project(
+            name=wf_name or "",
+            source_type=source_type,
+            tab_key=tab_key,
+            cached_api_prompt=cached_api,
+        )
+        selected_sess = None
+        action = "created_temp"
+        if isinstance(embedded_snap, dict):
+            res = restore_session_snapshot(
+                pipe,
+                embedded_snap,
+                force_new_session=True,
+                target_project_id=proj["id"],
+            )
+            selected_sess = res.get("session")
+            action = "restored_temp_from_import"
+        elif isinstance(final_snap, dict) and str(final_snap.get("prompt") or "").strip():
+            selected_sess = db.create_session(title=f"{proj['name']} (复原)", project_id=proj["id"])
+            ptxt = str(final_snap.get("prompt") or "").strip()
+            db.add_message(
+                session_id=selected_sess["id"],
+                kind="user",
+                actor=db._default_user_actor(),
+                raw_text=ptxt,
+                rendered_text=ptxt,
+                text=ptxt,
+                locked=True,
+                pin_immediately=True,
+                meta={"source": "final_snapshot_restore", "replayable": False},
+            )
+            selected_sess = db.get_session(selected_sess["id"])
+            action = "restored_temp_final_only"
+        else:
+            selected_sess = db.create_session(title="临时会话 #1", project_id=proj["id"])
+            action = "created_temp_draft"
+
+        temp_sessions = db.list_sessions_with_focus(
+            limit=50, project_id=proj["id"], include_temporary=True, include_archived=True
+        )
+        broadcast_event("xcn.projects_updated", {"project_id": proj["id"], "reason": action})
+        return web.json_response(
+            {
+                "ok": True,
+                "mode": "temporary",
+                "project": _enrich_project_item(request, db.get_project(proj["id"]) or proj),
+                "session": selected_sess,
+                "sessions": temp_sessions,
+                "action": action,
+            }
+        )
+
+    @routes.delete("/xcn_every_prompt/projects/temporary")
+    async def ep_projects_clear_temp(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        db = get_database()
+        res = db.clear_temp_projects()
+        get_pipeline().attachments.reset_tmp_dir()
+        for sid in res.get("deleted_session_ids") or []:
+            recently_deleted_sessions[sid] = time.time()
+            _focused_tab_by_session.pop(sid, None)
+            ws_focus_sessions.pop(sid, None)
+        broadcast_event("xcn.projects_updated", {"reason": "clear_temp_projects", **res})
+        return web.json_response({"ok": True, **res})
+
+    @routes.get("/xcn_every_prompt/projects/{project_id}")
+    async def ep_project_get(request):
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        pid = str(request.match_info["project_id"] or "").strip()
+        db = get_database()
+        proj = db.get_project(pid)
+        if proj is None:
+            return _json_err("Project not found", status=404)
+        enriched = _enrich_project_item(request, proj)
+        include_api = str(request.query.get("include_api_prompt") or "0").strip().lower() in ("1", "true", "yes")
+        if include_api and _is_local_host_client(request):
+            enriched["cached_api_prompt"] = db.get_project_cached_api_prompt(pid)
+        sessions = db.list_sessions_with_focus(limit=200, project_id=pid, include_temporary=True, include_archived=True)
+        return web.json_response({"ok": True, "project": enriched, "sessions": sessions})
+
+    @routes.patch("/xcn_every_prompt/projects/{project_id}")
+    @routes.put("/xcn_every_prompt/projects/{project_id}")
+    async def ep_project_update(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        pid = str(request.match_info["project_id"] or "").strip()
+        body = await _read_json(request)
+        db = get_database()
+        if "workflow_key" in body and not is_temp_project_id(pid):
+            exists, norm_key, _ = resolve_workflow_file(
+                str(body.get("workflow_key") or ""),
+                request=request,
+                workflows_dir=injected_workflows_dir,
+            )
+            if not exists or not norm_key:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "code": "WORKFLOW_NOT_PERSISTED",
+                        "error": f"目标工作流文件不存在: {body.get('workflow_key') or '(空)'}",
+                    },
+                    status=400,
+                )
+            body = {**body, "workflow_key": norm_key}
+        try:
+            updated = db.update_project(pid, body)
+        except ValueError as e:
+            return _json_err(str(e), status=400)
+        if updated is None:
+            return _json_err("Project not found", status=404)
+        broadcast_event("xcn.projects_updated", {"project_id": pid, "reason": "update_project"})
+        return web.json_response({"ok": True, "project": _enrich_project_item(request, updated)})
+
+    @routes.post("/xcn_every_prompt/projects/{project_id}/promote")
+    async def ep_project_promote(request):
+        """Strict persistence gate: ONLY promote an in-memory temporary project when ComfyUI reports
+        `isPersisted === true` AND backend verifies the workflow file exists on disk."""
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        pid = str(request.match_info["project_id"] or "").strip()
+        body = await _read_json(request)
+        if not bool(body.get("is_persisted", False)):
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "WORKFLOW_NOT_PERSISTED",
+                    "error": "只有当工作流在 ComfyUI 中保存为持久工作流 (isPersisted=true) 后，才允许持久化所属临时项目。",
+                },
+                status=400,
+            )
+        raw_key = str(body.get("workflow_key") or "").strip()
+        exists, norm_key, _ = resolve_workflow_file(
+            raw_key, request=request, workflows_dir=injected_workflows_dir
+        )
+        if not exists or not norm_key:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "WORKFLOW_NOT_PERSISTED",
+                    "error": f"服务端校验未在 ComfyUI workflows 目录找到已保存的工作流「{raw_key or '(空)'}」，拒绝持久化。",
+                },
+                status=400,
+            )
+        db = get_database()
+        pipe = get_pipeline()
+        try:
+            res = db.promote_temp_project(
+                pid,
+                norm_key,
+                name=str(body.get("name") or "").strip(),
+                attachment_promoter=pipe.attachments.promote_attachment,
+            )
+            enriched = _enrich_project_item(request, res["project"])
+            broadcast_event(
+                "xcn.projects_updated",
+                {
+                    "project_id": enriched["id"],
+                    "old_project_id": pid,
+                    "session_id_map": res["session_id_map"],
+                    "reason": "promote_temp_project",
+                },
+            )
+            return web.json_response({"ok": True, **res, "project": enriched})
+        except KeyError as e:
+            return _json_err(str(e), status=404)
+        except ValueError as e:
+            return _json_err(str(e), status=400)
+
+    @routes.delete("/xcn_every_prompt/projects/{project_id}")
+    async def ep_project_delete(request):
+        """Delete an XCN project and cascade-delete its sessions/snapshots (never deletes ComfyUI .json)."""
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        pid = str(request.match_info["project_id"] or "").strip()
+        db = get_database()
+        res = db.delete_project(pid)
+        if not res["deleted"]:
+            return _json_err("Project not found", status=404)
+        for sid in res.get("deleted_session_ids") or []:
+            recently_deleted_sessions[sid] = time.time()
+            _focused_tab_by_session.pop(sid, None)
+            ws_focus_sessions.pop(sid, None)
+        broadcast_event(
+            "xcn.projects_updated",
+            {"project_id": pid, "deleted_session_ids": res["deleted_session_ids"], "reason": "delete_project"},
+        )
+        return web.json_response({"ok": True, **res})
 
     # --- Unified Q -> Process -> A Chat Sessions, Atomic Messages & Turns ---
 
@@ -1702,7 +2198,22 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         denied = _check_remote_capability(request, "allow_read_post")
         if denied is not None:
             return denied
-        sessions = get_database().list_sessions_with_focus()
+        q_pid = request.query.get("project_id")
+        orphan_only = str(request.query.get("orphan_only") or "").strip().lower() in ("1", "true", "yes")
+        include_temp = str(request.query.get("include_temporary") or "1").strip().lower() not in ("0", "false", "no")
+        include_arch = str(request.query.get("include_archived") or "1").strip().lower() not in ("0", "false", "no")
+        try:
+            limit = max(1, min(500, int(request.query.get("limit", "200"))))
+        except (TypeError, ValueError):
+            limit = 200
+        sessions = get_database().list_sessions_with_focus(
+            limit=limit,
+            project_id=q_pid if q_pid is not None else None,
+            include_temporary=include_temp,
+            include_archived=include_arch,
+            orphan_only=orphan_only,
+            ensure_default=False,
+        )
         if not _is_local_host_client(request):
             redacted_list: List[Dict[str, Any]] = []
             for s in sessions:
@@ -1711,11 +2222,15 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
                         "id": s["id"],
                         "alias": s.get("alias") or "",
                         "title": s.get("title") or s["id"],
+                        "project_id": s.get("project_id") or "",
+                        "project_name": s.get("project_name") or "",
+                        "is_temporary": bool(s.get("is_temporary", False)),
                         "focused": bool(s.get("focused", False)),
                         "focused_node_id": s.get("focused_node_id") or "",
                         "focused_node_title": s.get("focused_node_title") or "",
                         "privacy_mode": "final_only",
                         "message_count": s.get("message_count", 0),
+                        "snapshot_count": s.get("snapshot_count", 0),
                         "outputs": [
                             {"id": o.get("id"), "name": o.get("name"), "kind": o.get("kind"), "redacted": True}
                             for o in (s.get("outputs") or [])
@@ -1736,12 +2251,69 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         if denied is not None:
             return denied
         body = await _read_json(request)
+        pid = str(body.get("project_id") or "").strip()
         try:
             sess = get_database().create_session(
                 title=str(body.get("title") or ""),
                 alias=str(body.get("alias") or ""),
+                project_id=pid,
+            )
+            broadcast_event(
+                "xcn.session_updated",
+                {"session_id": sess["id"], "project_id": pid, "reason": "create_session"},
             )
             return web.json_response({"ok": True, "session": sess})
+        except ValueError as e:
+            return _json_err(str(e), status=400)
+
+    @routes.post("/xcn_every_prompt/sessions/{session_id}/move")
+    async def ep_session_move(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        sid = _resolve_sid(request.match_info["session_id"])
+        body = await _read_json(request)
+        target_pid = str(body.get("project_id") or "").strip()
+        try:
+            updated = get_database().move_session_to_project(sid, target_pid)
+            broadcast_event(
+                "xcn.session_updated",
+                {"session_id": sid, "project_id": target_pid, "reason": "move_session"},
+            )
+            broadcast_event("xcn.projects_updated", {"project_id": target_pid, "reason": "move_session"})
+            return web.json_response({"ok": True, "session": updated})
+        except KeyError as e:
+            return _json_err(str(e), status=404)
+        except ValueError as e:
+            return _json_err(str(e), status=400)
+
+    @routes.post("/xcn_every_prompt/sessions/{session_id}/fork")
+    async def ep_session_fork(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        sid = _resolve_sid(request.match_info["session_id"])
+        body = await _read_json(request)
+        up_to_mid = body.get("up_to_message_id")
+        from_snap_id = body.get("from_snapshot_id")
+        from_preview = bool(body.get("from_preview_snapshot", False))
+        target_pid = body.get("target_project_id")
+        try:
+            forked = get_database().fork_session(
+                sid,
+                title=str(body.get("title") or ""),
+                up_to_message_id=int(up_to_mid) if up_to_mid is not None else None,
+                from_snapshot_id=int(from_snap_id) if from_snap_id is not None else None,
+                from_preview_snapshot=from_preview,
+                target_project_id=str(target_pid).strip() if target_pid is not None else None,
+            )
+            broadcast_event(
+                "xcn.session_updated",
+                {"session_id": forked["id"], "project_id": forked.get("project_id") or "", "reason": "fork_session"},
+            )
+            return web.json_response({"ok": True, "session": forked})
+        except KeyError as e:
+            return _json_err(str(e), status=404)
         except ValueError as e:
             return _json_err(str(e), status=400)
 
@@ -2113,18 +2685,45 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         if priv is not None:
             return priv
         db = get_database()
+        pipe = get_pipeline()
         body = await _read_json(request)
+        commit_flag = bool(body.get("commit", False))
+        req_seed = int(body.get("seed") or 0)
         try:
             res = await asyncio.to_thread(
-                get_pipeline().replay_session_pipeline,
+                pipe.replay_session_pipeline,
                 sid,
-                seed=int(body.get("seed") or 0),
+                seed=req_seed,
                 external_text=str(body.get("external_text") or ""),
                 composer_state=body.get("composer_state"),
                 fallback_policy_default=body.get("fallback_policy_default"),
                 max_images_override=body.get("max_images_override"),
+                commit_to_session=commit_flag,
             )
-            broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "replay"})
+            preview_snap = None
+            if not commit_flag:
+                assembled = res.get("assembled") or {}
+                preview_snap = db.upsert_preview_snapshot(
+                    session_id=sid,
+                    seed=req_seed,
+                    replayed_seqs=res.get("replayed_seqs") or [],
+                    replayed_messages=res.get("replayed_messages") or [],
+                    outputs=assembled.get("outputs") or [],
+                    snapshot={
+                        "output": {
+                            "prompt": res.get("prompt") or "",
+                            "negative": res.get("negative") or "",
+                            "raw_prompt": res.get("raw_prompt") or "",
+                            "outputs": assembled.get("outputs") or [],
+                        }
+                    },
+                )
+                broadcast_event(
+                    "xcn.snapshot_updated",
+                    {"session_id": sid, "reason": "preview_replay", "is_preview": True},
+                )
+            else:
+                broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "replay"})
             if not _remote_can_read_post(request):
                 return web.json_response({
                     "ok": True,
@@ -2134,6 +2733,7 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return web.json_response({
                 "ok": True,
                 **res,
+                "preview_snapshot": preview_snap,
                 "turns": db.list_turns(sid),
                 "images": db.list_session_images(sid),
                 "lifecycle": get_lifecycle_manager().status(),
@@ -2165,11 +2765,168 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return priv
         db = get_database()
         try:
-            limit = max(1, min(100, int(request.query.get("limit", "20"))))
+            limit = max(1, min(100, int(request.query.get("limit", "30"))))
         except (TypeError, ValueError):
-            limit = 20
-        items = db.list_run_snapshots(sid, limit=limit, exclude_final_only=not _is_local_host_client(request))
-        return web.json_response({"ok": True, "items": items})
+            limit = 30
+        is_local = _is_local_host_client(request)
+        items = db.list_run_snapshots(sid, limit=limit, exclude_final_only=not is_local)
+        preview_snap = db.get_preview_snapshot(sid)
+        if preview_snap is not None and not is_local and _is_session_final_only(db.get_session(sid)):
+            preview_snap = None
+        return web.json_response({"ok": True, "preview_snapshot": preview_snap, "items": items})
+
+    @routes.delete("/xcn_every_prompt/sessions/{session_id}/preview_snapshot")
+    async def ep_session_preview_snapshot_clear(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        sid = _resolve_sid(request.match_info["session_id"])
+        cleared = get_database().clear_preview_snapshot(sid)
+        if cleared:
+            broadcast_event("xcn.snapshot_updated", {"session_id": sid, "reason": "clear_preview"})
+        return web.json_response({"ok": True, "cleared": cleared})
+
+    @routes.post("/xcn_every_prompt/sessions/{session_id}/preview_snapshot/apply")
+    async def ep_session_preview_snapshot_apply(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        sid = _resolve_sid(request.match_info["session_id"])
+        db = get_database()
+        pipe = get_pipeline()
+        try:
+            res = db.apply_preview_snapshot_to_session(sid)
+            broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "apply_preview_snapshot"})
+            return web.json_response(
+                {
+                    "ok": True,
+                    **res,
+                    "session": db.get_session(sid),
+                    "messages": db.list_messages(sid),
+                    "turns": db.list_turns(sid),
+                    "assembled": pipe.assemble_session_output(sid),
+                }
+            )
+        except KeyError as e:
+            return _json_err(str(e), status=404)
+
+    @routes.post("/xcn_every_prompt/sessions/{session_id}/run_snapshots/prune")
+    async def ep_session_run_snapshots_prune(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        sid = _resolve_sid(request.match_info["session_id"])
+        body = await _read_json(request)
+        keep_latest = int(body.get("keep_latest") or 0)
+        deleted_cnt = get_database().prune_unpinned_run_snapshots(sid, keep_latest=keep_latest)
+        broadcast_event("xcn.snapshot_updated", {"session_id": sid, "reason": "prune"})
+        return web.json_response({"ok": True, "deleted_count": deleted_cnt})
+
+    @routes.patch("/xcn_every_prompt/run_snapshots/{snapshot_id}")
+    async def ep_run_snapshot_update(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        try:
+            snap_id = int(request.match_info["snapshot_id"])
+        except ValueError:
+            return _json_err("Invalid snapshot id", status=400)
+        body = await _read_json(request)
+        if "pinned" not in body:
+            return _json_err("Missing pinned field", status=400)
+        updated = get_database().set_run_snapshot_pinned(snap_id, bool(body["pinned"]))
+        if updated is None:
+            return _json_err("Snapshot not found", status=404)
+        broadcast_event(
+            "xcn.snapshot_updated",
+            {"session_id": updated["session_id"], "snapshot_id": snap_id, "reason": "pin"},
+        )
+        return web.json_response({"ok": True, "snapshot": updated})
+
+    @routes.delete("/xcn_every_prompt/run_snapshots/{snapshot_id}")
+    async def ep_run_snapshot_delete(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        try:
+            snap_id = int(request.match_info["snapshot_id"])
+        except ValueError:
+            return _json_err("Invalid snapshot id", status=400)
+        db = get_database()
+        existing = db.get_run_snapshot(snap_id)
+        if existing is None:
+            return _json_err("Snapshot not found", status=404)
+        deleted = db.delete_run_snapshot(snap_id)
+        if deleted:
+            broadcast_event(
+                "xcn.snapshot_updated",
+                {"session_id": existing["session_id"], "snapshot_id": snap_id, "reason": "delete"},
+            )
+        return web.json_response({"ok": True, "deleted": deleted})
+
+    @routes.post("/xcn_every_prompt/run_snapshots/{snapshot_id}/apply")
+    async def ep_run_snapshot_apply(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        try:
+            snap_id = int(request.match_info["snapshot_id"])
+        except ValueError:
+            return _json_err("Invalid snapshot id", status=400)
+        db = get_database()
+        pipe = get_pipeline()
+        try:
+            res = db.apply_run_snapshot_to_session(snap_id)
+            sid = res["session_id"]
+            broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "apply_snapshot", "snapshot_id": snap_id})
+            return web.json_response(
+                {
+                    "ok": True,
+                    **res,
+                    "session": db.get_session(sid),
+                    "messages": db.list_messages(sid),
+                    "turns": db.list_turns(sid),
+                    "assembled": pipe.assemble_session_output(sid),
+                }
+            )
+        except KeyError as e:
+            return _json_err(str(e), status=404)
+
+    @routes.post("/xcn_every_prompt/run_snapshots/{snapshot_id}/pin_echo")
+    async def ep_run_snapshot_pin_echo(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        try:
+            snap_id = int(request.match_info["snapshot_id"])
+        except ValueError:
+            return _json_err("Invalid snapshot id", status=400)
+        body = await _read_json(request)
+        media_idx = body.get("media_index")
+        db = get_database()
+        pipe = get_pipeline()
+        try:
+            res = db.pin_snapshot_echo_to_session(
+                snap_id,
+                media_index=int(media_idx) if media_idx is not None else None,
+            )
+            sid = res["session_id"]
+            broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "pin_echo", "snapshot_id": snap_id})
+            return web.json_response(
+                {
+                    "ok": True,
+                    **res,
+                    "session": db.get_session(sid),
+                    "messages": db.list_messages(sid),
+                    "turns": db.list_turns(sid),
+                    "images": db.list_session_images(sid),
+                    "assembled": pipe.assemble_session_output(sid),
+                }
+            )
+        except KeyError as e:
+            return _json_err(str(e), status=404)
+        except ValueError as e:
+            return _json_err(str(e), status=400)
 
     @routes.put("/xcn_every_prompt/messages/{message_id}")
     @routes.patch("/xcn_every_prompt/sessions/{session_id}/messages/{message_id}")
@@ -2497,24 +3254,41 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
         if denied is not None:
             return denied
         db = get_database()
-        private = _is_session_final_only(db.get_session(sid))
+        prev_sess = db.get_session(sid)
+        prev_pid = str((prev_sess or {}).get("project_id") or "")
+        private = _is_session_final_only(prev_sess)
         deleted = db.delete_session(sid)
         _focused_tab_by_session.pop(sid, None)
         for fk in [k for k, v in ws_focus_sessions.items() if isinstance(v, dict) and v.get("session_id") == sid]:
             ws_focus_sessions.pop(fk, None)
         if deleted:
             recently_deleted_sessions[sid] = time.time()
-        remaining = db.list_sessions()
-        next_sid = str(remaining[0]["id"]) if remaining else "default"
+        same_proj = (
+            db.list_sessions(project_id=prev_pid, include_temporary=True, include_archived=False)
+            if prev_pid
+            else []
+        )
+        remaining = db.list_sessions(ensure_default=False)
+        next_sid = (
+            str(same_proj[0]["id"])
+            if same_proj
+            else (str(remaining[0]["id"]) if remaining else "")
+        )
         if deleted:
             broadcast_event(
                 "xcn.session_updated",
-                {"session_id": sid, "reason": "delete_session", "next_session_id": next_sid},
+                {
+                    "session_id": sid,
+                    "project_id": prev_pid,
+                    "reason": "delete_session",
+                    "next_session_id": next_sid,
+                },
                 private_session=private,
             )
         return web.json_response({
             "ok": True,
             "deleted": deleted,
+            "project_id": prev_pid,
             "next_session_id": next_sid,
             "items": remaining,
         })
@@ -3716,6 +4490,9 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
                 })
         if not safe_atts and not caption:
             return _json_err("Echo requires at least one attachment or non-empty caption", status=400)
+        target_mode = str(body.get("target_mode") or "message").strip().lower()
+        if target_mode not in ("message", "snapshot"):
+            target_mode = "message"
         try:
             res = await asyncio.to_thread(
                 record_echo_message,
@@ -3725,6 +4502,7 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
                 caption=caption,
                 node_id=str(body.get("node_id") or ""),
                 prompt_id=str(body.get("prompt_id") or ""),
+                target_mode=target_mode,
                 pipeline=get_pipeline(),
                 emit_event=True,
             )
@@ -3735,6 +4513,7 @@ def register_routes(*, extra_comfy_input_dirs: Optional[List[Path]] = None) -> b
             return web.json_response({
                 "ok": True,
                 "session_id": actual_sid,
+                "snapshot": res.get("snapshot"),
                 "message": res["message"],
                 "actor": res["actor"],
                 "messages": db.list_messages(actual_sid),
