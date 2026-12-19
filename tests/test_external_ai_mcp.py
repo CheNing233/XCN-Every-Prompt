@@ -199,7 +199,7 @@ def test_mcp_core_7_tools_assets_post_bind_and_discovery(tmp_path):
 
     async def _run():
         async with TestClient(TestServer(app)) as client:
-            # 1) Initialize + tools/list -> strictly 7 tools, NO xcn_invoke_role
+            # 1) Initialize + tools/list -> 9 core CRUD/workflow tools, NO xcn_invoke_role
             st, init_res = await _mcp_call(client, "initialize", {"protocolVersion": "2025-03-26"}, req_id=1)
             assert st == 200
             assert init_res["result"]["protocolVersion"] == "2025-03-26"
@@ -215,6 +215,8 @@ def test_mcp_core_7_tools_assets_post_bind_and_discovery(tmp_path):
                 "xcn_read_image",
                 "xcn_query_assets",
                 "xcn_post_message",
+                "xcn_update_message",
+                "xcn_delete_message",
                 "xcn_bind_output",
                 "xcn_run_workflow",
             ]
@@ -641,7 +643,7 @@ def test_mcp_stdio_bridge_subprocess_roundtrip(tmp_path):
             lines = [json.loads(line) for line in stdout_bytes.decode("utf-8").splitlines() if line.strip()]
             assert len(lines) == 3  # notification produces no stdout line
             assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "xcn-every-prompt"
-            assert lines[1]["id"] == 2 and len(lines[1]["result"]["tools"]) == 7
+            assert lines[1]["id"] == 2 and len(lines[1]["result"]["tools"]) == 9
             gs_data = _parse_tool_json(lines[2])
             assert gs_data["ok"] is True
             assert gs_data["messages"][0]["text"] == "1girl, stdio verified"

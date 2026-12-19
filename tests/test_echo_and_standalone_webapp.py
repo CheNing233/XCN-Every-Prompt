@@ -322,3 +322,134 @@ def test_standalone_webapp_and_session_echo_routes(tmp_path: Path, monkeypatch):
             assert body["messages"][0]["actor"]["origin"] == "echo"
 
     asyncio.run(_run())
+
+
+def test_mcp_update_and_delete_message_crud_and_ownership(tmp_path: Path):
+    from xcn_every_prompt.mcp_server import handle_mcp_jsonrpc
+
+    _, cfg, db, pipe = _make_isolated_pipeline(tmp_path)
+    db.ensure_session("sess_crud", title="CRUD 会话")
+    user_msg = db.add_message(
+        session_id="sess_crud",
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="original user prompt",
+        rendered_text="original user prompt",
+        text="original user prompt",
+        locked=True,
+    )
+    events: list = []
+
+    def _call(name: str, arguments: dict, *, is_loopback: bool = True, role=None):
+        resp = asyncio.run(
+            handle_mcp_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+                is_loopback=is_loopback,
+                authenticated_role=role,
+                broadcast_fn=lambda ev, pl: events.append((ev, pl)),
+                config_manager=cfg,
+                db=db,
+                pipeline=pipe,
+            )
+        )
+        result = resp["result"]
+        return json.loads(result["content"][0]["text"]), bool(result["isError"])
+
+    # 1) Create two messages as per-role MCP actor `codex`
+    codex_role = {
+        "id": "codex",
+        "name": "Codex",
+        "enabled": True,
+        "allow_read_post": True,
+        "allow_map": True,
+        "allow_run": False,
+        "allow_remote": False,
+    }
+    p1, err1 = _call("xcn_post_message", {"session_id": "sess_crud", "text": "test draft 1"}, role=codex_role)
+    p2, err2 = _call("xcn_post_message", {"session_id": "sess_crud", "text": "test draft 2"}, role=codex_role)
+    assert not err1 and not err2
+    m1_id, m1_seq = p1["message"]["id"], p1["message"]["seq"]
+    m2_id, m2_seq = p2["message"]["id"], p2["message"]["seq"]
+
+    # Bind m1 into primary output so we verify delete cleans up output references too
+    _, bind_err = _call(
+        "xcn_bind_output",
+        {
+            "session_id": "sess_crud",
+            "port_name": "prompt",
+            "kind": "string",
+            "items": [{"type": "message", "message_id": m1_id}],
+        },
+        role=codex_role,
+    )
+    assert not bind_err
+
+    # 2) Update own message by seq
+    upd, upd_err = _call(
+        "xcn_update_message",
+        {"session_id": "sess_crud", "seq": m1_seq, "text": "test draft 1 edited", "muted_from_ctx": True},
+        role=codex_role,
+    )
+    assert not upd_err
+    assert upd["message"]["text"] == "test draft 1 edited"
+    assert upd["message"]["muted_from_ctx"] is True
+
+    # 3) Per-role token CANNOT edit or delete another actor's (user's) message — atomic pre-check!
+    forbid_upd, is_err = _call(
+        "xcn_update_message",
+        {"session_id": "sess_crud", "message_id": user_msg["id"], "text": "hijack"},
+        role=codex_role,
+    )
+    assert is_err and forbid_upd["code"] == "FORBIDDEN_ACTOR"
+
+    forbid_batch, is_err = _call(
+        "xcn_delete_message",
+        {"session_id": "sess_crud", "message_ids": [m1_id, user_msg["id"]]},
+        role=codex_role,
+    )
+    assert is_err and forbid_batch["code"] == "FORBIDDEN_ACTOR"
+    # Atomic pre-check guarantees m1 was NOT deleted when batch failed
+    assert db.get_message(m1_id) is not None
+
+    # 4) Per-role token CAN batch-delete its own messages (by message_id & seq) and clean output refs
+    del_own, del_err = _call(
+        "xcn_delete_message",
+        {"session_id": "sess_crud", "message_id": m1_id, "seqs": [m2_seq]},
+        role=codex_role,
+    )
+    assert not del_err
+    assert set(del_own["deleted_ids"]) == {m1_id, m2_id}
+    assert del_own["remaining_count"] == 1
+    assert db.get_message(m1_id) is None and db.get_message(m2_id) is None
+    assert del_own["assembled"]["prompt"] == "original user prompt"
+
+    # 5) Local loopback host client (no role restriction) can update & delete any message
+    host_del, host_err = _call(
+        "xcn_delete_message",
+        {"session_id": "sess_crud", "message_id": user_msg["id"]},
+        is_loopback=True,
+        role=None,
+    )
+    assert not host_err
+    assert host_del["deleted_ids"] == [user_msg["id"]]
+    assert host_del["remaining_count"] == 0
+    assert any(ev == "xcn.session_updated" and pl.get("reason") == "mcp_delete_message" for ev, pl in events)
+
+    # 6) final_only privacy session rejects update & delete
+    db.ensure_session("sess_priv", title="隐私会话")
+    priv_msg = db.add_message(
+        session_id="sess_priv",
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        text="secret",
+        locked=True,
+    )
+    db.update_session("sess_priv", {"privacy_mode": "final_only"})
+    priv_res, priv_err = _call("xcn_delete_message", {"message_id": priv_msg["id"]})
+    assert priv_err and priv_res["code"] == "PRIVACY_FINAL_ONLY"
+

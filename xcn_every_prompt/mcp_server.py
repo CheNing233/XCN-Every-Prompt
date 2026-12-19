@@ -1,4 +1,4 @@
-"""Streamable HTTP JSON-RPC 2.0 MCP Server, 7 core tools, and llms.txt / context.md generators."""
+"""Streamable HTTP JSON-RPC 2.0 MCP Server, 9 core CRUD/workflow tools, and llms.txt / context.md generators."""
 
 from __future__ import annotations
 
@@ -181,7 +181,7 @@ def cancel_remote_run(run_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# MCP Tool Schemas (Strictly 7 Core Primitives)
+# MCP Tool Schemas (9 Core CRUD & Workflow Primitives)
 # ---------------------------------------------------------------------------
 
 MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -252,6 +252,43 @@ MCP_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "reply_to": {"type": "integer", "description": "可选前置消息 ID"},
                 "muted_from_ctx": {"type": "boolean", "default": False},
                 "protocol": {"type": "string", "default": "MCP"},
+            },
+        },
+    },
+    {
+        "name": "xcn_update_message",
+        "description": "修改会话中的指定消息内容、静音或星标状态（按 message_id 或 seq 定位），并实时广播刷新 ComfyUI 画布与 Web APP。按角色令牌鉴权时仅可修改该角色自身消息。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "会话 ID 或 alias；留空取当前聚焦会话"},
+                "message_id": {"type": "integer", "description": "目标消息 ID（与 seq 二选一）"},
+                "seq": {"type": "integer", "description": "目标消息在会话中的序号 #seq（与 message_id 二选一）"},
+                "text": {"type": "string", "description": "新的消息文本内容"},
+                "muted_from_ctx": {"type": "boolean", "description": "是否对上下文静音"},
+                "starred": {"type": "boolean", "description": "是否星标"},
+            },
+        },
+    },
+    {
+        "name": "xcn_delete_message",
+        "description": "删除会话中的一条或多条历史消息（支持 message_id / message_ids / seq / seqs），自动清理输出端口引用并实时广播刷新 ComfyUI 画布与 Web APP。按角色令牌鉴权时仅可删除该角色自身消息。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "会话 ID 或 alias；留空取当前聚焦会话或按 message_id 自动定位"},
+                "message_id": {"type": "integer", "description": "要删除的单条消息 ID"},
+                "message_ids": {
+                    "type": "array",
+                    "description": "要批量删除的消息 ID 列表",
+                    "items": {"type": "integer"},
+                },
+                "seq": {"type": "integer", "description": "要删除的单条消息序号 #seq"},
+                "seqs": {
+                    "type": "array",
+                    "description": "要批量删除的消息序号列表",
+                    "items": {"type": "integer"},
+                },
             },
         },
     },
@@ -548,7 +585,7 @@ def build_llms_full_txt(
     config_manager: Optional[ConfigManager] = None,
     db: Optional[PromptDatabase] = None,
 ) -> str:
-    """Generate complete external integration guide with all 7 MCP schemas, Render syntax, and Skills."""
+    """Generate complete external integration guide with all 9 MCP schemas, Render syntax, and Skills."""
     cfg_mgr = config_manager or get_config_manager()
     base = base_url.rstrip("/")
     skills = cfg_mgr.list_skills()
@@ -563,7 +600,7 @@ def build_llms_full_txt(
         "- Per-role Bearer Token: `Authorization: Bearer xcn_<role_id>.<secret>` (forces bound `actor.id` / `actor.name` and enforces per-role `allow_read_post`, `allow_map`, `allow_run`, and `allow_remote`).",
         "- Loopback (`127.0.0.1` / `::1`) requests are permitted locally when enabled. Remote requests require remote access permission and a valid Bearer token.",
         "",
-        "## 2. MCP Tools (7 Core Primitives)",
+        "## 2. MCP Tools (9 Core Primitives)",
         "```json",
         json.dumps(MCP_TOOL_SCHEMAS, ensure_ascii=False, indent=2),
         "```",
@@ -1128,6 +1165,278 @@ async def _tool_post_message(
     }, False)
 
 
+def _check_mcp_message_ownership(
+    msg: Dict[str, Any],
+    *,
+    is_loopback: bool,
+    authenticated_role: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Enforce host vs per-role ownership consistently with REST `_check_message_actor`."""
+    if is_loopback and authenticated_role is None:
+        return None
+    if authenticated_role is not None:
+        expected_actor_id = f"mcp:{str(authenticated_role.get('id') or '').strip()}"
+        if (msg.get("actor") or {}).get("id") == expected_actor_id:
+            return None
+    return {
+        "ok": False,
+        "code": "FORBIDDEN_ACTOR",
+        "message_id": msg.get("id"),
+        "error": "外部角色仅允许修改或删除其自身创建的消息。",
+    }
+
+
+async def _tool_update_message(
+    args: Dict[str, Any],
+    *,
+    is_loopback: bool,
+    cfg_mgr: ConfigManager,
+    db: PromptDatabase,
+    pipeline: PromptPipeline,
+    broadcast_fn: Optional[Callable[[str, Dict[str, Any]], Any]],
+    authenticated_role: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    try:
+        _require_capability(
+            "allow_read_post",
+            cfg_mgr=cfg_mgr,
+            authenticated_role=authenticated_role,
+            action_desc="禁止外部修改消息",
+        )
+    except CapabilityDeniedError as exc:
+        return _json_result(exc.to_payload(), True)
+
+    msg: Optional[Dict[str, Any]] = None
+    sid: Optional[str] = None
+    sess: Optional[Dict[str, Any]] = None
+
+    raw_mid = args.get("message_id")
+    raw_seq = args.get("seq")
+    if raw_mid is not None:
+        try:
+            mid = int(raw_mid)
+        except (TypeError, ValueError):
+            return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "message_id 必须为整数。"}, True)
+        msg = db.get_message(mid)
+        if not msg:
+            return _json_result({"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"未找到消息 ID={mid}。"}, True)
+        sid = str(msg["session_id"])
+        if args.get("session_id") is not None:
+            req_sid, _, err = _resolve_target_session(db, args.get("session_id"))
+            if err or req_sid != sid:
+                return _json_result({"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"消息 ID={mid} 不属于指定会话。"}, True)
+        sess = db.get_session(sid)
+    elif raw_seq is not None:
+        sid, sess, err = _resolve_target_session(db, args.get("session_id"))
+        if err or not sid or not sess:
+            return _json_result(err or {"ok": False, "code": "SESSION_NOT_FOUND"}, True)
+        try:
+            target_seq = int(raw_seq)
+        except (TypeError, ValueError):
+            return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "seq 必须为整数。"}, True)
+        msg = next((m for m in db.list_messages(sid) if int(m.get("seq", -1)) == target_seq), None)
+        if not msg:
+            return _json_result({"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"会话 {sid} 中未找到消息 #{target_seq}。"}, True)
+    else:
+        return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "必须提供 message_id 或 seq。"}, True)
+
+    if _is_session_final_only(sess):
+        return _json_result({
+            "ok": False,
+            "code": "PRIVACY_FINAL_ONLY",
+            "session_id": sid,
+            "error": "该会话处于 final_only 纯净终稿模式，禁止外部修改消息。",
+        }, True)
+
+    denied_actor = _check_mcp_message_ownership(
+        msg,
+        is_loopback=is_loopback,
+        authenticated_role=authenticated_role,
+    )
+    if denied_actor is not None:
+        return _json_result(denied_actor, True)
+
+    patch: Dict[str, Any] = {}
+    if "text" in args and args["text"] is not None:
+        new_text = str(args["text"]).strip()
+        if not new_text and not (msg.get("attachments") or []):
+            return _json_result({"ok": False, "code": "EMPTY_MESSAGE", "error": "无附件消息的文本不能为空。"}, True)
+        if msg.get("kind") == "user":
+            patch["raw_text"] = new_text
+            patch["rendered_text"] = new_text
+        patch["text"] = new_text
+    if "muted_from_ctx" in args and args["muted_from_ctx"] is not None:
+        patch["muted_from_ctx"] = bool(args["muted_from_ctx"])
+    if "starred" in args and args["starred"] is not None:
+        patch["starred"] = bool(args["starred"])
+
+    if not patch:
+        return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "未提供任何可更新字段（text / muted_from_ctx / starred）。"}, True)
+
+    try:
+        updated = db.update_message(int(msg["id"]), patch, mark_edited=("text" in patch))
+    except ValueError as exc:
+        return _json_result({"ok": False, "code": "INVALID_UPDATE", "error": str(exc)}, True)
+    if not updated:
+        return _json_result({"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"消息 ID={msg['id']} 不存在。"}, True)
+
+    await _maybe_call(
+        broadcast_fn,
+        "xcn.session_updated",
+        {"session_id": sid, "reason": "mcp_update_message", "message_id": updated["id"], "seq": updated["seq"]},
+    )
+    return _json_result({
+        "ok": True,
+        "session_id": sid,
+        "message": updated,
+        "assembled": pipeline.assemble_session_output(sid),
+    }, False)
+
+
+async def _tool_delete_message(
+    args: Dict[str, Any],
+    *,
+    is_loopback: bool,
+    cfg_mgr: ConfigManager,
+    db: PromptDatabase,
+    pipeline: PromptPipeline,
+    broadcast_fn: Optional[Callable[[str, Dict[str, Any]], Any]],
+    authenticated_role: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    try:
+        _require_capability(
+            "allow_read_post",
+            cfg_mgr=cfg_mgr,
+            authenticated_role=authenticated_role,
+            action_desc="禁止外部删除消息",
+        )
+    except CapabilityDeniedError as exc:
+        return _json_result(exc.to_payload(), True)
+
+    raw_ids: List[int] = []
+    raw_seqs: List[int] = []
+    if args.get("message_id") is not None:
+        try:
+            raw_ids.append(int(args["message_id"]))
+        except (TypeError, ValueError):
+            return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "message_id 必须为整数。"}, True)
+    if args.get("message_ids") is not None:
+        if not isinstance(args["message_ids"], list):
+            return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "message_ids 必须为整数数组。"}, True)
+        for v in args["message_ids"]:
+            try:
+                raw_ids.append(int(v))
+            except (TypeError, ValueError):
+                return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": f"无效的 message_id: {v!r}"}, True)
+    if args.get("seq") is not None:
+        try:
+            raw_seqs.append(int(args["seq"]))
+        except (TypeError, ValueError):
+            return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "seq 必须为整数。"}, True)
+    if args.get("seqs") is not None:
+        if not isinstance(args["seqs"], list):
+            return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": "seqs 必须为整数数组。"}, True)
+        for v in args["seqs"]:
+            try:
+                raw_seqs.append(int(v))
+            except (TypeError, ValueError):
+                return _json_result({"ok": False, "code": "INVALID_ARGUMENT", "error": f"无效的 seq: {v!r}"}, True)
+
+    if not raw_ids and not raw_seqs:
+        return _json_result({
+            "ok": False,
+            "code": "INVALID_ARGUMENT",
+            "error": "必须提供 message_id / message_ids / seq / seqs 中的至少一项。",
+        }, True)
+
+    # Resolve target session & collect all target message objects atomically before deleting
+    sid: Optional[str] = None
+    sess: Optional[Dict[str, Any]] = None
+    explicit_sid = args.get("session_id")
+    if explicit_sid is not None or raw_seqs:
+        sid, sess, err = _resolve_target_session(db, explicit_sid)
+        if err or not sid or not sess:
+            return _json_result(err or {"ok": False, "code": "SESSION_NOT_FOUND"}, True)
+
+    targets_by_id: Dict[int, Dict[str, Any]] = {}
+    for mid in raw_ids:
+        m = db.get_message(mid)
+        if not m:
+            return _json_result({"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"未找到消息 ID={mid}。"}, True)
+        msid = str(m["session_id"])
+        if sid is None:
+            sid = msid
+            sess = db.get_session(sid)
+        elif msid != sid:
+            return _json_result({
+                "ok": False,
+                "code": "CROSS_SESSION_DELETE",
+                "error": f"消息 ID={mid} 属于会话 {msid}，与目标会话 {sid} 不一致。",
+            }, True)
+        targets_by_id[int(m["id"])] = m
+
+    if raw_seqs and sid is not None:
+        by_seq = {int(m["seq"]): m for m in db.list_messages(sid)}
+        for seq_num in raw_seqs:
+            m = by_seq.get(seq_num)
+            if not m:
+                return _json_result({
+                    "ok": False,
+                    "code": "MESSAGE_NOT_FOUND",
+                    "error": f"会话 {sid} 中未找到消息 #{seq_num}。",
+                }, True)
+            targets_by_id[int(m["id"])] = m
+
+    assert sid is not None
+    if _is_session_final_only(sess):
+        return _json_result({
+            "ok": False,
+            "code": "PRIVACY_FINAL_ONLY",
+            "session_id": sid,
+            "error": "该会话处于 final_only 纯净终稿模式，禁止外部删除消息。",
+        }, True)
+
+    targets = sorted(targets_by_id.values(), key=lambda m: int(m["seq"]))
+    for m in targets:
+        denied_actor = _check_mcp_message_ownership(
+            m,
+            is_loopback=is_loopback,
+            authenticated_role=authenticated_role,
+        )
+        if denied_actor is not None:
+            return _json_result(denied_actor, True)
+
+    deleted_ids: List[int] = []
+    deleted_seqs: List[int] = []
+    for m in targets:
+        mid = int(m["id"])
+        if db.delete_message(mid):
+            deleted_ids.append(mid)
+            deleted_seqs.append(int(m["seq"]))
+
+    await _maybe_call(
+        broadcast_fn,
+        "xcn.session_updated",
+        {
+            "session_id": sid,
+            "reason": "mcp_delete_message",
+            "deleted_ids": deleted_ids,
+            "deleted_seqs": deleted_seqs,
+        },
+    )
+    remaining = db.list_messages(sid)
+    updated_sess = db.get_session(sid) or {}
+    return _json_result({
+        "ok": True,
+        "session_id": sid,
+        "deleted_ids": deleted_ids,
+        "deleted_seqs": deleted_seqs,
+        "remaining_count": len(remaining),
+        "outputs": updated_sess.get("outputs") or [],
+        "assembled": pipeline.assemble_session_output(sid),
+    }, False)
+
+
 async def _tool_bind_output(
     args: Dict[str, Any],
     *,
@@ -1425,7 +1734,8 @@ async def handle_mcp_jsonrpc(
             "serverInfo": {"name": "xcn-every-prompt", "version": "1.0.0"},
             "instructions": (
                 "Use xcn_list_sessions / xcn_get_session to inspect the active ComfyUI XCN Every Prompt session, "
-                "xcn_post_message to contribute messages/images, xcn_bind_output to map outputs, and xcn_run_workflow to run."
+                "xcn_post_message / xcn_update_message / xcn_delete_message to manage messages/images, "
+                "xcn_bind_output to map outputs, and xcn_run_workflow to run."
             ),
         })
 
@@ -1485,6 +1795,26 @@ async def handle_mcp_jsonrpc(
             )
         elif tool_name == "xcn_post_message":
             content, is_err = await _tool_post_message(
+                args,
+                is_loopback=is_loopback,
+                cfg_mgr=cfg_mgr,
+                db=database,
+                pipeline=pipe,
+                broadcast_fn=broadcast_fn,
+                authenticated_role=authenticated_role,
+            )
+        elif tool_name == "xcn_update_message":
+            content, is_err = await _tool_update_message(
+                args,
+                is_loopback=is_loopback,
+                cfg_mgr=cfg_mgr,
+                db=database,
+                pipeline=pipe,
+                broadcast_fn=broadcast_fn,
+                authenticated_role=authenticated_role,
+            )
+        elif tool_name == "xcn_delete_message":
+            content, is_err = await _tool_delete_message(
                 args,
                 is_loopback=is_loopback,
                 cfg_mgr=cfg_mgr,
