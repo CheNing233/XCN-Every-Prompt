@@ -10,7 +10,6 @@ import {
   ExternalLink,
   GitFork,
   History,
-  Image as ImageIcon,
   Info,
   Loader2,
   Pin,
@@ -29,6 +28,7 @@ import {
   type SnapshotEchoMedia,
 } from "@/lib/api";
 import { buildAttachmentCopyTarget, copyPluginImage } from "@/lib/image-copy";
+import { openImagePreview, type ImagePreviewItem } from "@/components/ui/ImagePreviewModal";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -588,8 +588,24 @@ export function SnapshotsPanel({
                   </div>
                 )}
 
-                {/* Echo media grid (Click = clean copy with plugin metadata) */}
-                {echoMedia.length > 0 && (
+                {/* Echo media grid (Click = 90vw×90vh image preview; Ctrl+C inside copies without metadata) */}
+                {echoMedia.length > 0 && (() => {
+                  const snapshotImageEntries = echoMedia
+                    .map((m, i) => ({ media: m, origIdx: i }))
+                    .filter(
+                      ({ media: m }) =>
+                        !(m.media_type === "video" || /\.(mp4|webm|mov|mkv)$/i.test(m.filename || ""))
+                    );
+                  const snapshotPreviewItems: ImagePreviewItem[] = snapshotImageEntries.map(
+                    ({ media: m }) => ({
+                      url: m.url,
+                      title: m.name || m.filename,
+                      width: m.width,
+                      height: m.height,
+                      copyTarget: buildAttachmentCopyTarget(m),
+                    })
+                  );
+                  return (
                   <div className="mt-2 grid grid-cols-2 gap-1.5">
                     {echoMedia.map((media, idx) => {
                       const isVid =
@@ -611,24 +627,50 @@ export function SnapshotsPanel({
                             <img
                               src={media.url}
                               alt={media.name || media.filename}
-                              title="点击立即复制图片（纯净 + XCN 插件元数据）"
-                              onClick={() => void handleCopyMedia(media, false)}
-                              className="h-28 w-full cursor-pointer object-cover transition-transform duration-150 group-hover:scale-[1.02]"
+                              title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
+                              onClick={() => {
+                                if (onPreviewImage) {
+                                  onPreviewImage(media);
+                                  return;
+                                }
+                                const previewIdx = Math.max(
+                                  0,
+                                  snapshotImageEntries.findIndex((e) => e.origIdx === idx)
+                                );
+                                openImagePreview({
+                                  items: snapshotPreviewItems,
+                                  initialIndex: previewIdx,
+                                });
+                              }}
+                              className="h-28 w-full cursor-zoom-in object-cover transition-transform duration-150 group-hover:scale-[1.02]"
                             />
                           )}
                           <div className="absolute top-1 right-1 flex items-center gap-0.5 rounded-md bg-background/85 p-0.5 opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
                             {!isVid && (
-                              <button
-                                type="button"
-                                title="复制并携带 ComfyUI 生成信息"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleCopyMedia(media, true);
-                                }}
-                                className="flex h-5 w-5 items-center justify-center rounded text-foreground hover:bg-accent"
-                              >
-                                <Info className="h-3 w-3" />
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  title="复制图片（不含多余生成信息，含 XCN 插件标识）"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleCopyMedia(media, false);
+                                  }}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-foreground hover:bg-accent"
+                                >
+                                  <Copy className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="复制并携带 ComfyUI 生成信息"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleCopyMedia(media, true);
+                                  }}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-foreground hover:bg-accent"
+                                >
+                                  <Info className="h-3 w-3" />
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"
@@ -641,36 +683,23 @@ export function SnapshotsPanel({
                             >
                               <BookmarkPlus className="h-3 w-3" />
                             </button>
-                            {onPreviewImage && !isVid ? (
-                              <button
-                                type="button"
-                                title="放大预览"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onPreviewImage(media);
-                                }}
-                                className="flex h-5 w-5 items-center justify-center rounded text-foreground hover:bg-accent"
-                              >
-                                <ImageIcon className="h-3 w-3" />
-                              </button>
-                            ) : (
-                              <a
-                                href={media.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                title="新标签页打开"
-                                onClick={(e) => e.stopPropagation()}
-                                className="flex h-5 w-5 items-center justify-center rounded text-foreground hover:bg-accent"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                              </a>
-                            )}
+                            <a
+                              href={media.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="新标签页打开"
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex h-5 w-5 items-center justify-center rounded text-foreground hover:bg-accent"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
                           </div>
                         </div>
                       );
                     })}
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* Prompt preview */}
                 {promptText && (

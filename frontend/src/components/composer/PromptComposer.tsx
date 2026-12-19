@@ -29,6 +29,8 @@ import type {
   XcnConfig,
 } from "@/lib/api";
 import { showToast } from "@/lib/api";
+import { openImagePreview } from "@/components/ui/ImagePreviewModal";
+import { buildAttachmentCopyTarget } from "@/lib/image-copy";
 import { detectJinjaContext } from "@/lib/jinja-tokens";
 import { resolveProcessorMeta, type CatalogSources, type ProcessorItem } from "@/lib/processor-catalog";
 import { Badge } from "@/components/ui/badge";
@@ -223,6 +225,22 @@ function analyzeTriggerAtCaret(value: string, caret: number): ActiveTriggerState
   return null;
 }
 
+const KEYBOARD_INSERT_INPUT_TYPES = new Set([
+  "insertText",
+  "insertFromComposition",
+]);
+
+const KEYBOARD_DELETE_INPUT_TYPES = new Set([
+  "deleteContentBackward",
+  "deleteContentForward",
+  "deleteWordBackward",
+  "deleteWordForward",
+  "deleteSoftLineBackward",
+  "deleteSoftLineForward",
+  "deleteHardLineBackward",
+  "deleteHardLineForward",
+]);
+
 function stripAtTokenCleanly(value: string, start: number, end: number): { nextVal: string; nextCaret: number } {
   const rawBefore = value.slice(0, start);
   const rawAfter = value.slice(end);
@@ -295,6 +313,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   const pickerRef = React.useRef<CommandPickerHandle | null>(null);
   const lastCaretRef = React.useRef<number>(prompt.length);
   const isComposingRef = React.useRef(false);
+  const lastTypingKeyAtRef = React.useRef<number>(0);
+  const suppressAutocompleteUntilRef = React.useRef<number>(0);
 
   const catalogSources = React.useMemo(
     () => ({ profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds }),
@@ -583,6 +603,23 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
       if (!isRunning) {
         void onSend(overrideText);
       }
+      return;
+    }
+
+    const isCtrlOrMetaOnly = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const isShiftInsert = e.shiftKey && e.key === "Insert";
+    const isTypingKey =
+      !isCtrlOrMetaOnly &&
+      !isShiftInsert &&
+      (e.key.length === 1 || e.key === "Process" || e.key === "Unidentified" || e.key === "Dead");
+    if (isTypingKey) {
+      suppressAutocompleteUntilRef.current = 0;
+      lastTypingKeyAtRef.current = performance.now();
+    } else if (
+      isShiftInsert ||
+      (isCtrlOrMetaOnly && ["v", "x", "z", "y"].includes(e.key.toLowerCase()))
+    ) {
+      suppressAutocompleteUntilRef.current = performance.now() + 200;
     }
   };
 
@@ -635,18 +672,36 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
       />
 
       {/* 1. Image Attachment Strip */}
-      {attachments.length > 0 && (
+      {attachments.length > 0 && (() => {
+        const attachmentPreviewItems = attachments.map((a) => ({
+          url: a.url || `/xcn_every_prompt/attachments/${encodeURIComponent(a.filename)}`,
+          title: a.name || a.filename,
+          width: a.width,
+          height: a.height,
+          copyTarget: buildAttachmentCopyTarget(a),
+        }));
+        return (
         <div className="flex flex-wrap gap-1.5 px-0.5">
           {attachments.map((att, idx) => (
             <div
               key={`${att.filename}_${idx}`}
               className="relative h-11 w-11 overflow-hidden rounded-md border border-border bg-background"
             >
-              <img
-                src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
-                alt={att.name || "attachment"}
-                className="h-full w-full object-cover"
-              />
+              <button
+                type="button"
+                title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openImagePreview({ items: attachmentPreviewItems, initialIndex: idx });
+                }}
+                className="block h-full w-full cursor-zoom-in"
+              >
+                <img
+                  src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
+                  alt={att.name || "attachment"}
+                  className="h-full w-full object-cover"
+                />
+              </button>
               <button
                 type="button"
                 title="移除附件"
@@ -661,7 +716,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
             </div>
           ))}
         </div>
-      )}
+        );
+      })()}
 
       {/* 2. Quoted Context Message Chips */}
       {!isContextLockedSingleTurn && quotedMessages.length > 0 && (
@@ -847,11 +903,52 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                   ? "输入指令或留空直接接力 · / 变量与引用 · @ 点名角色 · Ctrl+Enter 发送"
                   : "输入提示词或指令 · / 插入动态变量与引用 · @ 点名角色 · Ctrl+Enter 发送"
               }
+              onPaste={() => {
+                suppressAutocompleteUntilRef.current = performance.now() + 200;
+              }}
+              onCut={() => {
+                suppressAutocompleteUntilRef.current = performance.now() + 200;
+              }}
+              onDrop={() => {
+                suppressAutocompleteUntilRef.current = performance.now() + 200;
+              }}
               onChange={(e) => {
                 const val = e.target.value;
                 onPromptChange(val);
                 const pos = e.target.selectionStart ?? val.length;
-                evaluateCaretTrigger(val, pos);
+                lastCaretRef.current = pos;
+
+                const nativeEvt = e.nativeEvent as Partial<InputEvent> | undefined;
+                const inputType = typeof nativeEvt?.inputType === "string" ? nativeEvt.inputType : "";
+                const now = performance.now();
+                const suppressed = now <= suppressAutocompleteUntilRef.current;
+                if (suppressed) {
+                  suppressAutocompleteUntilRef.current = 0;
+                }
+
+                const isInlinePickerOpen =
+                  pickerOpen && pickerMode !== "slash_panel" && pickerMode !== "at_panel";
+
+                if (suppressed || isComposingRef.current || nativeEvt?.isComposing) {
+                  if (suppressed && isInlinePickerOpen) {
+                    closePicker();
+                  }
+                  return;
+                }
+
+                const recentKeyboardInput = now - lastTypingKeyAtRef.current < 800;
+                const isKeyboardInsert =
+                  KEYBOARD_INSERT_INPUT_TYPES.has(inputType) &&
+                  (inputType === "insertFromComposition" || recentKeyboardInput);
+                const isKeyboardDelete = KEYBOARD_DELETE_INPUT_TYPES.has(inputType);
+
+                if (isKeyboardInsert) {
+                  evaluateCaretTrigger(val, pos);
+                } else if (isKeyboardDelete && isInlinePickerOpen) {
+                  evaluateCaretTrigger(val, pos);
+                } else if (isInlinePickerOpen) {
+                  closePicker();
+                }
               }}
               onSelect={(e) => {
                 const target = e.currentTarget;
@@ -859,11 +956,18 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               }}
               onCompositionStart={() => {
                 isComposingRef.current = true;
+                suppressAutocompleteUntilRef.current = 0;
+                lastTypingKeyAtRef.current = performance.now();
               }}
               onCompositionEnd={(e) => {
                 isComposingRef.current = false;
                 const target = e.currentTarget;
-                evaluateCaretTrigger(target.value, target.selectionStart ?? target.value.length);
+                const pos = target.selectionStart ?? target.value.length;
+                lastCaretRef.current = pos;
+                if (e.data) {
+                  lastTypingKeyAtRef.current = performance.now();
+                  evaluateCaretTrigger(target.value, pos);
+                }
               }}
               onKeyDown={handleInputKeyDown}
               onWheel={(e) => {

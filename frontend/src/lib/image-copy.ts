@@ -47,6 +47,36 @@ export function buildAttachmentCopyTarget(att: AttachmentMeta): ImageCopyTarget 
   return null;
 }
 
+export function inferImageCopyTargetFromUrl(rawUrl?: string | null): ImageCopyTarget | null {
+  const url = String(rawUrl || "").trim();
+  if (!url) return null;
+  try {
+    const parsed = new URL(url, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+    const attPrefix = "/xcn_every_prompt/attachments/";
+    if (parsed.pathname.startsWith(attPrefix)) {
+      const encodedName = parsed.pathname.slice(attPrefix.length);
+      const filename = decodeURIComponent(encodedName).split("/").pop() || "";
+      if (filename) {
+        return { source: "attachment", filename };
+      }
+    }
+    if (parsed.pathname === "/view" || parsed.pathname.endsWith("/view")) {
+      const filename = parsed.searchParams.get("filename") || "";
+      if (filename) {
+        return {
+          source: "comfy",
+          filename,
+          subfolder: parsed.searchParams.get("subfolder") || "",
+          type: parsed.searchParams.get("type") || "output",
+        };
+      }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
 export async function copyPluginImage(
   target: ImageCopyTarget,
   opts?: { includeMetadata?: boolean; silent?: boolean }

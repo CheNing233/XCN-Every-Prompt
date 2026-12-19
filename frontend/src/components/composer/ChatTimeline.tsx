@@ -26,6 +26,7 @@ import {
   Unlock,
   X,
   Zap,
+  ZoomIn,
 } from "lucide-react";
 import type {
   AttachmentMeta,
@@ -35,6 +36,7 @@ import type {
 } from "@/lib/api";
 import { showToast } from "@/lib/api";
 import { buildAttachmentCopyTarget, copyPluginImage } from "@/lib/image-copy";
+import { openImagePreview, type ImagePreviewItem } from "@/components/ui/ImagePreviewModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -761,10 +763,17 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
           ctx.compact ? "text-[11.5px]" : "text-xs"
         )}
       >
-        {attachments.length > 0 && (
+        {attachments.length > 0 && (() => {
+          const userPreviewItems: ImagePreviewItem[] = attachments.map((a) => ({
+            url: a.url || `/xcn_every_prompt/attachments/${encodeURIComponent(a.filename)}`,
+            title: a.name || a.filename,
+            width: a.width,
+            height: a.height,
+            copyTarget: buildAttachmentCopyTarget(a),
+          }));
+          return (
           <div className="mb-1.5 flex flex-wrap gap-1.5">
             {attachments.map((att, idx) => {
-              const copyTarget = buildAttachmentCopyTarget(att);
               return (
                 <div
                   key={`${att.filename}_${idx}`}
@@ -772,13 +781,12 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 >
                   <button
                     type="button"
-                    disabled={!copyTarget}
-                    title="点击复制图片（不含多余生成信息，含 XCN 插件标识）"
+                    title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (copyTarget) void copyPluginImage(copyTarget, { includeMetadata: false });
+                      openImagePreview({ items: userPreviewItems, initialIndex: idx });
                     }}
-                    className="block h-full w-full"
+                    className="block h-full w-full cursor-zoom-in"
                   >
                     <img
                       src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
@@ -818,7 +826,8 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               );
             })}
           </div>
-        )}
+          );
+        })()}
 
         {skills.length > 0 && (
           <div className="mb-1 flex flex-wrap gap-1">
@@ -1245,7 +1254,21 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
         </div>
 
         {/* Output Media produced by Echo role or regular agent step */}
-        {attachments.length > 0 && isEcho && (
+        {attachments.length > 0 && isEcho && (() => {
+          const echoImageEntries = attachments
+            .map((a, i) => ({ att: a, origIdx: i }))
+            .filter(({ att: a }) => !isVideoAttachment(a));
+          const echoPreviewItems: ImagePreviewItem[] = echoImageEntries.map(({ att: a, origIdx }) => {
+            const dk = `${a.filename}_${origIdx}`;
+            return {
+              url: a.url || `/xcn_every_prompt/attachments/${encodeURIComponent(a.filename)}`,
+              title: a.name || a.filename,
+              width: (a.width && a.width > 0 ? a.width : loadedDims[dk]?.w) || undefined,
+              height: (a.height && a.height > 0 ? a.height : loadedDims[dk]?.h) || undefined,
+              copyTarget: buildAttachmentCopyTarget(a),
+            };
+          });
+          return (
           <div
             className={cn(
               "mb-1.5 gap-2",
@@ -1339,14 +1362,17 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 >
                   <button
                     type="button"
-                    disabled={!copyTarget || Boolean(copyBusyKey)}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void handleCopyAttachmentImage(att, cleanKey, false);
+                      const previewIdx = Math.max(
+                        0,
+                        echoImageEntries.findIndex((entry) => entry.origIdx === idx)
+                      );
+                      openImagePreview({ items: echoPreviewItems, initialIndex: previewIdx });
                     }}
-                    title="点击立即复制图片（不含多余生成信息，含 XCN 插件标识）"
+                    title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
                     className={cn(
-                      "relative flex w-full items-center justify-center overflow-hidden bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      "relative flex w-full cursor-zoom-in items-center justify-center overflow-hidden bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                       attachments.length === 1
                         ? ""
                         : ctx.compact
@@ -1378,22 +1404,9 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                           : "h-full w-full object-cover"
                       )}
                     />
-                    <span
-                      className={cn(
-                        "pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium shadow-sm transition-opacity",
-                        isCleanCopied
-                          ? "bg-success text-success-foreground opacity-100"
-                          : "bg-black/70 text-white opacity-0 group-hover:opacity-100"
-                      )}
-                    >
-                      {copyBusyKey === cleanKey ? (
-                        <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
-                      ) : isCleanCopied ? (
-                        <Check className="h-2.5 w-2.5" />
-                      ) : (
-                        <Copy className="h-2.5 w-2.5" />
-                      )}
-                      {isCleanCopied ? "已复制" : "复制图片"}
+                    <span className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 shadow-sm transition-opacity group-hover:opacity-100">
+                      <ZoomIn className="h-2.5 w-2.5" />
+                      预览
                     </span>
                   </button>
                   <div className="flex items-center justify-between gap-1 border-t border-border/70 bg-card/90 px-2 py-1 text-[10.5px]">
@@ -1497,13 +1510,20 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               );
             })}
           </div>
-        )}
+          );
+        })()}
 
-        {attachments.length > 0 && !isEcho && (
+        {attachments.length > 0 && !isEcho && (() => {
+          const respPreviewItems: ImagePreviewItem[] = attachments.map((a) => ({
+            url: a.url || `/xcn_every_prompt/attachments/${encodeURIComponent(a.filename)}`,
+            title: a.name || a.filename,
+            width: a.width,
+            height: a.height,
+            copyTarget: buildAttachmentCopyTarget(a),
+          }));
+          return (
           <div className="mb-1.5 flex flex-wrap gap-1.5">
             {attachments.map((att, idx) => {
-              const copyTarget = buildAttachmentCopyTarget(att);
-              const cleanKey = `resp_clean_${idx}`;
               return (
                 <div
                   key={`resp_${att.filename}_${idx}`}
@@ -1511,13 +1531,12 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 >
                   <button
                     type="button"
-                    disabled={!copyTarget || Boolean(copyBusyKey)}
-                    title="点击复制图片（不含多余生成信息，含 XCN 插件标识）"
+                    title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void handleCopyAttachmentImage(att, cleanKey, false);
+                      openImagePreview({ items: respPreviewItems, initialIndex: idx });
                     }}
-                    className="block h-full w-full"
+                    className="block h-full w-full cursor-zoom-in"
                   >
                     <img
                       src={att.url || `/xcn_every_prompt/attachments/${encodeURIComponent(att.filename)}`}
@@ -1557,7 +1576,8 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               );
             })}
           </div>
-        )}
+          );
+        })()}
 
         {/* Collapsible <think> reasoning disclosure (live during thinking & inspectable after completion) */}
         {!isError && reasoningText && (

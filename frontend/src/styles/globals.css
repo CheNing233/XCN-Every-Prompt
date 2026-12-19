@@ -278,6 +278,56 @@ dialog.xcn-studio-dialog.xcn-scope[open]:where(:not([data-closing]))::backdrop {
   }
 }
 
+/* =========================================================
+ * Global Top-Layer <dialog> Image Preview Lightbox (90vw × 90vh)
+ * ========================================================= */
+
+dialog.xcn-image-preview-dialog.xcn-scope {
+  color-scheme: dark;
+  accent-color: var(--desk-accent);
+  font-family: var(--desk-font-ui);
+  color: var(--desk-ink);
+  background: var(--desk-canvas);
+  border: 1px solid var(--desk-border-strong);
+  border-radius: 14px;
+  padding: 0;
+  margin: auto;
+  width: 90vw;
+  height: 90vh;
+  max-width: 90vw;
+  max-height: 90vh;
+  overflow: hidden;
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.72);
+  outline: none;
+}
+
+dialog.xcn-image-preview-dialog.xcn-scope[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.xcn-image-preview-dialog.xcn-scope:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.xcn-image-preview-dialog.xcn-scope::backdrop {
+  background-color: rgba(4, 5, 8, 0.78);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.xcn-scope .xcn-preview-checkerboard {
+  background-color: #0e1015;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.045) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.045) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.045) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.045) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
 /* Deferred below-fold list rendering optimization */
 .xcn-scope .xcn-list-deferred {
   flex-shrink: 0;

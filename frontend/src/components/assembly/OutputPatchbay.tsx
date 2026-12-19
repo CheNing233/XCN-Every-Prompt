@@ -9,8 +9,6 @@ import {
   ChevronUp,
   Copy,
   CornerDownLeft,
-  ExternalLink,
-  FileCode2,
   GripVertical,
   Image as ImageIcon,
   ImagePlus,
@@ -64,7 +62,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { copyPluginImage, type ImageCopyTarget } from "@/lib/image-copy";
+import { openImagePreview } from "@/components/ui/ImagePreviewModal";
 import { cn } from "@/lib/utils";
 
 export interface OutputPatchbayProps {
@@ -229,11 +227,6 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
 
   // Image upload input for binding directly to an IMAGE output port
   const imgUploadInputRef = React.useRef<HTMLInputElement | null>(null);
-
-  // Lightbox preview for inspecting full-size image outputs
-  const [lightboxUrl, setLightboxUrl] = React.useState<string | null>(null);
-  const [lightboxTitle, setLightboxTitle] = React.useState<string>("");
-  const [lightboxCopyTarget, setLightboxCopyTarget] = React.useState<ImageCopyTarget | null>(null);
 
   const safeOutputs: OutputSpec[] = React.useMemo(
     () =>
@@ -1308,16 +1301,17 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setLightboxUrl(imgUrl);
-                  setLightboxTitle(`${imgOutput.name} · ${metaDesc}`);
-                  setLightboxCopyTarget(
-                    imgOutput.filename
+                  openImagePreview({
+                    url: imgUrl,
+                    title: imgOutput.name,
+                    subtitle: metaDesc,
+                    copyTarget: imgOutput.filename
                       ? { source: "attachment", filename: imgOutput.filename }
-                      : null
-                  );
+                      : null,
+                  });
                 }}
-                title="点击查看大图"
-                className="flex h-full w-full items-center justify-center p-1"
+                title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
+                className="flex h-full w-full cursor-zoom-in items-center justify-center p-1"
               >
                 <img
                   src={imgUrl}
@@ -1463,11 +1457,17 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
             <button
               type="button"
               onClick={() => {
-                setLightboxUrl(imgUrl);
-                setLightboxTitle(`${imgOutput.name} · ${metaDesc}`);
+                openImagePreview({
+                  url: imgUrl,
+                  title: imgOutput.name,
+                  subtitle: metaDesc,
+                  copyTarget: imgOutput.filename
+                    ? { source: "attachment", filename: imgOutput.filename }
+                    : null,
+                });
               }}
-              title="点击放大查看原图"
-              className="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden p-2 transition-colors hover:bg-accent/35"
+              title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
+              className="flex min-h-0 w-full flex-1 cursor-zoom-in items-center justify-center overflow-hidden p-2 transition-colors hover:bg-accent/35"
             >
               <img
                 src={imgUrl}
@@ -2470,92 +2470,6 @@ export const OutputPatchbay: React.FC<OutputPatchbayProps> = ({
           </div>
         </PopoverContent>
       </Popover>
-
-      {/* Lightbox Image Preview Overlay (portaled to unscaled viewport root) */}
-      {lightboxUrl &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            role="dialog"
-            aria-modal="true"
-            onClick={() => setLightboxUrl(null)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") setLightboxUrl(null);
-            }}
-            onPointerDown={(e) => e.stopPropagation()}
-            className="xcn-scope fixed inset-0 z-[2147483200] flex items-center justify-center bg-black/80 p-6 backdrop-blur-xs pointer-events-auto"
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="relative flex max-h-[90vh] max-w-[90vw] flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[0_18px_56px_rgba(0,0,0,0.56)]"
-            >
-              <div className="flex items-center justify-between gap-4 border-b border-border px-3 py-2 text-xs text-foreground">
-                <span className="truncate font-medium">{lightboxTitle || "图片预览"}</span>
-                <div className="flex shrink-0 items-center gap-1">
-                  {lightboxCopyTarget && (
-                    <>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        aria-label="复制图片"
-                        title="复制图片（不含多余生成信息，含 XCN 插件标识）"
-                        onClick={() => void copyPluginImage(lightboxCopyTarget, { includeMetadata: false })}
-                        className="h-6 w-6 p-0"
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        aria-label="复制并携带生成信息"
-                        title="复制并携带生成信息（含 ComfyUI 元数据与 XCN 插件标识）"
-                        onClick={() => void copyPluginImage(lightboxCopyTarget, { includeMetadata: true })}
-                        className="h-6 w-6 p-0"
-                      >
-                        <FileCode2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </>
-                  )}
-                  <a
-                    href={lightboxUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    aria-label="新标签页打开"
-                    title="新标签页打开原图"
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-foreground hover:bg-accent"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => setLightboxUrl(null)}
-                    className="h-6 w-6 p-0"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-              <div className="flex items-center justify-center bg-background p-3">
-                <img
-                  src={lightboxUrl}
-                  alt={lightboxTitle}
-                  title={lightboxCopyTarget ? "点击复制图片（含 XCN 插件标识）" : undefined}
-                  onClick={() => {
-                    if (lightboxCopyTarget) {
-                      void copyPluginImage(lightboxCopyTarget, { includeMetadata: false });
-                    }
-                  }}
-                  className={cn(
-                    "max-h-[78vh] max-w-[84vw] rounded object-contain",
-                    lightboxCopyTarget && "cursor-pointer"
-                  )}
-                />
-              </div>
-            </div>
-          </div>,
-          portalContainer || document.body
-        )}
     </div>
   );
 };

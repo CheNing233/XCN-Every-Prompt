@@ -2327,7 +2327,9 @@ export function showToast(message: string, isError = false): void {
   el.className = `xcn-toast${isError ? " is-error" : ""}`;
   el.textContent = message;
   host.appendChild(el);
-  const openDialog = document.querySelector<HTMLElement>("dialog.xcn-studio-dialog[open]");
+  const openDialog =
+    document.querySelector<HTMLElement>("dialog.xcn-image-preview-dialog[open]") ||
+    document.querySelector<HTMLElement>("dialog.xcn-studio-dialog[open]");
   (openDialog || document.body).appendChild(host);
   setTimeout(() => host.remove(), isError ? 4200 : 2400);
 }

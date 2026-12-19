@@ -20,9 +20,11 @@ import {
   Upload,
   Wifi,
   WifiOff,
+  ZoomIn,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { openImagePreview, type ImagePreviewItem } from "@/components/ui/ImagePreviewModal";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { copyPluginImage } from "@/lib/image-copy";
@@ -655,16 +657,32 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                     </div>
                   )}
 
-                  {entry.mediaItems.length > 0 && (
+                  {entry.mediaItems.length > 0 && (() => {
+                    const visibleMedia = entry.mediaItems.slice(0, 6);
+                    const imageMediaEntries = visibleMedia
+                      .map((m, i) => ({ item: m, origIdx: i }))
+                      .filter(({ item: m }) => m.media_type !== "video");
+                    const historyPreviewItems: ImagePreviewItem[] = imageMediaEntries.map(
+                      ({ item: m }) => ({
+                        url: m.url,
+                        title: m.filename,
+                        copyTarget: {
+                          source: "comfy",
+                          filename: m.filename,
+                          subfolder: m.subfolder || "",
+                          type: m.type || "output",
+                        },
+                      })
+                    );
+                    return (
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                      {entry.mediaItems.slice(0, 6).map((item, idx) => {
+                      {visibleMedia.map((item, idx) => {
                         const itemKey = `${entry.promptId}:${item.filename}`;
                         const busyItem = echoBusyKey === itemKey;
                         const cleanCopyKey = `copy_clean:${itemKey}:${idx}`;
                         const fullCopyKey = `copy_full:${itemKey}:${idx}`;
                         const isCleanCopied = copiedKey === cleanCopyKey;
                         const isFullCopied = copiedKey === fullCopyKey;
-                        const isCopyingThis = copyBusyKey === cleanCopyKey || copyBusyKey === fullCopyKey;
                         return (
                           <div
                             key={`${itemKey}_${idx}`}
@@ -681,10 +699,18 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                             ) : (
                               <button
                                 type="button"
-                                disabled={isCopyingThis}
-                                onClick={() => void handleCopyMediaImage(item, cleanCopyKey, false)}
-                                title="点击立即复制图片（不含多余生成信息，含 XCN 插件标识）"
-                                className="relative block h-28 w-full overflow-hidden bg-black/25 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                onClick={() => {
+                                  const previewIdx = Math.max(
+                                    0,
+                                    imageMediaEntries.findIndex((e) => e.origIdx === idx)
+                                  );
+                                  openImagePreview({
+                                    items: historyPreviewItems,
+                                    initialIndex: previewIdx,
+                                  });
+                                }}
+                                title="点击预览大图（预览窗内可缩放、拖拽，Ctrl+C 复制）"
+                                className="relative block h-28 w-full cursor-zoom-in overflow-hidden bg-black/25 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                               >
                                 <img
                                   src={item.url}
@@ -692,22 +718,9 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                                   loading="lazy"
                                   className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-[1.02]"
                                 />
-                                <span
-                                  className={cn(
-                                    "pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium shadow-sm transition-opacity",
-                                    isCleanCopied
-                                      ? "bg-success text-success-foreground opacity-100"
-                                      : "bg-black/70 text-white opacity-0 group-hover:opacity-100"
-                                  )}
-                                >
-                                  {copyBusyKey === cleanCopyKey ? (
-                                    <Loader2 className="h-2.5 w-2.5 motion-safe:animate-spin" />
-                                  ) : isCleanCopied ? (
-                                    <Check className="h-2.5 w-2.5" />
-                                  ) : (
-                                    <Copy className="h-2.5 w-2.5" />
-                                  )}
-                                  {isCleanCopied ? "已复制" : "复制图片"}
+                                <span className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 shadow-sm transition-opacity group-hover:opacity-100">
+                                  <ZoomIn className="h-2.5 w-2.5" />
+                                  预览
                                 </span>
                               </button>
                             )}
@@ -798,7 +811,8 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                         );
                       })}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 border-t border-border/60 pt-2">
                     <div className="flex flex-wrap items-center gap-1.5">
