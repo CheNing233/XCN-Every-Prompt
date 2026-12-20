@@ -37,6 +37,8 @@ import {
   xcnApi,
   type ConfigResponse,
   type LifecycleStatus,
+  type LlamaServerInstallState,
+  type LlamaServerStatus,
   type LlmModelInfo,
   type LlmProfile,
   type McpRoleConfig,
@@ -78,7 +80,7 @@ type SettingsSections = {
   roles: RoleOptions;
   vram: XcnConfig["vram"];
   replay: ReplayOptions;
-  paths: Pick<XcnConfig["paths"], "auto_discover_comfy_assets" | "auto_discover_lmstudio" | "extra_llm_dirs" | "extra_tagger_dirs">;
+  paths: Pick<XcnConfig["paths"], "auto_discover_comfy_assets" | "auto_discover_lmstudio" | "llama_server_path" | "extra_llm_dirs" | "extra_tagger_dirs">;
   external_access: Omit<ExternalAccess, "bearer_token" | "mcp_roles">;
 };
 type SettingsPatch = { [Section in keyof SettingsSections]?: Partial<SettingsSections[Section]> };
@@ -98,11 +100,18 @@ const ACTION_CLASS = "";
 const PRIMARY_ACTION_CLASS = "";
 const DELETE_ACTION_CLASS = "";
 const PROVIDERS = [
-  ["llama_cpp_subprocess", "Local GGUF · 独立子进程"],
-  ["llama_cpp_inprocess", "Local GGUF · 同进程加载"],
+  ["llama_server", "Local GGUF · llama-server"],
   ["transformers_local", "Local HF Transformers"],
   ["openai_api", "OpenAI 兼容 API"],
 ] as const;
+
+function normalizeLlmProvider(raw?: string): string {
+  const val = String(raw ?? "").trim();
+  if (!val || val === "llama_cpp_subprocess" || val === "llama_cpp_inprocess" || val === "llama_cpp") {
+    return "llama_server";
+  }
+  return val;
+}
 const UNLOAD_HOOKS = [
   ["none", "不自动卸载"],
   ["lms_unload_all", "LM Studio · lms unload --all"],
@@ -173,9 +182,8 @@ const REPLAY_DEFAULTS: ReplayOptions = { default_fallback_policy: "fallback_to_c
 
 type LlmPreset = Pick<LlmProfile, "name" | "provider"> & Partial<LlmProfile>;
 const LLM_PRESETS: readonly LlmPreset[] = [
-  { name: "Local GGUF（独立子进程 · 常驻快启）", provider: "llama_cpp_subprocess", n_ctx: 4096, n_gpu_layers: -1, auto_unload: false },
-  { name: "Local GGUF（同进程缓存）", provider: "llama_cpp_inprocess", auto_unload: false },
-  { name: "ToriiGate 单轮反推", provider: "llama_cpp_subprocess", context_policy: "single_turn", image_cardinality: "take_first", auto_unload: false },
+  { name: "Local GGUF · llama-server", provider: "llama_server", n_ctx: 4096, n_gpu_layers: -1, auto_unload: false },
+  { name: "ToriiGate 单轮反推", provider: "llama_server", context_policy: "single_turn", image_cardinality: "take_first", auto_unload: false },
   { name: "LM Studio 本地服务", provider: "openai_api", base_url: "http://127.0.0.1:1234/v1", post_unload_hook: "lms_unload_all" },
   { name: "Ollama 本地服务", provider: "openai_api", base_url: "http://127.0.0.1:11434/v1", post_unload_hook: "ollama_keep_alive_0" },
   { name: "OpenAI 兼容 API", provider: "openai_api", post_unload_hook: "none" },
@@ -424,8 +432,8 @@ function LlmRoleEditor({
 }) {
   const sysPromptId = useId();
   const sysHintId = useId();
-  const provider = profile.provider || "llama_cpp_subprocess";
-  const isGguf = provider === "llama_cpp_subprocess" || provider === "llama_cpp_inprocess";
+  const provider = normalizeLlmProvider(profile.provider);
+  const isGguf = provider === "llama_server";
   const isLocal = isGguf || provider === "transformers_local";
   const mmapValue = profile.use_mmap === true ? "true" : profile.use_mmap === false ? "false" : "auto";
   const localChoices: Option[] = [[AUTO, "自动选择本地模型"]];
@@ -1226,12 +1234,183 @@ function PluginUpdateCard({
   );
 }
 
+const LLAMA_BACKENDS = [
+  ["auto", "自动匹配 GPU（推荐）"],
+  ["cuda", "NVIDIA CUDA"],
+  ["vulkan", "Vulkan（通用 GPU）"],
+  ["cpu", "仅 CPU"],
+] as const;
+
+function LlamaServerRuntimeCard({
+  active,
+  initialStatus,
+  customPath,
+  binDirFallback,
+  disabled,
+  portalContainer,
+  onCustomPathChange,
+  onInstalled,
+}: PortalProps & {
+  active: boolean;
+  initialStatus?: LlamaServerStatus;
+  customPath: string;
+  binDirFallback: string;
+  disabled: boolean;
+  onCustomPathChange: (val: string) => void;
+  onInstalled?: () => void;
+}) {
+  const [status, setStatus] = useState<LlamaServerStatus | undefined>(initialStatus);
+  const [installState, setInstallState] = useState<LlamaServerInstallState | null>(null);
+  const [backend, setBackend] = useState<"auto" | "cuda" | "vulkan" | "cpu">("auto");
+  const [installing, setInstalling] = useState(false);
+  const [result, setResult] = useState<Result | null>(null);
+
+  useEffect(() => {
+    setStatus(initialStatus);
+  }, [initialStatus]);
+
+  useEffect(() => {
+    if (!active && !installing) return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await xcnApi.getLlamaRuntimeStatus();
+        if (!alive) return;
+        setStatus(res.llama_server);
+        setInstallState(res.install_state);
+        if (!res.install_state?.installing && installing) {
+          setInstalling(false);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    if (installing) {
+      const timer = window.setInterval(() => void poll(), 450);
+      return () => {
+        alive = false;
+        window.clearInterval(timer);
+      };
+    }
+    return () => {
+      alive = false;
+    };
+  }, [active, installing]);
+
+  const busy = installing || Boolean(installState?.installing);
+  const pct = Math.max(0, Math.min(100, Number(installState?.percent ?? 0)));
+  const versionBadges = [status?.tag, status?.backend].filter(Boolean).join(" · ");
+
+  async function handleInstall(force: boolean) {
+    if (busy || disabled) return;
+    setInstalling(true);
+    setResult(null);
+    setInstallState({
+      installing: true,
+      stage: "detecting",
+      percent: 3,
+      message: "正在检测 GPU 环境并拉取官方 llama-server…",
+    });
+    try {
+      const res = await xcnApi.installLlamaRuntime({ backend, force });
+      setStatus(res.llama_server);
+      setInstallState(res.install_state);
+      const msg = res.message || "已自动安装官方 llama-server";
+      setResult({ text: msg });
+      showToast(msg, false);
+      onInstalled?.();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setResult({ text: message, failed: true });
+      showToast(message, true);
+    } finally {
+      setInstalling(false);
+    }
+  }
+
+  return (
+    <SettingsBlock title="本地 GGUF 引擎（官方 llama-server · 自动托管）">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <Badge variant={status?.found ? "secondary" : "outline"} className="shrink-0 px-2 py-0.5 text-[11px]">
+            {status?.found
+              ? (versionBadges ? `已就绪 · ${versionBadges}` : "已检测到 llama-server")
+              : "未安装（首次使用自动安装）"}
+          </Badge>
+          <span
+            className="min-w-0 flex-1 break-all font-mono text-[11px] text-muted-foreground"
+            title={status?.path || status?.bin_dir || binDirFallback}
+          >
+            {status?.found
+              ? (status.path || "就绪")
+              : "无需手动下载：首次调用本地 GGUF 模型时将自动匹配 GPU 并安装，也可点击下方按钮预装。"}
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-44 flex-1">
+          <SettingsSelect
+            label="安装后端选择"
+            value={backend}
+            choices={LLAMA_BACKENDS}
+            disabled={disabled || busy}
+            portalContainer={portalContainer}
+            onValueChange={(value) => setBackend(value as "auto" | "cuda" | "vulkan" | "cpu")}
+          />
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant={status?.found ? "outline" : "default"}
+          disabled={disabled || busy}
+          onClick={() => void handleInstall(Boolean(status?.found))}
+        >
+          {busy ? (
+            <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+          ) : (
+            <DownloadCloud aria-hidden="true" className="size-3.5" />
+          )}
+          {busy ? `安装中 ${pct}%` : (status?.found ? "更新至最新版" : "立即自动安装")}
+        </Button>
+      </div>
+      {busy && (
+        <div className="grid gap-1.5">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+            <div className="h-full bg-primary transition-[width] duration-200" style={{ width: `${Math.max(4, pct)}%` }} />
+          </div>
+          <p className="m-0 text-[11px] text-muted-foreground">
+            {installState?.message || "正在自动安装官方 llama-server…"}
+          </p>
+        </div>
+      )}
+      {result && <Notice result={result} />}
+      <details className="rounded-lg border border-border/80 bg-secondary/30 px-3">
+        <summary className="cursor-pointer py-2 text-xs font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          高级：手动指定已有 llama-server 路径（通常无需配置）
+        </summary>
+        <div className="pb-3 pt-1">
+          <label className={FIELD_CLASS}>
+            自定义 llama-server 路径（留空则自动使用插件内置目录或系统 PATH）
+            <Input
+              value={customPath}
+              placeholder="留空自动托管"
+              className="font-mono"
+              onChange={(event) => onCustomPathChange(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+      </details>
+    </SettingsBlock>
+  );
+}
+
 function RuntimeSettings({
-  active, settings, directories, patch, pathDrafts, onPathChange, disabled, pending, onRegenerateToken, onCopyToken, onCopyDirectory, onRestartRequired, portalContainer,
+  active, settings, directories, llamaServer, patch, pathDrafts, onPathChange, disabled, pending, onRegenerateToken, onCopyToken, onCopyDirectory, onRestartRequired, portalContainer,
 }: PortalProps & {
   active: boolean;
   settings: Pick<SettingsSections, "paths" | "replay" | "vram"> & { externalAccess: ExternalAccess };
   directories?: PluginDirectoriesSummary;
+  llamaServer?: LlamaServerStatus;
   patch: PatchSection;
   pathDrafts: PathDrafts;
   onPathChange: (key: keyof PathDrafts, value: string) => void;
@@ -1247,6 +1426,7 @@ function RuntimeSettings({
   const resDirs = directories?.resources;
   const runDirs = directories?.runtime;
   const resourceEntries: ReadonlyArray<readonly [string, string]> = [
+    ["llama-server 可执行程序", resDirs?.llama_cpp_bin || "resources/bin/llama.cpp/"],
     ["指令模板 (Skills)", resDirs?.skills || "resources/skills/"],
     ["随机词表 (Wildcards)", resDirs?.wildcards || "resources/wildcards/"],
     ["标签词典 (Tags)", resDirs?.tags || "resources/tags/"],
@@ -1364,6 +1544,15 @@ function RuntimeSettings({
           </dl>
         </details>
       </SettingsBlock>
+      <LlamaServerRuntimeCard
+        active={active}
+        initialStatus={llamaServer}
+        customPath={paths.llama_server_path ?? ""}
+        binDirFallback={resDirs?.llama_cpp_bin || "resources/bin/llama.cpp/"}
+        disabled={disabled}
+        portalContainer={portalContainer}
+        onCustomPathChange={(val) => patch("paths", { llama_server_path: val })}
+      />
       <SettingsBlock title="额外本地模型扫描目录">
         <div className={GRID_CLASS}>
           {SCAN_PATHS.map(([key, label]) => (
@@ -1820,7 +2009,7 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
         enroll: () => {
           const singleTurn = /toriigate/i.test(`${model.name} ${model.path}`);
           addProfile({
-            name: prettifyModelName(model.name) || model.name, provider: transformers ? "transformers_local" : "llama_cpp_subprocess",
+            name: prettifyModelName(model.name) || model.name, provider: transformers ? "transformers_local" : "llama_server",
             model_path: model.path, mmproj_path: model.mmproj_path ?? "", supports_vision: vision,
             context_policy: singleTurn ? "single_turn" : "multi_turn", image_cardinality: singleTurn ? "take_first" : "merge_all",
           });
@@ -2000,6 +2189,7 @@ export function RolesSettingsTab({ active, portalContainer, config, onConfigSave
           active={active && tab === "runtime"}
           settings={{ vram, replay, paths, externalAccess }}
           directories={data?.directories}
+          llamaServer={data?.llama_server}
           patch={patchSection}
           pathDrafts={pathDrafts}
           onPathChange={(key, value) => {

@@ -1,3 +1,4 @@
+import type { SessionRunDraft } from "@/lib/comfy-runtime";
 import * as React from "react";
 import {
   Check,
@@ -111,6 +112,7 @@ export interface ComposeTabProps {
   active: boolean;
   portalContainer?: HTMLElement | null;
   binding: NodeBinding | null;
+  runDraftRef: React.RefObject<SessionRunDraft | null>;
   openTick: number;
   config: XcnConfig | null;
   skills: SkillItem[];
@@ -201,7 +203,8 @@ const DEFAULT_SESSION: ChatSession = {
 export const ComposeTab: React.FC<ComposeTabProps> = ({
   active,
   portalContainer,
-  binding,
+  binding: hostBinding,
+  runDraftRef,
   openTick,
   config,
   skills,
@@ -250,6 +253,15 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     [profiles, llmModels, taggerModels, taggerRoles, processors, allowUnmanagedLocalModels, disabledFnIds]
   );
 
+  const hostState = hostBinding?.getState().composer_state;
+  // Detach every node-only operation, including reads of the wired image,
+  // while browsing another project. A missing owner is not a wildcard.
+  const binding = hostBinding && (
+    activeProject ? hostState?.project_id === activeProject.id :
+      (!selectedSessionId || hostState?.session_id === selectedSessionId)
+  ) ? hostBinding : null;
+  const bindingRef = React.useRef(binding);
+  bindingRef.current = binding;
   const initial = binding?.getState();
   const [prompt, setPrompt] = React.useState<string>(initial?.prompt || "");
   const [engine, setEngine] = React.useState<string>(String(initial?.engine || "direct"));
@@ -311,6 +323,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const snapshotMode: SnapshotMode = composerState.snapshot_mode === "final_only" ? "final_only" : "session";
   const activeSid = isPureFinalMode ? "" : String(composerState.session_id ?? activeSession.id ?? "");
 
+  React.useLayoutEffect(() => {
+    runDraftRef.current = { sessionId: activeSid, prompt, engine, state: composerState };
+    return () => { runDraftRef.current = null; };
+  }, [activeSid, prompt, engine, composerState, runDraftRef]);
+
   const activeSidRef = React.useRef<string>(activeSid);
   activeSidRef.current = activeSid;
   const promptRef = React.useRef<string>(prompt);
@@ -355,17 +372,17 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       }
       if (deletingSessionRef.current) return;
       if (deletedSid && deletedSid === activeSidRef.current) {
+        const owner = activeProject?.id || "";
         void xcnApi
-          .listSessions()
+          .listSessions({ project_id: owner, include_temporary: true })
           .then(async (listRes) => {
+            if (activeSidRef.current !== deletedSid) return;
             const remaining = (listRes.items || []).filter(
-              (s) => s.id !== deletedSid && !deletedSessionIdsRef.current.has(s.id)
+              (s) => s.id !== deletedSid && (s.project_id || "") === owner && !deletedSessionIdsRef.current.has(s.id)
             );
             const fallbackSid =
-              (ev.nextSessionId && ev.nextSessionId !== deletedSid ? ev.nextSessionId : "") ||
-              remaining[0]?.id ||
-              "default";
-            setSessionsList(remaining.length > 0 ? remaining : listRes.items || []);
+              remaining.find((s) => s.id === ev.nextSessionId)?.id || remaining[0]?.id || "";
+            setSessionsList(remaining);
             sessionGenRef.current += 1;
             activeSidRef.current = fallbackSid;
             const nextCstate: ComposerStateData = {
@@ -379,6 +396,14 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             delete nextCstate.session_snapshot;
             setComposerState(nextCstate);
             onActiveSessionChange?.(fallbackSid);
+            if (!fallbackSid) {
+              setActiveMessages([]);
+              setActiveTurns([]);
+              setSessionImages([]);
+              setAssembled(null);
+              setActiveSession({ ...DEFAULT_SESSION, id: "", project_id: owner });
+              return;
+            }
             const nextAsm = await loadSession(fallbackSid, nextCstate, promptRef.current, {
               allowCreate: fallbackSid === "default",
             });
@@ -387,20 +412,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             }
           })
           .catch(() => {});
-      } else {
-        void xcnApi
-          .listSessions()
-          .then((listRes) => {
-            setSessionsList(
-              (listRes.items || []).filter((s) => !deletedSessionIdsRef.current.has(s.id))
-            );
-          })
-          .catch(() => {});
       }
       return;
     }
 
-    if (!active || !activeSid || isPureFinalMode) return;
+    if (!active || !activeSid || isPureFinalMode || (ev.sessionId && ev.sessionId !== activeSid)) return;
     if (sendingLockRef.current || deletingSessionRef.current) return;
     if (deletedSessionIdsRef.current.has(activeSid)) return;
     void loadSession(activeSid);
@@ -418,6 +434,16 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     activeStreamStopRef.current?.stop();
   }, []);
 
+  const isBindingSameProject = React.useCallback(
+    (targetProjectId?: string | null): boolean => {
+      if (!binding || binding !== bindingRef.current) return false;
+      const boundPid = String(binding.getState().composer_state?.project_id || "").trim();
+      const effPid = String(targetProjectId ?? activeProject?.id ?? "").trim();
+      return boundPid === effPid;
+    },
+    [binding, activeProject?.id]
+  );
+
   const syncToNode = React.useCallback(
     async (
       next: {
@@ -431,6 +457,17 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     ) => {
       if (!binding?.setState) return;
       const nextRawCstate = next.composer_state ?? composerState;
+      const targetProjId = String(
+        next.assembled?.session?.project_id ??
+          next.composer_state?.project_id ??
+          activeProject?.id ??
+          ""
+      ).trim();
+      if (!isBindingSameProject(targetProjId)) {
+        // Viewing/editing a session from another workflow inside Studio Dialog:
+        // never overwrite the bound canvas node's workflow/session binding.
+        return;
+      }
       const targetIsPureFinal = Boolean(
         nextRawCstate.snapshot_mode === "final_only" &&
           !String(nextRawCstate.session_id || "").trim() &&
@@ -442,6 +479,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       }
 
       const sid = String(next.composer_state?.session_id ?? activeSid);
+      if (sid !== activeSidRef.current || (next.assembled?.session && next.assembled.session.id !== sid)) return;
       const hasExplicitCachedSnap =
         next.assembled === undefined &&
         next.composer_state !== undefined &&
@@ -479,11 +517,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         composer_state: nextCstate,
       });
       await binding.syncUI?.();
-      if (reloadNodeSess) {
+      if (reloadNodeSess && activeSidRef.current === sid && isBindingSameProject(targetProjId)) {
         await binding.reloadSession?.(sid);
       }
     },
-    [binding, activeSid, assembled, composerState]
+    [binding, activeSid, activeProject?.id, assembled, composerState, isBindingSameProject]
   );
 
   const loadSession = React.useCallback(
@@ -510,26 +548,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         try {
           sessRes = await xcnApi.getSession(sid, { create: opts?.allowCreate === true });
         } catch {
-          const fallbackSid = list.find((s) => s.id !== sid)?.id || "";
-          if (fallbackSid && fallbackSid !== sid && reqSeq === loadReqSeqRef.current) {
-            activeSidRef.current = fallbackSid;
-            const nextCstate: ComposerStateData = {
-              ...(overrideState ?? composerStateRef.current),
-              session_id: fallbackSid,
-              context_turn_ids: [],
-              context_message_ids: [],
-              cached_output_snapshot: null,
-            };
-            delete nextCstate.final_snapshot;
-            delete nextCstate.session_snapshot;
-            setComposerState(nextCstate);
-            lastReportedSidRef.current = fallbackSid;
-            onActiveSessionChangeRef.current?.(fallbackSid);
-            if (binding) {
-              binding.setState({ composer_state: nextCstate });
-            }
-            return await loadSession(fallbackSid, nextCstate, overridePrompt, { allowCreate: false });
-          }
+          // Network errors and stale session IDs must not select or write a different session.
           if (reqSeq === loadReqSeqRef.current) {
             setSessionsList(list);
             setActiveSession({ ...DEFAULT_SESSION, id: "", title: "暂无会话" });
@@ -542,6 +561,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         }
         if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== sid) return null;
         const sess = sessRes.session || { ...DEFAULT_SESSION, id: sid };
+        if (sess.id !== sid || (activeProject && sess.project_id !== activeProject.id)) return null;
         const msgs = sessRes.messages || [];
         const turns = sessRes.turns || [];
         const images = sessRes.images || [];
@@ -552,13 +572,14 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         setSessionImages(images);
 
         const baseCstate = overrideState ?? composerStateRef.current;
-        const cstate: ComposerStateData =
-          sess.replay_config?.privacy_mode === "final_only" && baseCstate.snapshot_mode !== "final_only"
-            ? { ...baseCstate, snapshot_mode: "final_only" }
-            : baseCstate;
-        if (cstate !== baseCstate) {
-          setComposerState(cstate);
-        }
+        const cstate: ComposerStateData = {
+          ...baseCstate,
+          session_id: sid,
+          project_id: sess.project_id || "",
+          workflow_key: sess.workflow_key || activeProject?.workflow_key || "",
+          snapshot_mode: sess.replay_config?.privacy_mode || sess.privacy_mode || "session",
+        };
+        setComposerState(cstate);
         const asmRes = await xcnApi.assembleSession(sid, {
           composer_state: { ...cstate, session_id: sid },
           draft_prompt: overridePrompt ?? promptRef.current,
@@ -569,12 +590,20 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         const nextAsm = asmRes.assembled || sessRes.assembled || null;
         setAssembled(nextAsm);
         const effOutputs = resolveSessionOutputs(nextAsm?.session || sess, turns, msgs);
-        const nextPorts = binding?.syncOutputPorts?.(effOutputs, {
-          sessionId: sid,
-          preserveWiredExtras: true,
-        });
+        const sameProjectBinding = isBindingSameProject(
+          nextAsm?.session?.project_id || sess.project_id || activeProject?.id
+        );
+        if (sameProjectBinding && binding && binding.getState().composer_state.session_id !== sid) {
+          binding.setState({ composer_state: cstate, prompt: overridePrompt ?? "" });
+        }
+        const nextPorts = sameProjectBinding
+          ? binding?.syncOutputPorts?.(effOutputs, {
+              sessionId: sid,
+              preserveWiredExtras: true,
+            })
+          : undefined;
         if (nextPorts) setCanvasPorts(nextPorts);
-        if (binding?.nodeId !== undefined && !deletedSessionIdsRef.current.has(sid)) {
+        if (sameProjectBinding && binding?.nodeId !== undefined && !deletedSessionIdsRef.current.has(sid)) {
           void xcnApi
             .reportSessionFocus(sid, {
               node_id: String(binding.nodeId),
@@ -588,16 +617,18 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         return null;
       }
     },
-    [binding, activeProject?.id]
+    [binding, activeProject, isBindingSameProject]
   );
 
   // Sync from bound node whenever Studio opens, binding changes, or an async snapshot restore forks session_id
   React.useEffect(() => {
     let cancelled = false;
     const syncFromBinding = async () => {
-      await binding?.waitForRestore?.();
-      if (cancelled) return;
-      const st = binding?.getState();
+      const gen = sessionGenRef.current;
+      await hostBinding?.waitForRestore?.();
+      if (cancelled || gen !== sessionGenRef.current || (hostBinding && hostBinding !== bindingRef.current)) return;
+      if (!hostBinding && selectedSessionId && selectedSessionId !== initialSessionId) return;
+      const st = hostBinding?.getState();
       const nextPrompt = st?.prompt ?? "";
       const nextEngine = String(st?.engine || "direct");
       const rawCstate = st?.composer_state || {};
@@ -645,7 +676,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           if (!cancelled) setSessionsList(r.items || []);
         }).catch(() => {});
       } else {
-        const sid = String(nextCstate.session_id || "default");
+        const sid = String(nextCstate.session_id ?? "");
+        if (!sid) return;
         activeSidRef.current = sid;
         lastReportedSidRef.current = sid;
         void loadSession(sid, nextCstate, nextPrompt);
@@ -654,13 +686,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
 
     void syncFromBinding();
 
-    const unsub = binding?.subscribeState?.(() => {
-      if (cancelled) return;
-      if (binding.getCanvasPorts) {
-        setCanvasPorts(binding.getCanvasPorts());
-      }
-      if (switchingSessionRef.current) return;
-      const st = binding.getState();
+    const unsub = hostBinding?.subscribeState?.(() => {
+      if (cancelled || hostBinding !== bindingRef.current || switchingSessionRef.current) return;
+      const st = hostBinding.getState();
+      if ((st.composer_state.project_id || "") !== (composerStateRef.current.project_id || "")) return;
+      if (hostBinding.getCanvasPorts) setCanvasPorts(hostBinding.getCanvasPorts());
       const nodeSid = String(st?.composer_state?.session_id || "");
       if (nodeSid && nodeSid !== activeSidRef.current) {
         if (deletingPortCountRef.current > 0) {
@@ -676,7 +706,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       unsub?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [binding, openTick]);
+  }, [hostBinding, openTick]);
 
   const sessionOutputs = React.useMemo(
     () => resolveSessionOutputs(assembled?.session || activeSession, activeTurns, activeMessages),
@@ -759,12 +789,12 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     (nextPrompt: string) => {
       setPrompt(nextPrompt);
       syncEmptyDraftPreview(nextPrompt);
-      if (binding?.setState) {
+      if (binding?.setState && isBindingSameProject()) {
         binding.setState({ prompt: nextPrompt });
         void binding.syncUI?.();
       }
     },
-    [binding, syncEmptyDraftPreview]
+    [binding, syncEmptyDraftPreview, isBindingSameProject]
   );
 
   const handleEngineChange = React.useCallback(
@@ -827,6 +857,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const handleSendTurn = React.useCallback(
     async (overrideText?: string) => {
       if (sendingLockRef.current) return;
+      if (!activeSid || activeSid !== selectedSessionId || switchingSessionRef.current) {
+        showToast("请先选中并加载要发送的会话。", true);
+        return;
+      }
       sendingLockRef.current = true;
       const reqSid = activeSid;
       const reqGen = sessionGenRef.current;
@@ -891,7 +925,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             llm_task: st?.llm_task || "auto",
             use_context: composerState.use_context !== false,
             ...(explicitCtxIds.length > 0 ? { context_message_ids: explicitCtxIds } : {}),
-            seed: Number(st?.seed ?? 0),
+            seed: seedRef.current,
             composer_state: composerState,
             stream_token: stopCtrl.token,
           },
@@ -910,7 +944,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           }
         );
 
-        const listRes = await xcnApi.listSessions().catch(() => null);
+        const listRes = await xcnApi.listSessions({
+          project_id: composerState.project_id, include_temporary: true,
+        }).catch(() => null);
+        if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
         if (listRes?.items) setSessionsList(listRes.items);
         if (res.lifecycle) onLifecycleUpdate?.(res.lifecycle);
 
@@ -981,6 +1018,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     },
     [
       binding,
+      selectedSessionId,
       engine,
       secondaryEngines,
       primaryDismissed,
@@ -1079,11 +1117,13 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         const res = await xcnApi.deleteMessage(messageId, {
           composer_state: nextCstate,
           draft_prompt: prompt,
-          seed: Number(binding?.getState().seed ?? 0),
+          seed: seedRef.current,
         });
-        const listRes = await xcnApi.listSessions().catch(() => null);
-        if (listRes?.items) setSessionsList(listRes.items);
+        const listRes = await xcnApi.listSessions({
+          project_id: composerState.project_id, include_temporary: true,
+        }).catch(() => null);
         if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        if (listRes?.items) setSessionsList(listRes.items);
         setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
@@ -1108,7 +1148,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       const tempIdByStream = new Map<string, number>();
       setIsRunning(true);
       try {
-        const baseSeed = Number(binding?.getState().seed ?? 0);
+        const baseSeed = seedRef.current;
         let runSeed = baseSeed;
         if (opts?.freshSeed) {
           do {
@@ -1267,7 +1307,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           outputs: nextOutputs,
           composer_state: nextCstate,
           draft_prompt: prompt,
-          seed: Number(binding?.getState().seed ?? 0),
+          seed: seedRef.current,
         });
         if (reqSeq !== loadReqSeqRef.current || activeSidRef.current !== targetSid) {
           return false;
@@ -1278,7 +1318,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           res.turns || activeTurns,
           res.messages || activeMessages
         );
-        const syncedPorts = binding?.syncOutputPorts?.(finalOutputs, {
+        const syncedPorts = binding === bindingRef.current && binding?.syncOutputPorts?.(finalOutputs, {
           removedIndex: meta?.removedIndex,
           removedPortId: meta?.removedPortId,
           preserveWiredExtras: true,
@@ -1619,29 +1659,35 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       activeSidRef.current = nextSid;
       lastReportedSidRef.current = nextSid;
       const reqGen = sessionGenRef.current;
+      const targetProjId = String(
+        sessionsList.find((s) => s.id === nextSid)?.project_id ?? activeProject?.id ?? ""
+      ).trim();
+      activeStreamStopRef.current?.stop();
+      setCanvasPorts([]);
+      setActiveMessages([]);
+      setActiveTurns([]);
+      setSessionImages([]);
+      setActiveSession({ ...DEFAULT_SESSION, id: nextSid, project_id: targetProjId });
+      setAssembled(null);
+      setPrompt("");
+      setSecondaryEngines([]);
+      setPrimaryDismissed(false);
       const nextCstate: ComposerStateData = {
-        ...composerStateRef.current,
         session_id: nextSid,
-        snapshot_mode: isPureFinalMode ? "session" : composerStateRef.current.snapshot_mode || "session",
+        project_id: targetProjId,
+        workflow_key: activeProject?.workflow_key || "",
+        snapshot_mode: "session",
+        use_context: true,
         context_turn_ids: [],
         context_message_ids: [],
         cached_output_snapshot: null,
       };
-      delete nextCstate.final_snapshot;
-      delete nextCstate.session_snapshot;
-      delete nextCstate.active_snapshot_id;
-      delete nextCstate.snapshot_unlock_seed;
       setComposerState(nextCstate);
       if (!opts?.fromParent) {
         onActiveSessionChangeRef.current?.(nextSid);
       }
-      // Sync binding session_id BEFORE loadSession calls binding.syncOutputPorts()
-      // so subscribeState never observes a stale old nodeSid mid-switch!
-      if (binding?.setState) {
-        binding.setState({ composer_state: nextCstate });
-      }
       try {
-        const nextAsm = await loadSession(nextSid, nextCstate, promptRef.current);
+        const nextAsm = await loadSession(nextSid, nextCstate, "");
         if (activeSidRef.current !== nextSid || sessionGenRef.current !== reqGen || nextAsm === null) {
           return;
         }
@@ -1649,6 +1695,9 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         const srvUnlock = Boolean(nextAsm.session?.replay_config?.snapshot_unlock_seed);
         const syncedCstate: ComposerStateData = {
           ...nextCstate,
+          project_id: nextAsm.session?.project_id || "",
+          workflow_key: nextAsm.session?.workflow_key || activeProject?.workflow_key || "",
+          snapshot_mode: nextAsm.session?.replay_config?.privacy_mode || nextAsm.session?.privacy_mode || "session",
           ...(typeof srvSnapRef === "number" && srvSnapRef > 0
             ? { active_snapshot_id: srvSnapRef, snapshot_unlock_seed: srvUnlock }
             : {}),
@@ -1660,7 +1709,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         }
       }
     },
-    [binding, isPureFinalMode, loadSession, syncToNode]
+    [loadSession, syncToNode, sessionsList, activeProject]
   );
 
   React.useEffect(() => {
@@ -1701,8 +1750,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       lastReportedSidRef.current = sid;
       const reqGen = sessionGenRef.current;
       const nextCstate: ComposerStateData = {
-        ...composerStateRef.current,
-        ...(pid ? { project_id: pid } : {}),
+        project_id: pid || "",
+        workflow_key: activeProject?.workflow_key || "",
         session_id: sid,
         snapshot_mode: "session",
         attachments: [],
@@ -1717,7 +1766,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       setEngine("direct");
       setComposerState(nextCstate);
       onActiveSessionChangeRef.current?.(sid);
-      if (binding?.setState) {
+      if (binding?.setState && isBindingSameProject(res.session.project_id || activeProject?.id)) {
         binding.setState({ engine: "direct", composer_state: nextCstate });
       }
       const nextAsm = await loadSession(sid, nextCstate, promptRef.current);
@@ -1731,7 +1780,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     } finally {
       switchingSessionRef.current = false;
     }
-  }, [activeProject, activeSession.project_id, binding, loadSession, onSessionsChanged, syncToNode]);
+  }, [activeProject, activeSession.project_id, binding, isBindingSameProject, loadSession, onSessionsChanged, syncToNode]);
 
   const handleDeleteSession = React.useCallback(async () => {
     if (!activeSid || deletingSession || deletingSessionRef.current) return;
@@ -1765,7 +1814,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       lastReportedSidRef.current = nextSid;
       const reqGen = sessionGenRef.current;
       const nextCstate: ComposerStateData = {
-        ...composerStateRef.current,
+        project_id: pidFilter || "",
+        workflow_key: activeProject?.workflow_key || "",
         session_id: nextSid,
         context_turn_ids: [],
         context_message_ids: [],
@@ -1776,7 +1826,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       setSessionsList(surviving);
       setComposerState(nextCstate);
       onActiveSessionChangeRef.current?.(nextSid);
-      if (binding?.setState) {
+      if (binding?.setState && isBindingSameProject(pidFilter)) {
         binding.setState({ composer_state: nextCstate });
       }
       setDeleteSessionOpen(false);
@@ -1873,7 +1923,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         const res = await xcnApi.importSessionHandoffZip(file);
         const sid = res.session_id;
         const nextCstate: ComposerStateData = {
-          ...composerState,
+          project_id: res.session?.project_id || "",
+          workflow_key: res.session?.workflow_key || "",
           session_id: sid,
           snapshot_mode: "session",
           attachments: [],
@@ -1935,7 +1986,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         setLiveTrialOverlay(null);
       }
     }
-    if (!active || !activeSid || isPureFinalMode || selectedSnapshot) return;
+    if (!active || !activeSid || isPureFinalMode || selectedSnapshot ||
+        (latestSnapshot && latestSnapshot.session_id !== activeSid)) return;
     if (latestSnapSyncKey === prevLatestSnapKeyRef.current) return;
     prevLatestSnapKeyRef.current = latestSnapSyncKey;
     if (
@@ -1946,7 +1998,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     ) {
       return;
     }
-    if (latestSnapshot && assembled?.latest_snapshot_id === latestSnapshot.id && !latestSnapshot.replayed_messages?.length) {
+    if (latestSnapshot?.status === "completed" && assembled?.latest_snapshot_id === latestSnapshot.id && !latestSnapshot.replayed_messages?.length) {
       return;
     }
     void xcnApi
@@ -1956,7 +2008,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         seed: seedRef.current,
       })
       .then((res) => {
-        if (activeSidRef.current === activeSid && res.assembled) {
+        if (activeSidRef.current === activeSid && prevLatestSnapKeyRef.current === latestSnapSyncKey && res.assembled) {
           setAssembled(res.assembled);
         }
       })
@@ -2322,11 +2374,11 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           ) : (
             <>
               {latestSnapshot &&
-                (latestSnapshot.status === "running" || latestSnapshot.status === "error") && (
+                (latestSnapshot.status === "running" || latestSnapshot.status === "error" || latestSnapshot.status === "interrupted") && (
                   <div
                     className={cn(
                       "flex shrink-0 items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px]",
-                      latestSnapshot.status === "error"
+                      latestSnapshot.status !== "running"
                         ? "border-destructive/35 bg-destructive/10 text-destructive"
                         : "border-primary/35 bg-primary/8 text-foreground"
                     )}
@@ -2338,6 +2390,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                       <span className="truncate">
                         {latestSnapshot.status === "running"
                           ? `快照 #${latestSnapshot.id} 运行中 · 完成后结果会自动显示在上方`
+                          : latestSnapshot.status === "interrupted"
+                          ? "运行已中断，未应用本次结果"
                           : `快照 #${latestSnapshot.id} 执行失败${
                               latestSnapshot.error_message ? `：${latestSnapshot.error_message}` : ""
                             }`}

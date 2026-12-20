@@ -13,11 +13,10 @@ def seed_test_llm_profiles(cfg: Any) -> None:
         {
             "id": "local-gguf-default",
             "name": "Local GGUF (Test)",
-            "provider": "llama_cpp_subprocess",
+            "provider": "llama_server",
             "enabled": True,
             "model_path": "",
             "mmproj_path": "",
-            "chat_handler": "auto",
             "n_ctx": 4096,
             "n_gpu_layers": -1,
             "temperature": 0.75,

@@ -909,3 +909,285 @@ def test_live_session_preview_overlays_latest_snapshot_and_preserves_non_destruc
 
     asyncio.run(_run())
     assert m1["id"] > 0
+
+
+def test_cross_workflow_execution_does_not_overwrite_project_a_cached_api_prompt(tmp_path: Path, monkeypatch):
+    """If Workflow B's graph executes while referencing Workflow A's session_id,
+    Workflow A's cached_api_prompt must NEVER be overwritten with Workflow B's graph."""
+    cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    (wf_dir / "workflow-a.json").write_text('{"nodes": []}', encoding="utf-8")
+    (wf_dir / "workflow-b.json").write_text('{"nodes": []}', encoding="utf-8")
+
+    proj_a = db.create_project(workflow_key="workflow-a.json", name="Workflow A")
+    proj_b = db.create_project(workflow_key="workflow-b.json", name="Workflow B")
+    sess_a = db.create_session(title="Session A", project_id=proj_a["id"])
+
+    graph_a = {
+        "10": {
+            "class_type": "XCN_EveryPrompt",
+            "inputs": {
+                "composer_state": json.dumps(
+                    {
+                        "session_id": sess_a["id"],
+                        "project_id": proj_a["id"],
+                        "workflow_key": "workflow-a.json",
+                    }
+                ),
+                "seed": 11,
+            },
+        },
+        "11": {"class_type": "KSampler", "inputs": {"steps": 28}},
+    }
+    graph_b_with_sess_a = {
+        "99": {
+            "class_type": "XCN_EveryPrompt",
+            "inputs": {
+                "composer_state": json.dumps(
+                    {
+                        "session_id": sess_a["id"],
+                        "project_id": proj_b["id"],
+                        "workflow_key": "workflow-b.json",
+                    }
+                ),
+                "seed": 22,
+            },
+        },
+        "100": {"class_type": "OtherWorkflowNode", "inputs": {}},
+    }
+
+    _app, _srv, lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_database", lambda: db)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_pipeline", lambda: pipe)
+    monkeypatch.setattr("xcn_every_prompt.nodes.get_config_manager", lambda: cfg_mgr)
+
+    # 1) Normal run of Workflow A populates Project A's cached_api_prompt
+    lc.on_execution_start("run-a-1", prompt_graph=graph_a, pipeline=pipe)
+    lc.on_execution_end("run-a-1", status="completed", pipeline=pipe)
+    assert db.get_project_cached_api_prompt(proj_a["id"]) == graph_a
+
+    # 2) Mismatched Workflow B graph executing with Session A must NOT overwrite Project A's cached_api_prompt
+    lc.on_execution_start("run-b-hijack", prompt_graph=graph_b_with_sess_a, pipeline=pipe)
+    lc.on_xcn_node_executed(
+        session_id=sess_a["id"],
+        project_id=proj_a["id"],
+        prompt_id="run-b-hijack",
+        seed=22,
+        prompt_graph=graph_b_with_sess_a,
+        composer_state={"session_id": sess_a["id"], "project_id": proj_b["id"], "workflow_key": "workflow-b.json"},
+        pipeline=pipe,
+    )
+    lc.on_execution_end("run-b-hijack", status="completed", pipeline=pipe)
+    assert db.get_project_cached_api_prompt(proj_a["id"]) == graph_a
+    assert db.get_latest_run_snapshot(sess_a["id"], prompt_id="run-b-hijack") is None
+
+
+def _bound_graph(project, session, **extra):
+    state = {"project_id": project["id"], "workflow_key": project["workflow_key"],
+             "session_id": session["id"], **extra}
+    return {"9:2": {"class_type": "XCN_EveryPrompt", "inputs": {"composer_state": json.dumps(state), "seed": 42}},
+            "9:3": {"class_type": "XCN_Echo", "inputs": {"session_id": ["9:2", 1]}}}
+
+
+@pytest.mark.parametrize("status", ["error", "interrupted"])
+def test_terminal_snapshots_do_not_update_cache_or_live_session_or_accept_late_events(tmp_path, monkeypatch, status):
+    cfg, db, _, pipe, folder = _make_isolated_env(tmp_path)
+    _, srv, lc = _install_fake_routes(monkeypatch, cfg, db, pipe, folder)
+    project = db.create_project("folder/a.json")
+    session = db.create_session(title="图生图", project_id=project["id"])
+    sid = session["id"]
+    good = _bound_graph(project, session)
+    lc.on_execution_start("ok", prompt_graph=good, pipeline=pipe)
+    assert db.get_project_cached_api_prompt(project["id"]) is None
+    # Simulate the in-place data injected into PROMPT during node execution.
+    good["9:2"]["inputs"]["composer_state"] = "{}"
+    lc.on_execution_end("ok", pipeline=pipe)
+    assert db.get_project_cached_api_prompt(project["id"]) == _bound_graph(project, session)
+
+    graph = _bound_graph(project, session)
+    graph["wrong"] = {"class_type": "Faulty", "inputs": {}}
+    srv.prompt_queue.currently_running[1] = (1, "failed", graph)
+    srv.send_sync("execution_start", {"prompt_id": "failed"})
+    lc.on_xcn_node_executed(session_id=sid, project_id=project["id"], prompt_id="failed",
+                            outputs=[{"value": "partial"}], seed=7, pipeline=pipe)
+    srv.send_sync("execution_" + status, {"prompt_id": "failed", "exception_message": "GGUF prefill timeout"})
+    srv.send_sync("executing", {"prompt_id": "failed", "node": None})
+    failed = db.get_latest_run_snapshot(sid)
+    assert failed["status"] == status
+    if status == "error":
+        assert "prefill" in failed["error_message"]
+    assert "latest_snapshot_id" not in pipe.assemble_session_output(sid, overlay_latest_snapshot=True)
+    with pytest.raises(ValueError, match="已完成"):
+        db.apply_run_snapshot_to_session(failed["id"])
+    assert not db.resolve_active_fixed_snapshot(sid, {"active_snapshot_override": failed["id"]})[0]
+    assert lc.on_echo_received(prompt_id="failed", session_id=sid, media_items=[{"filename": "late"}], pipeline=pipe) is None
+    lc.on_xcn_node_executed(session_id=sid, prompt_id="failed", seed=1234, pipeline=pipe)
+    assert db.get_run_snapshot(failed["id"]) == failed
+    assert db.get_project_cached_api_prompt(project["id"]) == _bound_graph(project, session)
+    assert not lc._cached_graphs and not lc._prompt_graphs
+
+
+def test_duplicate_nodes_mixed_projects_deleted_session_and_cache_routes(tmp_path, monkeypatch):
+    cfg, db, _, pipe, folder = _make_isolated_env(tmp_path)
+    app, _, lc = _install_fake_routes(monkeypatch, cfg, db, pipe, folder)
+    a = db.create_project("a.json")
+    (folder / "a.json").write_text("{}", encoding="utf-8")
+    b = db.create_project("b.json")
+    session = db.create_session(title="A", project_id=a["id"])
+    graph = _bound_graph(a, session)
+    graph["5"] = _bound_graph(b, session)["9:2"]
+    assert lc.on_execution_start("mixed", prompt_graph=graph, pipeline=pipe) == []
+    with pytest.raises(ValueError, match="归属"):
+        XCN_EveryPrompt(pipeline=pipe).execute(
+            prompt="", engine="direct", llm_task="auto", queue_mode="live", seed=1, auto_archive=False,
+            composer_state=graph["9:2"]["inputs"]["composer_state"], _xcn_prompt_graph=graph)
+    lc.on_execution_end("mixed", pipeline=pipe)
+    assert not db.list_run_snapshots(session["id"])
+    assert not db.list_messages(session["id"])
+
+    async def verify():
+        async with TestClient(TestServer(app)) as client:
+            path = "/xcn_every_prompt/projects/" + a["id"]
+            assert (await client.patch(path, json={"cached_api_prompt": graph})).status == 400
+            assert (await client.patch(path, json={"cached_api_prompt": _bound_graph(a, session)})).status == 200
+            assert db.get_project_cached_api_prompt(a["id"]) == _bound_graph(a, session)
+    asyncio.run(verify())
+    db.update_project(a["id"], {"workflow_key": "other/a.json"})
+    assert db.get_project_cached_api_prompt(a["id"]) is None
+    assert not lc.on_execution_start("old", prompt_graph=_bound_graph(a, session), pipeline=pipe)
+    lc.on_execution_end("old", pipeline=pipe)
+    db.delete_session(session["id"])
+    assert not lc.on_execution_start("deleted", prompt_graph=_bound_graph(db.get_project(a["id"]), session), pipeline=pipe)
+    assert db.get_session(session["id"]) is None
+
+
+def test_concurrent_prompts_and_echo_never_fall_back_to_unrelated_run(tmp_path, monkeypatch):
+    cfg, db, _, pipe, folder = _make_isolated_env(tmp_path)
+    _, srv, lc = _install_fake_routes(monkeypatch, cfg, db, pipe, folder)
+    project = db.create_project("a.json")
+    one, two = [db.create_session(title=name, project_id=project["id"]) for name in ("文生图", "图生图")]
+    first, second = _bound_graph(project, two), _bound_graph(project, two)
+    for pid, graph in (("p1", first), ("p2", second)):
+        lc.on_execution_start(pid, prompt_graph=graph, pipeline=pipe)
+    with pytest.raises(ValueError, match="prompt_id"):
+        lc.get_active_prompt_id(session_id=two["id"])
+    assert lc.get_active_prompt_id(first) == "p1"
+    assert lc.get_active_prompt_id(second) == "p2"
+    context = types.ModuleType("comfy_execution.utils")
+    context.get_executing_context = lambda: types.SimpleNamespace(prompt_id="p1")
+    monkeypatch.setitem(sys.modules, "comfy_execution.utils", context)
+    srv.last_prompt_id = "p2"
+    assert lc.get_active_prompt_id() == "p1"
+    echo = XCN_Echo(pipeline=pipe)
+    echo.execute(images=np.ones((1, 2, 2, 3)), save_to_output=False, session_id=one["id"],
+                 _xcn_prompt_graph=first, _xcn_extra_pnginfo={"xcn_project_id": project["id"], "xcn_session_id": two["id"]})
+    assert not db.list_run_snapshots(one["id"])
+    assert len(db.get_latest_run_snapshot(two["id"], prompt_id="p1")["echo_media"]) == 1
+    assert db.get_latest_run_snapshot(two["id"], prompt_id="p2")["echo_media"] == []
+    assert lc.on_echo_received(prompt_id="p1", session_id=one["id"], media_items=[{"filename": "bad"}], pipeline=pipe) is None
+    other = db.append_run_snapshot_echo(session_id=two["id"], prompt_id="p3", media_items=[{"filename": "p3"}])
+    assert other["prompt_id"] == "p3"
+    for pid in ("p1", "p2", "p3"):
+        lc.on_execution_end(pid, pipeline=pipe)
+    context.get_executing_context = lambda: None
+    assert not lc.get_active_prompt_id()
+
+
+def test_webapp_submission_rebinds_cached_multinode_graph_and_echo(tmp_path):
+    from tests.test_challenger_regressions import _bundle_ts, _run_node
+
+    bundle = _bundle_ts(tmp_path, "frontend/src/lib/comfy-runtime.ts", "runtime.cjs")
+    result = _run_node(bundle, r"""
+(async () => {
+  const assert = require("node:assert/strict");
+  const project = {id:"a", workflow_key:"folder/A.json", name:"A"};
+  const session = {id:"img", project_id:"a"};
+  const a = {tabId:"A", workflowName:"A", workflowKey:"workflows\\folder\\A.json", xcnNodeIds:["1"]};
+  const b = {...a, tabId:"B", workflowKey:"other/A.json"};
+  assert.equal(mod.selectCanvasTab([b,a],project,"B","B").tabId,"A");
+  assert.equal(mod.selectCanvasTab([b],project,"B","B"),null);
+  assert.equal(mod.matchesProjectCanvas({...a,workflowKey:b.workflowKey},project),false);
+  assert.equal(mod.matchesProjectCanvas({...a,workflowKey:"",tabKey:"tmp"}, {...project,is_temporary:true,tab_key:"tmp"}),true);
+  const old = {session_id:"txt",project_id:"a",workflow_key:"folder/a.json",attachments:["old"],
+    active_snapshot_id:77, snapshot_mode:"final_only", final_snapshot:{}, session_snapshot:{},cached_output_snapshot:{}};
+  const node = {class_type:"XCN_EveryPrompt",inputs:{composer_state:old,seed:"99",queue_mode:"live",prompt:"old",image:["3",0]}};
+  const graph = {"11:4":node, "2":{...node,inputs:{...node.inputs,composer_state:JSON.stringify(old),seed:["4",0]}},
+    "3":{class_type:"LoadImage",inputs:{}}, "4":{class_type:"Noise",inputs:{noise_seed:5}},
+    "5":{class_type:"XCN_Echo",inputs:{session_id:"txt"}}, "6":{class_type:"XCN_Echo",inputs:{}},
+    "7":{class_type:"XCN_Echo",inputs:{session_id:["11:4",1]}}, "8":{class_type:"XCN_Echo",inputs:{session_id:["3",0]}}};
+  const sent = [];
+  global.fetch = async (url, init) => {
+    assert.equal(url,"/prompt");
+    sent.push(JSON.parse(init.body));
+    return {ok:true,json:async()=>({prompt_id:"p"})};
+  };
+  const opts = {sessionId:"img",session,project,seed:123,source:"cache",bindSession:false,
+    draft:{sessionId:"img",prompt:"new",engine:"direct",state:{rules_enabled:false}}};
+  const widget = {type:"XCN_EveryPrompt",id:2,widgets_values:["old","direct","auto","live",1,JSON.stringify(old)]};
+  opts.extraWorkflow = {nodes:[widget],definitions:{subgraphs:[{nodes:[widget]}]}};
+  await mod.submitComfyPrompt(graph,opts);
+  const wf = sent[0].extra_data.extra_pnginfo.workflow;
+  for (const n of [wf.nodes[0],wf.definitions.subgraphs[0].nodes[0]]) {
+    const vals = n.widgets_values;
+    assert.equal(JSON.parse(vals[5]).session_id,"img");
+    assert.equal(vals[0],"new");
+    assert.equal(vals[3],"frozen");
+    assert.equal(vals[4],1);
+  }
+  assert.equal(widget.widgets_values[0],"old");
+  const posted = sent[0].prompt;
+  for (const id of ["2","11:4"]) {
+    const input=posted[id].inputs;
+    const state=JSON.parse(input.composer_state);
+    assert.equal(state.session_id,"img");
+    assert.equal(state.project_id,"a");
+    assert.equal(state.workflow_key,"folder/A.json");
+    assert.equal(state.active_snapshot_override,null);
+    assert.equal(state.rules_enabled,false);
+    assert.equal(state.snapshot_mode,"session");
+    assert.ok(!state.session_snapshot && !state.final_snapshot && !state.attachments && !state.cached_output_snapshot);
+    assert.equal(input.prompt,"new");
+    assert.equal(input.queue_mode,"frozen");
+    assert.deepEqual(input.image,["3",0]);
+  }
+  assert.equal(posted["11:4"].inputs.seed,123);
+  assert.deepEqual(posted["2"].inputs.seed,["4",0]);
+  assert.equal(posted["4"].inputs.noise_seed,123);
+  for(const id of ["5","6","8"]) assert.equal(posted[id].inputs.session_id,"img");
+  assert.deepEqual(posted["7"].inputs.session_id,["11:4",1]);
+  assert.equal(sent[0].extra_data.extra_pnginfo.xcn_session_id,"img");
+  assert.equal(graph["5"].inputs.session_id,"txt");
+  await mod.submitComfyPrompt(graph,{...opts,snapshotFix:{snapshotId:9,unlockSeed:false,lockedSeed:45}});
+  assert.equal(sent[1].prompt["4"].inputs.noise_seed,45);
+  assert.equal(JSON.parse(sent[1].prompt["11:4"].inputs.composer_state).active_snapshot_override,9);
+  await assert.rejects(mod.submitComfyPrompt(graph,{...opts,session:{...session,project_id:"b"}}));
+  await assert.rejects(mod.submitComfyPrompt({"1":{class_type:"KSampler",inputs:{}}},opts));
+  old.workflow_key="other/A.json";
+  await assert.rejects(mod.submitComfyPrompt(graph,opts));
+  console.log(JSON.stringify(sent.length));
+})().catch(e=>{ console.error(e); process.exitCode=1; });
+""", {})
+    assert result == 2
+
+
+def test_clientless_queue_errors_and_closed_workflow_session_delete(tmp_path, monkeypatch):
+    cfg, db, _, pipe, folder = _make_isolated_env(tmp_path)
+    a = db.create_project("a.json")
+    b = db.create_project("b.json")
+    session = db.create_session(title="A", project_id=a["id"])
+    db.create_session(title="B", project_id=b["id"])
+    monkeypatch.setattr(_FakePromptQueue, "get", lambda self: (self.currently_running[1], 1), raising=False)
+    monkeypatch.setattr(_FakePromptQueue, "task_done", lambda self, i, result, status: self.currently_running.pop(i), raising=False)
+    app, srv, lc = _install_fake_routes(monkeypatch, cfg, db, pipe, folder)
+    queue = srv.prompt_queue
+    queue.currently_running[1] = (1, "clientless", _bound_graph(a, session), {})
+    _, index = queue.get()
+    assert db.get_latest_run_snapshot(session["id"])["status"] == "running"
+    queue.task_done(index, {}, status=types.SimpleNamespace(completed=False))
+    assert db.get_latest_run_snapshot(session["id"])["status"] == "error"
+    assert not db.get_project_cached_api_prompt(a["id"]) and not lc._active_prompt_sessions
+
+    async def verify():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.delete("/xcn_every_prompt/sessions/" + session["id"])
+            assert (await response.json())["next_session_id"] == ""
+    asyncio.run(verify())

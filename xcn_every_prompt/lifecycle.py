@@ -376,9 +376,15 @@ class ModelLifecycleManager:
         model_label: str,
         *,
         free_comfy_vram: bool = True,
-    ) -> None:
+        cancel_event: Optional[threading.Event] = None,
+        before_free: Optional[Callable[[], None]] = None,
+    ) -> bool:
         """Acquire exclusive local-model execution slot, unloading any competing models first."""
-        self._exec_lock.acquire()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if self._exec_lock.acquire(timeout=0.1):
+                break
         self._exec_owner_tid = threading.get_ident()
         try:
             with self._lock:
@@ -391,6 +397,8 @@ class ModelLifecycleManager:
                         self._evict_slot_vram_locked(other_slot)
 
                 if not already_hot_same_slot:
+                    if before_free and free_comfy_vram:
+                        before_free()
                     free_cuda_memory(unload_comfy_models=free_comfy_vram)
 
                 self._active_slot = slot
@@ -398,6 +406,7 @@ class ModelLifecycleManager:
                 self._state = "running"
                 self._last_event = f"acquired:{slot}:{model_label}"
                 self._last_updated = time.time()
+                return True
         except Exception:
             self._exec_owner_tid = None
             self._exec_lock.release()
@@ -410,7 +419,9 @@ class ModelLifecycleManager:
         unload_slot: bool = True,
         keep_alive_sec: float = 0.0,
     ) -> None:
-        """Release the execution slot; either evict VRAM immediately or hold L2 VRAM hot until idle TTL."""
+        """Release only the caller's execution slot, optionally retaining the hot model."""
+        if self._exec_owner_tid != threading.get_ident():
+            raise RuntimeError("Local model execution slot is owned by a different thread")
         try:
             with self._lock:
                 if unload_slot:
@@ -429,17 +440,8 @@ class ModelLifecycleManager:
                         self._schedule_idle_eviction_locked(slot, keep_alive_sec)
                 self._last_updated = time.time()
         finally:
-            if self._exec_owner_tid == threading.get_ident():
-                self._exec_owner_tid = None
-                try:
-                    self._exec_lock.release()
-                except RuntimeError:
-                    pass
-            elif self._exec_lock.locked():
-                try:
-                    self._exec_lock.release()
-                except RuntimeError:
-                    pass
+            self._exec_owner_tid = None
+            self._exec_lock.release()
 
     def evict_vram_for_comfy(self, *, blocking: bool = False) -> bool:
         """Evict cached L2 VRAM before ComfyUI loads diffusion/CLIP/VAE onto GPU."""

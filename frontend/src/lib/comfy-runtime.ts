@@ -4,6 +4,9 @@
  * and degrades gracefully when ComfyUI is offline or unavailable.
  */
 
+import type { ChatSession, WorkflowProject } from "./api";
+import type { CanvasTabInfo } from "./canvas-bridge";
+
 export type ComfyApiPrompt = Record<
   string,
   {
@@ -43,6 +46,7 @@ export interface ComfyQueueItem {
   nodeCount: number;
   hasXcn: boolean;
   hasEcho: boolean;
+  sessionIds: string[];
 }
 
 export interface ComfyQueueSnapshot {
@@ -161,6 +165,9 @@ function parseQueueRow(row: unknown): ComfyQueueItem | null {
     nodeCount: info.nodeCount,
     hasXcn: info.xcnNodeIds.length > 0,
     hasEcho: info.echoNodeIds.length > 0,
+    sessionIds: info.xcnNodeIds.map((id) =>
+      String(readNodeState(info.prompt?.[id]?.inputs.composer_state)?.session_id || "")
+    ).filter(Boolean),
   };
 }
 
@@ -314,10 +321,103 @@ export function computeNextSeedAfterRun(currentSeed: number, mode: SeedControlMo
   return generateRandomSeed();
 }
 
+export function normalizedWorkflowKey(value: unknown): string {
+  return String(value || "").trim().replace(/\\/g, "/").replace(/^\/+/, "")
+    .replace(/^workflows\//i, "").replace(/\.json$/i, "").toLowerCase();
+}
+
+export function matchesProjectCanvas(
+  tab: Pick<CanvasTabInfo, "workflowKey" | "tabKey">,
+  project: WorkflowProject
+): boolean {
+  if (project.disconnected) return false;
+  if (project.is_temporary) return Boolean(project.tab_key && tab.tabKey === project.tab_key && !tab.workflowKey);
+  const key = normalizedWorkflowKey(project.workflow_key);
+  return Boolean(key && normalizedWorkflowKey(tab.workflowKey) === key);
+}
+
+export function selectCanvasTab(
+  tabs: CanvasTabInfo[], project: WorkflowProject | null, selectedId: string | null, sourceId?: string
+): CanvasTabInfo | null {
+  const eligible = project ? tabs.filter((tab) => matchesProjectCanvas(tab, project)) : tabs;
+  return eligible.find((tab) => tab.tabId === selectedId)
+    ?? eligible.find((tab) => tab.tabId === sourceId)
+    ?? eligible.find((tab) => tab.xcnNodeIds.length > 0)
+    ?? eligible[0] ?? null;
+}
+
+function readNodeState(raw: unknown): Record<string, unknown> | null {
+  try {
+    const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function promptMatchesProject(prompt: ComfyApiPrompt, project: WorkflowProject): boolean {
+  if (project.disconnected) return false;
+  const nodes = Object.values(prompt).filter((node) => node.class_type === "XCN_EveryPrompt");
+  return nodes.length > 0 && nodes.every((node) => {
+    const state = readNodeState(node.inputs?.composer_state);
+    const pid = String(state?.project_id || "").trim();
+    const key = normalizedWorkflowKey(state?.workflow_key);
+    return Boolean((pid || key) && (!pid || pid === project.id) &&
+      (!key || key === normalizedWorkflowKey(project.workflow_key)));
+  });
+}
+
+export interface SessionRunDraft {
+  sessionId: string;
+  prompt: string;
+  engine: string;
+  state: Record<string, unknown>;
+}
+
 export interface SnapshotFixRunOptions {
   snapshotId: number;
   unlockSeed: boolean;
   lockedSeed?: number;
+}
+
+/** Keep the workflow saved into PNG metadata consistent with the API graph.
+ * The live LiteGraph object and cached template must remain untouched.
+ */
+function workflowForRun(
+  raw: Record<string, unknown>, prompt: ComfyApiPrompt, privateRun: boolean
+): Record<string, unknown> {
+  const workflow = JSON.parse(JSON.stringify(raw));
+  const sample = Object.values(prompt).find((node) => node.class_type === "XCN_EveryPrompt");
+  if (!sample) return workflow;
+  const rewrite = (nodes: unknown, root: boolean) => {
+    if (!Array.isArray(nodes)) return;
+    for (const node of nodes) {
+      if (node?.type !== "XCN_EveryPrompt" || !Array.isArray(node.widgets_values)) continue;
+      const values = node.widgets_values;
+      const target = root ? prompt[String(node.id)] : sample;
+      if (target?.class_type !== "XCN_EveryPrompt") continue;
+      const inputs = target.inputs;
+      for (let i = values.length - 1; i >= 0; i--) {
+        const old = readNodeState(values[i]);
+        if (!old || !("session_id" in old || "snapshot_mode" in old || "project_id" in old)) continue;
+        const state = readNodeState(inputs.composer_state) || {};
+        delete state.xcn_run_source;
+        delete state.active_snapshot_override;
+        delete state.active_snapshot_id;
+        delete state.snapshot_unlock_seed;
+        values[i] = JSON.stringify(privateRun ? { snapshot_mode: "final_only" } : state);
+        values[0] = privateRun ? "" : inputs.prompt;
+        if (typeof values[4] === "number" && typeof inputs.seed === "number") values[4] = inputs.seed;
+        if (values[3] === "live" || values[3] === "frozen") values[3] = "frozen";
+        break;
+      }
+    }
+  };
+  rewrite(workflow.nodes, true);
+  if (Array.isArray(workflow.definitions?.subgraphs)) {
+    for (const subgraph of workflow.definitions.subgraphs) rewrite(subgraph?.nodes, false);
+  }
+  return workflow;
 }
 
 export async function submitComfyPrompt(
@@ -326,64 +426,71 @@ export async function submitComfyPrompt(
     clientId: string;
     sessionId?: string;
     bindSession?: boolean;
+    session?: ChatSession;
+    project?: WorkflowProject | null;
+    draft?: SessionRunDraft | null;
+    source?: "canvas" | "cache" | "template";
     seed?: number;
     syncUnwiredSeeds?: boolean;
     snapshotFix?: SnapshotFixRunOptions | null;
     extraWorkflow?: Record<string, unknown>;
   }
 ): Promise<{ prompt_id: string; number?: number; node_errors?: Record<string, unknown> }> {
+  const project = opts.project;
+  const sid = opts.sessionId;
+  const fix = opts.snapshotFix;
+  if (project && (!sid || opts.session?.id !== sid || opts.session.project_id !== project.id ||
+      !promptMatchesProject(apiPrompt, project))) {
+    throw new Error("工作流或会话归属不匹配，请重新打开对应工作流并同步。");
+  }
+  const bind = Boolean(project || fix || opts.bindSession) && Boolean(sid);
+  const draft = opts.draft?.sessionId === sid ? opts.draft : null;
   const cloned = JSON.parse(JSON.stringify(apiPrompt)) as ComfyApiPrompt;
-  const fix = opts.snapshotFix || null;
   const hasExplicitSeed = typeof opts.seed === "number" && Number.isFinite(opts.seed);
-  const runSeed = hasExplicitSeed ? Math.max(0, Math.floor(opts.seed as number)) : generateRandomSeed();
-  const shouldSyncDownstreamSeeds = fix
-    ? Boolean(fix.unlockSeed)
-    : Boolean(opts.syncUnwiredSeeds ?? hasExplicitSeed);
+  const runSeed = fix && !fix.unlockSeed && typeof fix.lockedSeed === "number"
+    ? fix.lockedSeed
+    : hasExplicitSeed ? Math.max(0, Math.floor(opts.seed as number)) : generateRandomSeed();
+  const privateRun = (opts.session?.replay_config?.privacy_mode ?? opts.session?.privacy_mode) === "final_only";
 
+  // Comfy exports expanded subgraphs with composite IDs such as "12:34".
+  // Preserve graph links and dynamic outputs. Session-specific state is rebuilt
+  // from the selected session, never inherited from a previous cached run.
   for (const spec of Object.values(cloned)) {
-    if (!spec || typeof spec !== "object" || !spec.inputs) continue;
-    if (opts.bindSession && opts.sessionId && spec.class_type === "XCN_EveryPrompt") {
-      let cstate: Record<string, unknown> = {};
-      if (typeof spec.inputs.composer_state === "string" && spec.inputs.composer_state.trim()) {
-        try {
-          const parsed = JSON.parse(spec.inputs.composer_state);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            cstate = parsed as Record<string, unknown>;
-          }
-        } catch {
-          cstate = {};
-        }
+    if (bind && spec.class_type === "XCN_EveryPrompt") {
+      const old = readNodeState(spec.inputs.composer_state);
+      const current = draft?.state ?? (old && old.session_id === sid ? old : {});
+      const state: Record<string, unknown> = {
+        session_id: sid,
+        project_id: project?.id ?? "",
+        workflow_key: project?.workflow_key ?? "",
+        snapshot_mode: privateRun ? "final_only" : "session",
+        active_snapshot_override: fix?.snapshotId ?? null,
+        xcn_run_source: opts.source || "template",
+      };
+      for (const key of ["rules_enabled", "use_context", "custom_system_prompt", "use_wired_image", "llm_use_wired_image",
+        "prefix_preset_id", "prefix_override", "artist_preset_id", "artist_override",
+        "negative_preset_id", "negative_override"]) {
+        if (current[key] !== undefined) state[key] = current[key];
       }
-      cstate.session_id = opts.sessionId;
       if (fix) {
-        cstate.active_snapshot_id = fix.snapshotId;
-        cstate.active_snapshot_override = fix.snapshotId;
-        cstate.snapshot_unlock_seed = Boolean(fix.unlockSeed);
-      } else {
-        delete cstate.active_snapshot_id;
-        cstate.active_snapshot_override = null;
-        delete cstate.snapshot_unlock_seed;
+        state.active_snapshot_id = fix.snapshotId;
+        state.snapshot_unlock_seed = fix.unlockSeed;
       }
-      spec.inputs.composer_state = JSON.stringify(cstate);
-      if (fix && !fix.unlockSeed && typeof fix.lockedSeed === "number" && Number.isFinite(fix.lockedSeed)) {
-        if (typeof spec.inputs.seed === "number") {
-          spec.inputs.seed = fix.lockedSeed;
-        }
-      } else if (typeof spec.inputs.seed === "number") {
-        spec.inputs.seed = runSeed;
-      }
+      spec.inputs.composer_state = JSON.stringify(state);
+      spec.inputs.queue_mode = "frozen";
+      if (!Array.isArray(spec.inputs.prompt)) spec.inputs.prompt = draft?.prompt ?? "";
+      if (draft?.engine && !Array.isArray(spec.inputs.engine)) spec.inputs.engine = draft.engine;
+      if (!Array.isArray(spec.inputs.seed)) spec.inputs.seed = runSeed;
     }
-    if (opts.bindSession && opts.sessionId && spec.class_type === "XCN_Echo") {
-      const rawSid = spec.inputs.session_id;
-      if (!Array.isArray(rawSid) && !String(rawSid ?? "").trim()) {
-        spec.inputs.session_id = opts.sessionId;
-      }
+    if (bind && spec.class_type === "XCN_Echo") {
+      const wire = spec.inputs.session_id;
+      const boundWire = Array.isArray(wire) && wire[1] === 1 &&
+        cloned[String(wire[0])]?.class_type === "XCN_EveryPrompt";
+      if (!boundWire) spec.inputs.session_id = sid;
     }
-    if (shouldSyncDownstreamSeeds) {
+    if (opts.syncUnwiredSeeds ?? hasExplicitSeed) {
       for (const seedKey of ["seed", "noise_seed"] as const) {
-        if (typeof spec.inputs[seedKey] === "number") {
-          spec.inputs[seedKey] = runSeed;
-        }
+        if (typeof spec.inputs[seedKey] === "number") spec.inputs[seedKey] = runSeed;
       }
     }
   }
@@ -394,10 +501,13 @@ export async function submitComfyPrompt(
   };
   const extraPngInfo: Record<string, unknown> = {};
   if (opts.extraWorkflow && typeof opts.extraWorkflow === "object") {
-    extraPngInfo.workflow = opts.extraWorkflow;
+    extraPngInfo.workflow = bind
+      ? workflowForRun(opts.extraWorkflow, cloned, privateRun)
+      : opts.extraWorkflow;
   }
-  if (opts.bindSession && opts.sessionId) {
-    extraPngInfo.xcn_session_id = opts.sessionId;
+  if (bind && !privateRun) {
+    extraPngInfo.xcn_session_id = sid;
+    if (project) extraPngInfo.xcn_project_id = project.id;
   }
   if (Object.keys(extraPngInfo).length > 0) {
     body.extra_data = {
@@ -430,8 +540,13 @@ export async function submitComfyPrompt(
   };
 }
 
-export async function interruptComfyExecution(): Promise<void> {
-  const res = await fetch("/interrupt", { method: "POST" });
+export async function interruptComfyExecution(promptId: string): Promise<void> {
+  if (!promptId) throw new Error("未找到当前会话正在执行的任务。");
+  const res = await fetch("/interrupt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt_id: promptId }),
+  });
   if (!res.ok) throw new Error(`中断失败 (HTTP ${res.status})`);
 }
 

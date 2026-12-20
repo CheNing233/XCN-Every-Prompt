@@ -1,8 +1,8 @@
 """Tests for:
 1) Non-hardcoded / configurable per-role & per-session system prompts
 2) 3-tier (L0 Cold / L1 RAM Warm / L2 VRAM Hot) lifecycle, idle TTL, ComfyUI auto-eviction,
-   and persistent NDJSON GGUF worker (`llm_worker.py --serve`) 0ms hot reuse
-3) End-to-end streaming across ThinkingStreamParser, GGUF worker, OpenAI SSE, pipeline, and HTTP SSE routes
+   and managed official `llama-server` loopback HTTP/SSE 0ms hot reuse
+3) End-to-end streaming across ThinkingStreamParser, managed llama-server, OpenAI SSE, pipeline, and HTTP SSE routes
 """
 
 from __future__ import annotations
@@ -25,8 +25,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from xcn_every_prompt.config import ConfigManager
 from xcn_every_prompt.database import PromptDatabase
 from xcn_every_prompt.engines import llm_engine as llm_engine_mod
-from xcn_every_prompt.engines.llm_engine import LLMEngine
-from xcn_every_prompt.engines.llm_worker import LlamaSessionRunner, _build_messages
+from xcn_every_prompt.engines.llm_engine import LLMEngine, _build_openai_messages
 from xcn_every_prompt.lifecycle import ModelLifecycleManager
 from xcn_every_prompt.nodes import XCN_EveryPrompt
 from xcn_every_prompt.pipeline import AttachmentStore, PromptPipeline
@@ -67,8 +66,8 @@ def test_system_prompt_is_blank_by_default_and_respects_role_and_session_overrid
     # Explicit legacy task names remain backwards-compatible when requested explicitly
     assert "natural-language" in eng.resolve_system_prompt("expand_nl", "").lower()
 
-    # _build_messages must omit the system message completely when system_prompt is blank
-    msgs = _build_messages("", "Hello there", [], [])
+    # _build_openai_messages must omit the system message completely when system_prompt is blank
+    msgs = _build_openai_messages("", "Hello there", [], [])
     assert [m["role"] for m in msgs] == ["user"]
     assert msgs[0]["content"] == "Hello there"
 
@@ -77,7 +76,7 @@ def test_system_prompt_is_blank_by_default_and_respects_role_and_session_overrid
 
     sample_img = tmp_path / "sample.png"
     Image.new("RGB", (8, 8), (120, 160, 200)).save(sample_img, format="PNG")
-    img_msgs = _build_messages("", "", [str(sample_img)], [])
+    img_msgs = _build_openai_messages("", "", [str(sample_img)], [])
     assert [m["role"] for m in img_msgs] == ["user"]
     text_parts = [p["text"] for p in img_msgs[0]["content"] if p.get("type") == "text"]
     assert text_parts == ["Describe this image."]
@@ -295,63 +294,231 @@ def test_three_tier_ram_warm_guard_idle_ttl_and_comfy_eviction(tmp_path: Path, m
 
 
 # ---------------------------------------------------------------------------
-# 4. Real Persistent NDJSON GGUF Worker (`llm_worker.py --serve`)
+# 4. Managed Official `llama-server` Subprocess over Loopback HTTP/SSE
 # ---------------------------------------------------------------------------
 
 
-def _write_fake_llama_cpp_package(site_dir: Path, counter_file: Path) -> None:
-    pkg = site_dir / "llama_cpp"
-    pkg.mkdir(parents=True, exist_ok=True)
-    (pkg / "__init__.py").write_text(
+def _write_fake_llama_server(
+    script_path: Path,
+    *,
+    counter_file: Optional[Path] = None,
+    argv_log_file: Optional[Path] = None,
+) -> Path:
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(
         f"""
-import json, time
+import argparse, json, os, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-COUNTER = Path({str(counter_file)!r})
+if "--version" in sys.argv:
+    print("version: b5500 (fake-llama-server)", flush=True)
+    sys.exit(0)
 
-class Llama:
-    def __init__(self, model_path, n_ctx=4096, n_gpu_layers=-1, n_batch=2048, n_threads=4,
-                 use_mmap=True, use_mlock=False, flash_attn=True, offload_kqv=True,
-                 seed=-1, verbose=False, chat_handler=None):
-        count = int(COUNTER.read_text()) if COUNTER.exists() else 0
-        COUNTER.write_text(str(count + 1))
-        self.model_path = model_path
-        self.init_kwargs = {{
-            "n_ctx": n_ctx, "n_gpu_layers": n_gpu_layers, "n_batch": n_batch,
-            "use_mmap": use_mmap, "use_mlock": use_mlock, "flash_attn": flash_attn,
-        }}
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", required=True)
+parser.add_argument("--mmproj", default="")
+parser.add_argument("--host", default="127.0.0.1")
+parser.add_argument("--port", type=int, required=True)
+parser.add_argument("--ctx-size", type=int, default=4096)
+parser.add_argument("--n-gpu-layers", default="999")
+parser.add_argument("--batch-size", type=int, default=2048)
+parser.add_argument("--threads", type=int, default=4)
+parser.add_argument("--threads-batch", type=int, default=4)
+parser.add_argument("--parallel", type=int, default=1)
+parser.add_argument("--no-webui", action="store_true")
+parser.add_argument("--flash-attn", default="on")
+parser.add_argument("--no-mmap", action="store_true")
+args, _unknown = parser.parse_known_args()
 
-    def create_chat_completion(self, messages, temperature=0.75, top_p=0.95,
-                               max_tokens=512, repeat_penalty=1.08, seed=None, stream=False):
+COUNTER = {str(counter_file) if counter_file else ''!r}
+ARGV_LOG = {str(argv_log_file) if argv_log_file else ''!r}
+if COUNTER:
+    cp = Path(COUNTER)
+    count = int(cp.read_text()) if cp.exists() else 0
+    cp.write_text(str(count + 1))
+if ARGV_LOG:
+    ap = Path(ARGV_LOG)
+    history = json.loads(ap.read_text(encoding="utf-8")) if ap.exists() else []
+    history.append(sys.argv[1:])
+    ap.write_text(json.dumps(history), encoding="utf-8")
+
+# Emit noisy native-like stdout & non-UTF-8 stderr chatter to prove HTTP/SSE isolation
+try:
+    os.write(1, b"llama_model_loader: loaded meta data\\nno newline native stdout")
+    os.write(2, b"\\xff" * 4096 + b"\\nggml_cuda_init: fake gpu ready\\n")
+except OSError:
+    pass
+
+if "broken" in args.model:
+    sys.stderr.write("error: bad projector / failed to load model\\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+ready_at = time.monotonic() + (20.0 if "load-hang" in args.model else 0.12)
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, _fmt, *_args):
+        return
+
+    def do_GET(self):
+        if self.path == "/health":
+            if time.monotonic() < ready_at:
+                body = json.dumps({{"error": {{"code": 503, "message": "Loading model"}}}}).encode("utf-8")
+                self.send_response(503)
+            else:
+                body = json.dumps({{"status": "ok"}}).encode("utf-8")
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{{}}"
+        data = json.loads(raw.decode("utf-8"))
+        messages = data.get("messages") or []
+        seed = data.get("seed")
         has_sys = any(m.get("role") == "system" for m in messages)
-        user_txt = messages[-1].get("content", "")
-        if not stream:
-            return {{"choices": [{{"message": {{"content": f"nonstream:{{has_sys}}:{{user_txt}}"}}}}]}}
+        last_content = messages[-1].get("content", "") if messages else ""
+        if isinstance(last_content, list):
+            img_urls = [p["image_url"]["url"] for p in last_content if isinstance(p, dict) and p.get("type") == "image_url"]
+            assert img_urls and (
+                img_urls[0] == "data:image/png;base64,YWJj" or img_urls[0].startswith("data:image/png;base64,iVBOR")
+            ), f"bad image_url: {{img_urls}}"
+            assert args.mmproj, "vision request arrived without --mmproj"
+            text_parts = [p.get("text", "") for p in last_content if isinstance(p, dict) and p.get("type") == "text"]
+            user_txt = "".join(text_parts)
+        else:
+            user_txt = str(last_content)
 
-        def _gen():
-            chunks = ["<think>", "plan", "</think>", "hello ", "from ", f"seed={{seed}}", f" sys={{has_sys}}"]
-            if "SLOW_STREAM" in str(user_txt):
-                chunks = ["part1 ", "part2 "] + [f"tok{{i}} " for i in range(40)]
-            for idx, piece in enumerate(chunks):
-                if "SLOW_STREAM" in str(user_txt) and idx >= 2:
-                    time.sleep(0.08)
-                yield {{"choices": [{{"delta": {{"content": piece}}}}]}}
-        return _gen()
+        if user_txt == "hang":
+            time.sleep(20.0)
+            return
 
-    def close(self):
-        pass
+        if user_txt == "slow":
+            time.sleep(0.40)
+            pieces = list("图生图")
+            delay = 0.25
+        elif "SLOW_STREAM" in user_txt:
+            pieces = ["part1 ", "part2 "] + [f"tok{{i}} " for i in range(40)]
+            delay = 0.08
+        elif user_txt in ("重试", "图生图", "old", "new"):
+            pieces = [user_txt]
+            delay = 0.0
+        else:
+            pieces = ["<think>", "plan", "</think>", "hello ", "from ", f"seed={{seed}}", f" sys={{has_sys}}"]
+            delay = 0.0
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        for idx, piece in enumerate(pieces):
+            if delay > 0 and (user_txt == "slow" or idx >= 2):
+                time.sleep(delay)
+            chunk = {{"model": Path(args.model).name, "choices": [{{"index": 0, "delta": {{"content": piece}}}}]}}
+            line = f"data: {{json.dumps(chunk, ensure_ascii=False)}}\\n\\n".encode("utf-8")
+            try:
+                self.wfile.write(line)
+                self.wfile.flush()
+            except OSError:
+                return
+        done_chunk = {{"model": Path(args.model).name, "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}]}}
+        try:
+            self.wfile.write(f"data: {{json.dumps(done_chunk)}}\\n\\ndata: [DONE]\\n\\n".encode("utf-8"))
+            self.wfile.flush()
+        except OSError:
+            return
+
+server = ThreadingHTTPServer((args.host, args.port), Handler)
+server.daemon_threads = True
+server.serve_forever()
 """,
         encoding="utf-8",
     )
+    return script_path
 
 
-def test_persistent_gguf_worker_hot_reuse_streaming_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    site_dir = tmp_path / "fake_site"
-    counter_file = tmp_path / "llama_init_count.txt"
-    _write_fake_llama_cpp_package(site_dir, counter_file)
+def test_legacy_gguf_provider_migration_and_llama_server_binary_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("XCN_LLAMA_SERVER_PATH", raising=False)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
 
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    monkeypatch.setenv("PYTHONPATH", f"{site_dir}{os.pathsep}{existing_pp}" if existing_pp else str(site_dir))
+    cfg = ConfigManager(resources_dir=tmp_path / "resources", runtime_dir=tmp_path / "runtime")
+    assert cfg.llama_cpp_bin_dir.is_dir()
+    assert cfg.get_directories_summary()["resources"]["llama_cpp_bin"] == str(cfg.llama_cpp_bin_dir)
+
+    # Legacy providers auto-normalize to single-track `llama_server` and strip obsolete `chat_handler`
+    cfg.update({
+        "paths": {"auto_discover_comfy_assets": False},
+        "llm": {
+            "profiles": [
+                {"id": "p1", "name": "Sub", "provider": "llama_cpp_subprocess", "chat_handler": "Qwen35ChatHandler"},
+                {"id": "p2", "name": "Inproc", "provider": "llama_cpp_inprocess"},
+                {"id": "p3", "name": "API", "provider": "openai_api"},
+            ]
+        },
+    })
+    profs = {p["id"]: p for p in cfg.get()["llm"]["profiles"]}
+    assert profs["p1"]["provider"] == "llama_server"
+    assert "chat_handler" not in profs["p1"]
+    assert profs["p2"]["provider"] == "llama_server"
+    assert profs["p3"]["provider"] == "openai_api"
+
+    # Missing binary produces clear actionable guidance naming resources/bin/llama.cpp
+    st_missing = cfg.get_llama_server_status()
+    assert st_missing["found"] is False
+    assert "llama-server" in st_missing["error"]
+
+    # Auto-discovery inside resources/bin/llama.cpp/<nested>/llama-server(.exe)
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    nested_bin = cfg.llama_cpp_bin_dir / "llama-b5500-win-cuda" / exe_name
+    nested_bin.parent.mkdir(parents=True, exist_ok=True)
+    nested_bin.write_bytes(b"fake")
+    resolved_bin, src = cfg.resolve_llama_server_binary()
+    assert Path(resolved_bin) == nested_bin.resolve()
+    assert src == "plugin_bin"
+
+    # Explicit paths.llama_server_path overrides plugin_bin and env, and test_profile reports version
+    fake_srv = _write_fake_llama_server(tmp_path / "custom" / "fake_llama_server.py")
+    cfg.update({"paths": {"llama_server_path": str(fake_srv)}})
+    resolved_cfg, src_cfg = cfg.resolve_llama_server_binary()
+    assert Path(resolved_cfg) == fake_srv.resolve()
+    assert src_cfg == "config"
+
+    model_file = tmp_path / "demo.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 1024)
+    eng = LLMEngine(config_manager=cfg, lifecycle=ModelLifecycleManager())
+    test_res = eng.test_profile({"provider": "llama_server", "model_path": str(model_file)})
+    assert test_res["ok"] is True
+    assert "b5500" in test_res["message"]
+    assert test_res["llama_server"]["source"] == "config"
+
+
+def test_managed_llama_server_hot_reuse_streaming_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    counter_file = tmp_path / "llama_server_spawn_count.txt"
+    argv_log = tmp_path / "llama_server_argv.json"
+    fake_srv = _write_fake_llama_server(
+        tmp_path / "fake_llama_server.py",
+        counter_file=counter_file,
+        argv_log_file=argv_log,
+    )
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_srv))
 
     model_file = tmp_path / "fake-model.gguf"
     model_file.write_bytes(b"GGUF" + b"\x00" * 65536)
@@ -371,7 +538,7 @@ def test_persistent_gguf_worker_hot_reuse_streaming_and_cancel(tmp_path: Path, m
             "profiles": [{
                 "id": "local-gguf",
                 "name": "Local GGUF Test",
-                "provider": "llama_cpp_subprocess",
+                "provider": "llama_server",
                 "model_path": str(model_file),
                 "auto_unload": False,
                 "system_prompt": "",
@@ -387,13 +554,13 @@ def test_persistent_gguf_worker_hot_reuse_streaming_and_cancel(tmp_path: Path, m
     eng = LLMEngine(config_manager=cfg, lifecycle=lc)
 
     try:
-        # 1) Preload to L1 RAM (0 MB VRAM, worker not started yet)
+        # 1) Preload to L1 RAM (0 MB VRAM, llama-server not started yet)
         ram_pre = eng.preload_profile(profile_id="local-gguf", target="ram")
         assert ram_pre["ok"] is True
         assert ram_pre["tier"] == "ram_warm"
-        assert eng._gguf_worker.is_alive() is False
+        assert eng._llama_server.is_alive() is False
 
-        # 2) Turn 1: cold load into persistent worker + live streaming + <think> extraction
+        # 2) Turn 1: cold load into managed llama-server (/health 503 -> 200) + live SSE streaming + <think> extraction
         events_1: List[Dict[str, Any]] = []
         r1 = eng.generate(
             user_text="hi",
@@ -408,11 +575,12 @@ def test_persistent_gguf_worker_hot_reuse_streaming_and_cancel(tmp_path: Path, m
         assert r1["text"] == "hello from seed=101 sys=False"
         assert int(counter_file.read_text()) == 1
         assert lc.status()["tier"] == "vram_hot"
+        assert any(e["type"] == "stage" and e["stage"] == "loading_vram" for e in events_1)
         assert any(e["type"] == "stage" and e["stage"] == "thinking" for e in events_1)
         assert any(e["type"] == "delta" and e.get("reasoning") == "plan" for e in events_1)
         assert any(e["type"] == "delta" and "hello " in e.get("content", "") for e in events_1)
 
-        # 3) Turn 2 with DIFFERENT seed -> 0ms hot VRAM reuse, Llama.__init__ NOT called again!
+        # 3) Turn 2 with DIFFERENT seed -> 0ms hot VRAM reuse, llama-server NOT respawned!
         r2 = eng.generate(
             user_text="second turn",
             task="auto",
@@ -447,9 +615,9 @@ def test_persistent_gguf_worker_hot_reuse_streaming_and_cancel(tmp_path: Path, m
         assert "part1" in r3["text"]
         assert "tok39" not in r3["text"]
 
-        # 5) Evicting VRAM shuts down worker cleanly while preserving L1 RAM warm status
+        # 5) Evicting VRAM shuts down llama-server cleanly while preserving L1 RAM warm status
         lc.evict_vram_to_ram()
-        assert eng._gguf_worker.is_alive() is False
+        assert eng._llama_server.is_alive() is False
         assert lc.status()["tier"] == "ram_warm"
     finally:
         eng.unload()
@@ -554,6 +722,7 @@ def test_http_sse_streaming_retry_cancel_and_preload_routes(tmp_path: Path):
     from xcn_every_prompt.tag_dict import TagDictionary
 
     root = tmp_path / "sse_routes"
+    disconnected = threading.Event()
     cfg = ConfigManager(data_dir=root / "data")
     cfg.update({
         "paths": {"auto_discover_comfy_assets": False},
@@ -562,7 +731,7 @@ def test_http_sse_streaming_retry_cancel_and_preload_routes(tmp_path: Path):
             "profiles": [{
                 "id": "stream-llm",
                 "name": "Stream LLM",
-                "provider": "llama_cpp_subprocess",
+                "provider": "llama_server",
                 "system_prompt": "",
             }],
         },
@@ -608,6 +777,10 @@ def test_http_sse_streaming_retry_cancel_and_preload_routes(tmp_path: Path):
                 on_stream({"type": "stage", "stage": "thinking"})
                 on_stream({"type": "delta", "content": "", "reasoning": "step-think"})
                 on_stream({"type": "stage", "stage": "generating"})
+            if "WAIT_DISCONNECT" in user_text:
+                if cancel_event.wait(timeout=5):
+                    disconnected.set()
+                return {"ok": True, "text": "", "cancelled": True}
             if "WAIT_CANCEL" in user_text:
                 parts: List[str] = []
                 for idx in range(30):
@@ -746,6 +919,15 @@ def test_http_sse_streaming_retry_cancel_and_preload_routes(tmp_path: Path):
             assert "chunk0" in stopped_msg["text"]
             assert "chunk29" not in stopped_msg["text"]
 
+            # Dropping the transport while a model is silent must stop the worker.
+            dropped = await client.post(
+                "/xcn_every_prompt/sessions/s_stream/messages/stream",
+                json={"engines": ["llm:stream-llm"], "text": "WAIT_DISCONNECT", "stream_token": "drop"},
+            )
+            await asyncio.wait_for(dropped.content.readuntil(b"event: agent_stage"), timeout=4)
+            dropped.close()
+            assert await asyncio.to_thread(disconnected.wait, 3)
+
             # 4) Preload endpoint
             pre_resp = await client.post(
                 "/xcn_every_prompt/llm/preload",
@@ -873,21 +1055,23 @@ def test_keep_alive_policy_real_preload_signature_empty_cancel_and_sse_error(
     )
     ram_res = eng.preload_profile(
         profile_id=None,
-        profile_override={"provider": "llama_cpp_subprocess", "model_path": str(fake_gguf)},
+        profile_override={"provider": "llama_server", "model_path": str(fake_gguf)},
         target="ram",
     )
     assert ram_res["ok"] is True
     assert ram_res["tier"] == "ram_warm"
 
+    fake_srv = _write_fake_llama_server(tmp_path / "preload_srv.py")
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_srv))
     monkeypatch.setattr(
-        eng._gguf_worker,
-        "request",
-        lambda cmd, payload, timeout_sec=180: {"ok": True, "cached_in_vram": False, "load_ms": 12, "model": "model.gguf"},
+        eng._llama_server,
+        "preload",
+        lambda binary, payload, timeout_sec=180: {"ok": True, "cached_in_vram": False, "load_ms": 12, "model": "model.gguf"},
     )
-    monkeypatch.setattr(eng._gguf_worker, "is_alive", lambda: True)
+    monkeypatch.setattr(eng._llama_server, "is_alive", lambda: True)
     vram_res = eng.preload_profile(
         profile_id=None,
-        profile_override={"provider": "llama_cpp_subprocess", "model_path": str(fake_gguf)},
+        profile_override={"provider": "llama_server", "model_path": str(fake_gguf)},
         target="vram",
     )
     assert vram_res["ok"] is True
@@ -991,3 +1175,267 @@ def test_keep_alive_policy_real_preload_signature_empty_cancel_and_sse_error(
     cfg.update({"llm": {"profiles": []}})
     rep_deleted = pipe.replay_session_pipeline("s_cancel", seed=100)
     assert rep_deleted["fallback_seqs"] == [first_agent["seq"]]
+
+
+def test_llama_server_low_ram_keeps_mmap_and_passes_no_mmap_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """When system RAM is tighter than model + reserve (`insufficient_ram`), `_resolve_effective_mmap`
+    must keep `use_mmap=True` (no `--no-mmap` flag), whereas explicit `use_mmap=False` passes `--no-mmap`.
+    """
+    argv_log = tmp_path / "argv_log.json"
+    fake_srv = _write_fake_llama_server(tmp_path / "mmap_srv.py", argv_log_file=argv_log)
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_srv))
+
+    model_file = tmp_path / "big-demo.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 65536)
+
+    cfg = ConfigManager(data_dir=tmp_path / "data")
+    cfg.update({
+        "paths": {"auto_discover_comfy_assets": False},
+        "vram": {
+            "free_comfy_vram_before_load": False,
+            "preload_to_ram": True,
+            "ram_reserve_gb": 6.0,
+        },
+        "llm": {
+            "profiles": [{
+                "id": "win-gguf",
+                "name": "Win GGUF",
+                "provider": "llama_server",
+                "model_path": str(model_file),
+                "auto_unload": True,
+                "use_mmap": "auto",
+                "timeout_sec": 15,
+            }],
+        },
+    })
+    lc = ModelLifecycleManager()
+    eng = LLMEngine(config_manager=cfg, lifecycle=lc)
+
+    # 1) Tight RAM (`insufficient_ram`) must keep use_mmap=True (do NOT pass --no-mmap)
+    monkeypatch.setattr(
+        llm_engine_mod,
+        "get_ram_info",
+        lambda: {"total_mb": 32768, "available_mb": 4000, "used_mb": 28768, "used_percent": 88},
+    )
+    eff_mmap = eng._resolve_effective_mmap(
+        cfg.get_llm_profile("win-gguf"),
+        {"path": str(model_file), "name": model_file.name, "mmproj_path": ""},
+        use_vision=False,
+    )
+    assert eff_mmap is True
+
+    events: List[Dict[str, Any]] = []
+    try:
+        res = eng.generate(user_text="probe", profile_id="win-gguf", on_stream=events.append)
+        assert res["ok"] is True
+        assert any(e.get("type") == "stage" and e.get("stage") == "loading_vram" for e in events)
+        calls = json.loads(argv_log.read_text(encoding="utf-8"))
+        assert "--no-mmap" not in calls[-1]
+        assert "--flash-attn" in calls[-1]
+
+        res2 = eng.generate(
+            user_text="probe2",
+            profile_id="win-gguf",
+            profile_override={"use_mmap": False, "flash_attn": False},
+        )
+        assert res2["ok"] is True
+        calls = json.loads(argv_log.read_text(encoding="utf-8"))
+        assert "--no-mmap" in calls[-1]
+        fa_idx = calls[-1].index("--flash-attn")
+        assert calls[-1][fa_idx + 1] == "off"
+    finally:
+        eng.unload()
+
+
+@pytest.fixture
+def noisy_vlm(tmp_path, monkeypatch):
+    fake_srv = _write_fake_llama_server(tmp_path / "noisy_llama_server.py")
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_srv))
+    image = tmp_path / "图片.png"
+    image.write_bytes(b"abc")
+    model = tmp_path / "ToriiGate 4.8B.gguf"
+    broken = tmp_path / "broken-ToriiGate.gguf"
+    load_hang = tmp_path / "load-hang-ToriiGate.gguf"
+    proj = tmp_path / "mmproj-ToriiGate.gguf"
+    for f in (model, broken, load_hang, proj):
+        f.touch()
+    return {
+        "binary_path": str(fake_srv),
+        "model_path": str(model),
+        "broken_model_path": str(broken),
+        "load_hang_model_path": str(load_hang),
+        "mmproj_path": str(proj),
+        "image_paths": [str(image)],
+    }
+
+
+def test_managed_llama_server_vision_stages_large_body_and_idle_timeout(noisy_vlm):
+    srv = llm_engine_mod._ManagedLlamaServer()
+    binary = noisy_vlm["binary_path"]
+    events = []
+    try:
+        payload = dict(
+            noisy_vlm,
+            user_text="slow",
+            loading_vram_timeout_sec=8,
+            history_messages=[{"role": "user", "content": "图" * 70000}],
+        )
+        res = srv.generate(binary, payload, timeout_sec=1, on_event=events.append)
+        assert res["text"] == "图生图" and res["used_vision"]
+        assert [e.get("stage") for e in events if e["type"] == "stage"] == ["starting_worker", "loading_vram", "prefill"]
+        assert len(srv._log_tail) <= 80
+        assert srv._log_tail
+        with pytest.raises(TimeoutError, match="prefill"):
+            srv.generate(binary, dict(noisy_vlm, user_text="hang", loading_vram_timeout_sec=8), timeout_sec=1)
+        assert not srv.is_alive() and not srv._lock.locked()
+        assert srv.generate(binary, dict(noisy_vlm, user_text="重试"), timeout_sec=4)["text"] == "重试"
+        with pytest.raises(RuntimeError, match="bad projector"):
+            srv.generate(binary, dict(noisy_vlm, model_path=noisy_vlm["broken_model_path"]), timeout_sec=4)
+        assert not srv.is_alive()
+        with pytest.raises(FileNotFoundError, match="mmproj"):
+            srv.generate(binary, dict(noisy_vlm, mmproj_path=""), timeout_sec=4)
+    finally:
+        srv.shutdown()
+
+
+def test_managed_llama_server_cancel_during_loading_and_callback_failure(noisy_vlm):
+    srv = llm_engine_mod._ManagedLlamaServer()
+    binary = noisy_vlm["binary_path"]
+    cancel = threading.Event()
+    try:
+        def stop(ev):
+            if ev.get("stage") == "loading_vram":
+                cancel.set()
+
+        result = srv.generate(
+            binary,
+            dict(noisy_vlm, model_path=noisy_vlm["load_hang_model_path"]),
+            cancel_event=cancel,
+            on_event=stop,
+            timeout_sec=5,
+        )
+        assert result["cancelled"] and not srv.is_alive()
+
+        def broken_callback(ev):
+            if ev["type"] == "delta":
+                raise RuntimeError("SSE gone")
+
+        with pytest.raises(RuntimeError, match="SSE gone"):
+            srv.generate(binary, dict(noisy_vlm, user_text="old"), on_event=broken_callback)
+        assert not srv.is_alive()
+        assert srv.generate(binary, dict(noisy_vlm, user_text="new"))["text"] == "new"
+    finally:
+        srv.shutdown()
+
+
+def test_gguf_waiter_cancel_does_not_evict_owner_and_low_memory_auto_maps(tmp_path, noisy_vlm):
+    cfg = ConfigManager(data_dir=tmp_path / "cfg")
+    cfg.update({"paths": {"auto_discover_comfy_assets": False}})
+    lc = ModelLifecycleManager()
+    engine = LLMEngine(config_manager=cfg, lifecycle=lc)
+    profile = {"provider": "llama_server", "model_path": noisy_vlm["model_path"],
+               "mmproj_path": noisy_vlm["mmproj_path"], "use_mmap": "auto", "preload_to_ram": False}
+    info = {"path": profile["model_path"], "mmproj_path": profile["mmproj_path"], "supports_vision": True}
+    assert engine._resolve_effective_mmap(profile, info, use_vision=True)
+    assert not engine._resolve_effective_mmap(dict(profile, use_mmap=False), info, use_vision=True)
+    lc.acquire("other", "current job", free_comfy_vram=False)
+    cancel = threading.Event()
+    results = []
+    stages = []
+    waiter = threading.Thread(target=lambda: results.append(engine.generate(
+        user_text="test", profile_override=profile, cancel_event=cancel, on_stream=stages.append)))
+    try:
+        waiter.start()
+        time.sleep(.15)
+        cancel.set()
+        waiter.join(timeout=3)
+        assert not waiter.is_alive() and results[0]["cancelled"]
+        assert lc.status()["active_slot"] == "other" and lc._exec_lock.locked()
+        assert stages[0]["stage"] == "waiting_vram"
+    finally:
+        lc.release("other")
+        waiter.join(timeout=4)
+        engine.unload()
+
+
+def test_autodetect_projector_and_vlm_failure_releases_slot(noisy_vlm, tmp_path, monkeypatch):
+    cfg = ConfigManager(data_dir=tmp_path / "cfg")
+    cfg.update({"paths": {"auto_discover_comfy_assets": False}, "vram": {"free_comfy_vram_before_load": False}})
+    (tmp_path / "mmproj-A-unrelated.gguf").touch()
+    lc = ModelLifecycleManager()
+    eng = LLMEngine(config_manager=cfg, lifecycle=lc)
+    profile = {"provider": "llama_server", "model_path": noisy_vlm["model_path"], "preload_to_ram": False,
+               "timeout_sec": 3, "prefill_timeout_sec": 1, "auto_unload": False}
+    assert eng._resolve_local_model_info(profile)["mmproj_path"] == noisy_vlm["mmproj_path"]
+    with pytest.raises(FileNotFoundError):
+        eng._resolve_local_model_info(dict(profile, model_path="missing-model.gguf"))
+    stream = []
+    # An unrelated Comfy interrupt must not cancel the Web APP stream.
+    monkeypatch.setattr(llm_engine_mod, "_is_comfy_interrupted", lambda: True)
+    try:
+        with pytest.raises(TimeoutError, match="prefill"):
+            eng.generate(user_text="hang", profile_override=profile, image_paths=noisy_vlm["image_paths"],
+                         on_stream=stream.append, cancel_event=threading.Event())
+        assert not eng._llama_server.is_alive()
+        assert not lc._exec_lock.locked() and lc.status()["state"] == "idle"
+        assert [e["stage"] for e in stream if e.get("type") == "stage"] == [
+            "waiting_vram", "starting_worker", "loading_vram", "prefill"]
+        res = eng.generate(user_text="重试", profile_override=profile, image_paths=noisy_vlm["image_paths"],
+                           cancel_event=threading.Event(), on_stream=stream.append)
+        assert res["text"] == "重试" and res["used_vision"]
+        assert any(e.get("stage") == "generating" for e in stream)
+    finally:
+        lc.unload_all(include_comfy=False)
+
+
+def test_sse_toriigate_image_after_other_workflow_stop_and_retry(tmp_path, monkeypatch, noisy_vlm):
+    from PIL import Image
+    from tests.test_projects_and_run_lifecycle import _bound_graph, _install_fake_routes, _make_isolated_env
+
+    cfg, db, store, pipe, workflows = _make_isolated_env(tmp_path)
+    cfg.update({
+        "paths": {"auto_discover_comfy_assets": False},
+        "vram": {"free_comfy_vram_before_load": False, "preload_to_ram": False},
+        "llm": {"profiles": [{"id": "vlm", "name": "ToriiGate 4.8B 0.5", "provider": "llama_server",
+                              "model_path": noisy_vlm["model_path"], "mmproj_path": noisy_vlm["mmproj_path"],
+                              "timeout_sec": 5, "auto_unload": True}]},
+    })
+    lc = ModelLifecycleManager()
+    pipe.llm = LLMEngine(config_manager=cfg, lifecycle=lc)
+    monkeypatch.setattr("xcn_every_prompt.lifecycle._default_lifecycle", lc)
+    app, _, runs = _install_fake_routes(monkeypatch, cfg, db, pipe, workflows)
+    a, b = db.create_project("anima-t2.json"), db.create_project("b.json")
+    sid = db.create_session(title="图生图", project_id=a["id"])["id"]
+    other = db.create_session(title="另一个工作流", project_id=b["id"])
+    runs.on_execution_start("p-b", prompt_graph=_bound_graph(b, other), pipeline=pipe)
+    runs.on_execution_end("p-b", pipeline=pipe)
+    attachment = store.save_pil(Image.new("RGB", (2, 2), "red"), "ref.png")
+
+    async def check():
+        async with TestClient(TestServer(app)) as client:
+            path = f"/xcn_every_prompt/sessions/{sid}/messages/stream"
+            payload = {"engines": ["llm:vlm"], "attachments": [attachment], "text": "hang", "stream_token": "stop-vlm"}
+            response = await client.post(path, json=payload)
+            await asyncio.wait_for(response.content.readuntil(b'"prefill"'), timeout=7)
+            duplicate = await client.post(path, json=payload)
+            assert duplicate.status == 409
+            cancel = await client.post("/xcn_every_prompt/stream/cancel", json={"stream_token": "stop-vlm"})
+            assert (await cancel.json())["cancelled"]
+            await asyncio.wait_for(response.read(), timeout=5)
+            assert not pipe.llm._llama_server.is_alive() and lc.status()["state"] == "idle"
+            retry = await client.post(path, json={**payload, "text": "图生图", "stream_token": "retry-vlm"})
+            frames = _parse_sse_frames(await retry.text())
+            stages = [e["stage"] for kind, e in frames if kind == "agent_stage"]
+            assert "loading_vram" in stages and "prefill" in stages and "generating" in stages
+            assert frames[-1][0] == "complete"
+            assert frames[-1][1]["agent_messages"][0]["text"] == "图生图"
+            assert frames[-1][1]["lifecycle"]["state"] == "idle"
+
+    try:
+        asyncio.run(check())
+        assert not db.list_messages(other["id"])
+        assert not db.get_project_cached_api_prompt(a["id"])
+    finally:
+        pipe.llm.unload()

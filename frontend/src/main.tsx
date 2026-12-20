@@ -34,6 +34,7 @@ import {
   computeNextSeedAfterRun,
   generateRandomSeed,
   inspectApiPrompt,
+  normalizedWorkflowKey,
   normalizeSeedControlMode,
 } from "@/lib/comfy-runtime";
 
@@ -51,6 +52,7 @@ interface LiteGraphWidget {
   origType?: string;
   value: unknown;
   serialize?: boolean;
+  serializeValue?: (...args: unknown[]) => unknown;
   computeSize?: (width?: number) => [number, number];
   origComputeSize?: (width?: number) => [number, number];
   draw?: () => void;
@@ -181,7 +183,10 @@ function rememberSyncEvent(key: string): boolean {
 }
 
 function findMatchingNodes(sessionId?: string, nodeId?: string | number): LiteGraphNode[] {
-  const nodes = Array.from(activeXcnNodes);
+  const nodes = activeCanvasNodes().filter((node) => {
+    const key = node._xcnBinding?.getState().composer_state.workflow_key;
+    return !key || normalizedWorkflowKey(key) === normalizedWorkflowKey(getActiveWorkflowMeta().workflowKey);
+  });
   const sid = typeof sessionId === "string" ? sessionId.trim() : "";
   const hasNodeId = nodeId !== undefined && nodeId !== null && String(nodeId).trim() !== "";
   const targetId = hasNodeId ? String(nodeId).trim() : "";
@@ -222,32 +227,12 @@ async function handleSessionUpdatedEvent(rawPayload: unknown): Promise<void> {
   if (!sid) return;
 
   if (reason === "delete_session") {
-    let fallbackSid = nextSessionHint && nextSessionHint !== sid ? nextSessionHint : "";
-    if (!fallbackSid) {
-      try {
-        const listRes = await xcnApi.listSessions();
-        const surviving = (listRes.items || []).filter((s) => s.id !== sid);
-        fallbackSid = surviving[0]?.id || "default";
-      } catch {
-        fallbackSid = "default";
-      }
-    }
-    const targets = findMatchingNodes(sid);
-    for (const node of targets) {
-      const st = node._xcnBinding?.getState().composer_state;
-      if (st?.snapshot_mode === "final_only" && !String(st?.session_id || "").trim()) {
-        continue;
-      }
-      try {
-        await node._xcnReloadAndSync?.(fallbackSid);
-      } catch {
-        // ignore individual node reload error
-      }
-    }
+    // NodeWorkbench resolves a fallback inside its own project. Do not write a
+    // global "most recent" session into the widget before that check runs.
     if (typeof window !== "undefined") {
       window.dispatchEvent(
         new CustomEvent("xcn:sessions-changed", {
-          detail: { deletedSessionId: sid, nextSessionId: fallbackSid },
+          detail: { deletedSessionId: sid, nextSessionId: nextSessionHint },
         })
       );
     }
@@ -257,6 +242,7 @@ async function handleSessionUpdatedEvent(rawPayload: unknown): Promise<void> {
   const targets = findMatchingNodes(sid);
   for (const node of targets) {
     const st = node._xcnBinding?.getState().composer_state;
+    if (st?.session_id !== sid || (data.project_id && st.project_id !== data.project_id)) continue;
     if (st?.snapshot_mode === "final_only" && !String(st?.session_id || "").trim()) {
       continue;
     }
@@ -283,6 +269,9 @@ async function executeRemoteRun(
   }
 
   const targetNode = targets[0];
+  const targetWorkflow = getActiveWorkflowMeta();
+  const stillTargeted = () => getActiveWorkflowMeta().tabKey === targetWorkflow.tabKey &&
+    findMatchingNodes(sid || undefined, nodeId).includes(targetNode);
   try {
     await targetNode._xcnReloadAndSync?.(sid || undefined);
   } catch (err) {
@@ -449,6 +438,7 @@ async function executeRemoteRun(
   if (api && typeof origApiQueuePrompt === "function") {
     api.queuePrompt = async function (this: unknown, ...args: unknown[]) {
       api.queuePrompt = origApiQueuePrompt;
+      if (!stillTargeted()) throw new Error("工作流或会话已切换，已取消远程运行。");
       const res = await origApiQueuePrompt.apply(this ?? api, args);
       if (res && typeof res === "object") {
         const r = res as Record<string, unknown>;
@@ -461,6 +451,7 @@ async function executeRemoteRun(
   }
 
   try {
+    if (!stillTargeted()) throw new Error("工作流或会话已切换，已取消远程运行。");
     started = true;
     const qRes = await comfyApp.queuePrompt(0);
     if (qRes && typeof qRes === "object") {
@@ -996,10 +987,27 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
     if (isPureFinalSnapshot(st)) {
       return st;
     }
-    if (!st.session_id) st.session_id = "default";
+    if (!st.session_id && !st.project_id) st.session_id = "default";
     if (st.snapshot_mode !== "final_only") st.snapshot_mode = "session";
     if (st.use_context === undefined) st.use_context = true;
     return st;
+  };
+
+  // graphToPrompt reads widget values independently from onSerialize. Never allow
+  // a copied/stale A binding to be queued from B while resolveCanvasProject is pending.
+  const serializeState = wState.serializeValue;
+  wState.serializeValue = async function (...args) {
+    const meta = getActiveWorkflowMeta();
+    const raw = serializeState ? await serializeState.apply(this, args) : wState.value;
+    const state = parseJsonSafe(raw);
+    if (isPureFinalSnapshot(state)) return raw;
+    const after = getActiveWorkflowMeta();
+    if (meta.tabKey !== after.tabKey || meta.workflowKey !== after.workflowKey ||
+        (state.workflow_key && normalizedWorkflowKey(state.workflow_key) !== normalizedWorkflowKey(meta.workflowKey)) ||
+        (state.project_id && !state.session_id)) {
+      throw new Error("XCN 节点尚未绑定当前工作流，请待画布加载完成后选择会话。");
+    }
+    return meta.workflowKey ? JSON.stringify({ ...state, workflow_key: meta.workflowKey }) : raw;
   };
 
   const setComposerState = (nextObj: ComposerStateData): void => {
@@ -1266,6 +1274,9 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       const cur = getComposerState();
       const targetSid = sessionId || cur.session_id || "default";
       if (sessionId && sessionId !== cur.session_id) {
+        const detail = await xcnApi.getSession(sessionId, { create: false });
+        const now = getComposerState();
+        if (now.session_id !== cur.session_id || (detail.session.project_id || "") !== (now.project_id || "")) return;
         const nextCur: ComposerStateData = {
           ...cur,
           session_id: sessionId,
@@ -1528,7 +1539,9 @@ function attachChatTimelineUI(node: LiteGraphNode): void {
       const nextState: ComposerStateData = {
         ...st,
         snapshot_mode: "session",
-        ...(wfMeta.isPersisted && wfMeta.workflowKey ? { workflow_key: wfMeta.workflowKey } : {}),
+        // Never stamp the newly active tab's key onto a background node.
+        ...(!st.workflow_key && !st.project_id && activeCanvasNodes().includes(this) && wfMeta.isPersisted
+          ? { workflow_key: wfMeta.workflowKey } : {}),
       };
       delete nextState.final_snapshot;
       delete nextState.session_snapshot;
@@ -1616,8 +1629,14 @@ function getActiveWorkflowNameFallback(): string {
   return "当前画布工作流";
 }
 
-function getActiveWorkflowName(): string {
-  return getActiveWorkflowMeta().workflowName;
+function activeCanvasNodes(): LiteGraphNode[] {
+  // Different tabs reuse node IDs. Match the node object, including nested graphs.
+  const graph = comfyApp.graph;
+  return Array.from(activeXcnNodes).filter((node) => {
+    if (graph?._nodes?.includes(node)) return true;
+    const owner = (node as { graph?: { rootGraph?: unknown } }).graph;
+    return Boolean(graph && owner?.rootGraph === graph);
+  });
 }
 
 const promotingTempProjectIds = new Set<string>();
@@ -1627,7 +1646,7 @@ async function checkAndPromoteTempProjects(): Promise<void> {
   if (!wfMeta.isPersisted || !wfMeta.workflowKey) return;
 
   const tempNodesByProj = new Map<string, LiteGraphNode[]>();
-  for (const node of activeXcnNodes) {
+  for (const node of activeCanvasNodes()) {
     const st = node._xcnBinding?.getState().composer_state;
     const pid = String(st?.project_id || "").trim();
     if (pid.startsWith("tmp_proj_")) {
@@ -1651,8 +1670,11 @@ async function checkAndPromoteTempProjects(): Promise<void> {
       const sidMap = res.session_id_map || {};
       for (const node of nodes) {
         const cur = node._xcnBinding?.getState().composer_state || {};
+        if (getActiveWorkflowMeta().workflowKey !== wfMeta.workflowKey ||
+            !activeCanvasNodes().includes(node) || cur.project_id !== tmpPid) continue;
         const oldSid = String(cur.session_id || "").trim();
-        const mappedSid = sidMap[oldSid] || res.sessions?.[0]?.id || "";
+        const mappedSid = oldSid ? sidMap[oldSid] : res.sessions?.[0]?.id;
+        if (oldSid && !mappedSid) continue;
         const nextCur: ComposerStateData = {
           ...cur,
           project_id: newProj.id,
@@ -1693,14 +1715,17 @@ function collectCanvasTabInfo(): CanvasTabInfo {
     if (n.type === "XCN_EveryPrompt") xcnNodeIds.push(idStr);
     if (n.type === "XCN_Echo") echoNodeIds.push(idStr);
   }
-  const firstActiveXcn = Array.from(activeXcnNodes)[0];
+  const firstActiveXcn = activeCanvasNodes()[0];
+  const meta = getActiveWorkflowMeta();
   const focusedNodeId = firstActiveXcn?.id != null ? String(firstActiveXcn.id) : xcnNodeIds[0];
   const focusedSessionId = String(
     firstActiveXcn?._xcnBinding?.getState().composer_state?.session_id || ""
   ).trim() || undefined;
   return {
     tabId: XCN_TAB_ID,
-    workflowName: getActiveWorkflowName(),
+    workflowName: meta.workflowName,
+    workflowKey: meta.workflowKey,
+    tabKey: meta.tabKey,
     nodeCount: activeNodes.length,
     xcnNodeIds,
     echoNodeIds,
@@ -1719,7 +1744,7 @@ function setupCanvasBridge(): void {
 
   const publishIfChanged = (force = false) => {
     const info = collectCanvasTabInfo();
-    const sig = `${info.workflowName}|${info.nodeCount}|${info.xcnNodeIds.join(",")}|${info.echoNodeIds.join(",")}|${info.focusedSessionId || ""}|${info.visible}`;
+    const sig = `${info.tabKey}|${info.workflowKey}|${info.workflowName}|${info.nodeCount}|${info.xcnNodeIds.join(",")}|${info.echoNodeIds.join(",")}|${info.focusedSessionId || ""}|${info.visible}`;
     if (!force && sig === lastSig) return;
     lastSig = sig;
     canvasBridgeHost?.publishStatus();
@@ -1732,7 +1757,15 @@ function setupCanvasBridge(): void {
       if (typeof comfyApp.graphToPrompt !== "function") {
         return { ok: false, error: "当前 ComfyUI 前端未提供 graphToPrompt 接口" };
       }
+      const meta = getActiveWorkflowMeta();
+      const graph = comfyApp.graph;
+      const graphId = graph?.id;
       const converted = await comfyApp.graphToPrompt();
+      const after = getActiveWorkflowMeta();
+      if (meta.tabKey !== after.tabKey || meta.workflowKey !== after.workflowKey ||
+          graph !== comfyApp.graph || graphId !== comfyApp.graph?.id) {
+        return { ok: false, error: "导出期间画布已切换，已取消本次导出。" };
+      }
       const inspected = inspectApiPrompt(converted?.output);
       if (!inspected.valid || !inspected.prompt) {
         return {
@@ -1743,7 +1776,9 @@ function setupCanvasBridge(): void {
       return {
         ok: true,
         tabId: XCN_TAB_ID,
-        workflowName: getActiveWorkflowName(),
+        workflowName: meta.workflowName,
+        workflowKey: meta.workflowKey,
+        tabKey: meta.tabKey,
         apiPrompt: inspected.prompt,
         workflow:
           converted?.workflow && typeof converted.workflow === "object"

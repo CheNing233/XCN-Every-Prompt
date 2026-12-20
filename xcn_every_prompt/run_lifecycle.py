@@ -10,12 +10,14 @@ Binds Snapshot lifecycle strictly to a complete ComfyUI execution (`prompt_id`):
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .database import DEFAULT_SNAPSHOT_RETENTION_LIMIT, is_temp_session_id
+from .workflows_fs import normalize_workflow_key
 
 logger = logging.getLogger("xcn_every_prompt.run_lifecycle")
 
@@ -47,7 +49,6 @@ def extract_xcn_targets_from_prompt_graph(
     if not isinstance(prompt_graph, dict):
         return []
     targets: List[Dict[str, Any]] = []
-    seen_sids = set()
 
     for node_id, spec in prompt_graph.items():
         if not isinstance(spec, dict):
@@ -58,12 +59,13 @@ def extract_xcn_targets_from_prompt_graph(
         cstate = _parse_state_dict(inputs.get("composer_state"))
         snapshot_mode = str(cstate.get("snapshot_mode") or "session").strip().lower()
         sid = str(cstate.get("session_id") or "").strip()
-        if snapshot_mode == "final_only" and not sid:
+        if snapshot_mode == "final_only":
+            continue
+        # Keep duplicates through ownership validation. A later node may
+        # contradict the first even though both point at the same session.
+        if not sid and (cstate.get("project_id") or cstate.get("workflow_key")):
             continue
         sid = sid or "default"
-        if sid in seen_sids:
-            continue
-        seen_sids.add(sid)
         targets.append(
             {
                 "node_id": str(node_id),
@@ -83,40 +85,38 @@ class ComfyRunLifecycleManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._installed_servers: set = set()
-        self._active_prompt_id: str = ""
+        self._prompt_graphs: Dict[str, Dict[str, Any]] = {}
         self._cached_graphs: Dict[str, Dict[str, Any]] = {}
         self._active_prompt_sessions: Dict[str, List[str]] = {}
 
-    def get_active_prompt_id(self) -> str:
-        """Best-effort lookup of the currently executing ComfyUI `prompt_id`."""
-        with self._lock:
-            if self._active_prompt_id:
-                return self._active_prompt_id
+    def get_active_prompt_id(self, prompt_graph=None, session_id: str = "") -> str:
+        """Prefer the current Comfy execution context. last_prompt_id survives completion."""
         try:
-            from server import PromptServer  # type: ignore
+            from comfy_execution.utils import get_executing_context
 
-            srv = getattr(PromptServer, "instance", None)
-            if srv is not None:
-                lpid = str(getattr(srv, "last_prompt_id", "") or "").strip()
-                if lpid:
-                    return lpid
-                pq = getattr(srv, "prompt_queue", None)
-                running = getattr(pq, "currently_running", None)
-                if isinstance(running, dict) and running:
-                    first = next(iter(running.values()))
-                    if isinstance(first, (list, tuple)) and len(first) >= 2 and first[1]:
-                        return str(first[1])
-        except Exception:
+            ctx = get_executing_context()
+            if ctx and ctx.prompt_id:
+                return str(ctx.prompt_id)
+        except (ImportError, AttributeError):
             pass
-        return ""
+        with self._lock:
+            if prompt_graph is not None:
+                matches = [pid for pid, graph in self._prompt_graphs.items() if graph is prompt_graph]
+                if len(matches) == 1:
+                    return matches[0]
+            matches = [pid for pid, sids in self._active_prompt_sessions.items()
+                       if not session_id or session_id in sids]
+            if len(matches) > 1:
+                raise ValueError("无法唯一确定当前运行的 prompt_id，已阻止跨运行写入。")
+            return matches[0] if matches else ""
+
+    def accepts_session(self, prompt_id: str, session_id: str) -> bool:
+        with self._lock:
+            return prompt_id not in self._active_prompt_sessions or session_id in self._active_prompt_sessions[prompt_id]
 
     def _lookup_prompt_graph_from_server(self, prompt_id: str) -> Optional[Dict[str, Any]]:
         if not prompt_id:
             return None
-        with self._lock:
-            cached = self._cached_graphs.get(prompt_id)
-            if cached is not None:
-                return cached
         try:
             from server import PromptServer  # type: ignore
 
@@ -139,6 +139,26 @@ class ComfyRunLifecycleManager:
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def binding_matches(db, sid: str, state: Optional[Dict[str, Any]], project_id: str = "") -> bool:
+        state = state or {}
+        session = db.get_session(sid)
+        owner = str((session or {}).get("project_id") or "")
+        pid = str(state.get("project_id") or "").strip()
+        key = str(state.get("workflow_key") or "").strip()
+        if state.get("session_id") and str(state["session_id"]).strip() != sid:
+            return False
+        if owner and state and not (key or pid or project_id):
+            return False
+        if (project_id and project_id != owner) or (pid and pid != owner):
+            return False
+        if key:
+            project = db.get_project(owner) if owner else None
+            expected = str((project or {}).get("workflow_key") or "")
+            if not expected or normalize_workflow_key(key).casefold() != expected.casefold():
+                return False
+        return bool(session) or (not pid and not key and not is_temp_session_id(sid))
 
     @staticmethod
     def _get_retention_limit(pipeline: Any) -> int:
@@ -201,9 +221,6 @@ class ComfyRunLifecycleManager:
         if not pid_run:
             return []
 
-        with self._lock:
-            self._active_prompt_id = pid_run
-
         graph = prompt_graph if isinstance(prompt_graph, dict) else self._lookup_prompt_graph_from_server(pid_run)
         if not isinstance(graph, dict):
             return []
@@ -219,10 +236,31 @@ class ComfyRunLifecycleManager:
 
         from .handoff import build_session_snapshot
 
+        # Reject a mixed graph as a whole before opening any snapshots.
+        valid = all(self.binding_matches(pipeline.db, t["session_id"], t["composer_state"]) for t in targets)
+        owners = {str((pipeline.db.get_session(t["session_id"]) or {}).get("project_id") or "") for t in targets}
+        with self._lock:
+            self._prompt_graphs[pid_run] = graph
+            if not valid or len(owners) != 1:
+                self._active_prompt_sessions[pid_run] = []
+                logger.warning("Ignoring conflicting XCN bindings for prompt %s", pid_run)
+                return []
+            self._active_prompt_sessions[pid_run] = list(dict.fromkeys(t["session_id"] for t in targets))
+            # Nodes mutate PROMPT in place to embed PNG snapshots. Capture the clean
+            # graph now, but only publish it after a successful full execution.
+            if any(owners) and all(
+                t["composer_state"].get("xcn_run_source", "canvas") == "canvas"
+                and not t["composer_state"].get("active_snapshot_override")
+                for t in targets
+            ):
+                self._cached_graphs[pid_run] = copy.deepcopy(graph)
+
         opened: List[Dict[str, Any]] = []
         sids: List[str] = []
         for t in targets:
             sid = t["session_id"]
+            if sid in sids:
+                continue
             sess = pipeline.db.get_session(sid)
             if sess is None:
                 if is_temp_session_id(sid):
@@ -284,12 +322,6 @@ class ComfyRunLifecycleManager:
             )
             opened.append(snap)
             sids.append(sid)
-            # Also update project's cached_api_prompt if bound to a project
-            if eff_pid:
-                try:
-                    pipeline.db.update_project(eff_pid, {"cached_api_prompt": graph})
-                except Exception:
-                    pass
             self._emit_snapshot_event(
                 session_id=sid,
                 project_id=eff_pid,
@@ -299,8 +331,6 @@ class ComfyRunLifecycleManager:
                 reason="run_start",
             )
 
-        with self._lock:
-            self._active_prompt_sessions[pid_run] = sids
         return opened
 
     def on_xcn_node_executed(
@@ -316,6 +346,7 @@ class ComfyRunLifecycleManager:
         outputs: Optional[List[Dict[str, Any]]] = None,
         snapshot: Optional[Dict[str, Any]] = None,
         prompt_graph: Optional[Dict[str, Any]] = None,
+        composer_state: Optional[Dict[str, Any]] = None,
         pipeline: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """Step 2: XCN_EveryPrompt executed -> update active run snapshot with replay outputs (without mutating static session)."""
@@ -324,18 +355,16 @@ class ComfyRunLifecycleManager:
 
             pipeline = get_pipeline()
 
-        pid_run = str(prompt_id or "").strip() or self.get_active_prompt_id()
+        pid_run = str(prompt_id or "").strip() or self.get_active_prompt_id(prompt_graph, session_id)
+        if not self.accepts_session(pid_run, session_id) or not self.binding_matches(
+            pipeline.db, session_id, composer_state, project_id
+        ):
+            return None
         finalize_now = not bool(pid_run)
         if not pid_run:
             import uuid
 
             pid_run = f"direct_{uuid.uuid4().hex[:12]}"
-
-        if project_id and isinstance(prompt_graph, dict):
-            try:
-                pipeline.db.update_project(project_id, {"cached_api_prompt": prompt_graph})
-            except Exception:
-                pass
 
         retention = self._get_retention_limit(pipeline)
         snap = pipeline.db.update_run_snapshot_execution(
@@ -352,12 +381,8 @@ class ComfyRunLifecycleManager:
             finalize_immediately=finalize_now,
             retention_limit=retention,
         )
-        with self._lock:
-            if not finalize_now:
-                lst = self._active_prompt_sessions.setdefault(pid_run, [])
-                if session_id not in lst:
-                    lst.append(session_id)
-
+        if snap["status"] != "running" and not finalize_now:
+            return None
         self._emit_snapshot_event(
             session_id=session_id,
             project_id=str(snap.get("project_id") or project_id or ""),
@@ -385,7 +410,9 @@ class ComfyRunLifecycleManager:
 
             pipeline = get_pipeline()
 
-        pid_run = str(prompt_id or "").strip() or self.get_active_prompt_id()
+        pid_run = str(prompt_id or "").strip() or self.get_active_prompt_id(session_id=session_id)
+        if not self.accepts_session(pid_run, session_id):
+            return None
         retention = self._get_retention_limit(pipeline)
         snap = pipeline.db.append_run_snapshot_echo(
             session_id=session_id,
@@ -422,9 +449,8 @@ class ComfyRunLifecycleManager:
             return []
 
         with self._lock:
-            if self._active_prompt_id == pid_run:
-                self._active_prompt_id = ""
-            self._cached_graphs.pop(pid_run, None)
+            self._prompt_graphs.pop(pid_run, None)
+            graph = self._cached_graphs.pop(pid_run, None)
             self._active_prompt_sessions.pop(pid_run, None)
 
         if pipeline is None:
@@ -440,6 +466,13 @@ class ComfyRunLifecycleManager:
             error_message=error_message,
             retention_limit=retention,
         )
+        if graph and finalized and status == "completed" and all(
+            snap["trigger_source"] != "snapshot_fix" for snap in finalized
+        ):
+            try:
+                pipeline.db.update_project(finalized[0]["project_id"], {"cached_api_prompt": graph})
+            except ValueError as exc:
+                logger.warning("Skipping unverified workflow cache for %s: %s", pid_run, exc)
         for snap in finalized:
             self._emit_snapshot_event(
                 session_id=snap["session_id"],
@@ -450,6 +483,39 @@ class ComfyRunLifecycleManager:
                 reason="run_end",
             )
         return finalized
+
+    def _observe_clientless_queue(self, queue: Any) -> None:
+        """Comfy omits non-broadcast execution events when client_id is absent."""
+        get = getattr(queue, "get", None)
+        done = getattr(queue, "task_done", None)
+        if not callable(get) or not callable(done):
+            return
+
+        def get_item(*args, **kwargs):
+            result = get(*args, **kwargs)
+            try:
+                if result:
+                    item, _ = result
+                    if item[3].get("client_id") is None:
+                        self.on_execution_start(str(item[1]), prompt_graph=item[2])
+            except Exception:
+                logger.exception("Unable to observe clientless prompt start")
+            return result
+
+        def task_done(item_id, history_result, status=None, *args, **kwargs):
+            item = getattr(queue, "currently_running", {}).get(item_id)
+            result = done(item_id, history_result, status, *args, **kwargs)
+            try:
+                if item and item[3].get("client_id") is None:
+                    pid = str(item[1])
+                    completed = getattr(status, "completed", False)
+                    self.on_execution_end(pid, status="completed" if completed else "error")
+            except Exception:
+                logger.exception("Unable to observe clientless prompt completion")
+            return result
+
+        queue.get = get_item
+        queue.task_done = task_done
 
     def install_hooks(self, server_inst: Any) -> bool:
         """Safely hook ComfyUI PromptServer.send_sync to observe full-run lifecycle events."""
@@ -489,6 +555,7 @@ class ComfyRunLifecycleManager:
                     logger.debug("ComfyRunLifecycleManager hook ignored error on %s: %s", event, exc)
                 return orig_send_sync(event, data, sid)
 
+            self._observe_clientless_queue(getattr(server_inst, "prompt_queue", None))
             setattr(server_inst, "send_sync", _wrapped_send_sync)
             self._installed_servers.add(srv_key)
             return True

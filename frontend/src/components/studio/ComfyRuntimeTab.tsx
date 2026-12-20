@@ -1,3 +1,4 @@
+import { matchesProjectCanvas, promptMatchesProject } from "@/lib/comfy-runtime";
 import * as React from "react";
 import {
   AlertTriangle,
@@ -38,6 +39,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { copyPluginImage } from "@/lib/image-copy";
 import { cn } from "@/lib/utils";
+import type { WorkflowProject } from "@/lib/api";
 import type { CanvasTabInfo } from "@/lib/canvas-bridge";
 import {
   MAX_SEED,
@@ -56,6 +58,7 @@ export interface ComfyRuntimeTabProps {
   active: boolean;
   portalContainer?: HTMLElement | null;
   activeSessionId: string;
+  activeProject?: WorkflowProject | null;
   wsConnected: boolean;
   runtimeAvailable: boolean;
   queue: ComfyQueueSnapshot;
@@ -65,6 +68,9 @@ export interface ComfyRuntimeTabProps {
   activeCanvasTab: CanvasTabInfo | null;
   sourceTabId?: string;
   usingLiveCanvas: boolean;
+  usingCachedProjectWorkflow?: boolean;
+  useOverrideTemplate?: boolean;
+  canRunWorkflow?: boolean;
   loadedWorkflow: ComfyLoadedWorkflow | null;
   history: ComfyHistoryEntry[];
   loading: boolean;
@@ -105,6 +111,7 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
   active,
   portalContainer,
   activeSessionId,
+  activeProject = null,
   wsConnected,
   runtimeAvailable,
   queue,
@@ -114,6 +121,9 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
   activeCanvasTab,
   sourceTabId,
   usingLiveCanvas,
+  usingCachedProjectWorkflow = false,
+  useOverrideTemplate = false,
+  canRunWorkflow,
   loadedWorkflow,
   history,
   loading,
@@ -240,9 +250,17 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
               {usingLiveCanvas && activeCanvasTab ? (
                 <Badge variant="secondary" className="gap-1 text-[10.5px] text-success">
                   <Link2 className="h-3 w-3" />
-                  自动关联画布
+                  实时关联画布
                 </Badge>
-              ) : loadedWorkflow ? (
+              ) : usingCachedProjectWorkflow && activeProject ? (
+                <Badge variant="secondary" className="gap-1 text-[10.5px] text-info">
+                  已缓存工作流
+                </Badge>
+              ) : useOverrideTemplate && loadedWorkflow ? (
+                <Badge variant="secondary" className="text-[10.5px]">
+                  {loadedWorkflow.source === "file" ? "API 文件" : "历史模板"}
+                </Badge>
+              ) : !activeProject && loadedWorkflow ? (
                 <Badge variant="secondary" className="text-[10.5px]">
                   {loadedWorkflow.source === "file" ? "API 文件" : "历史模板"}
                 </Badge>
@@ -333,6 +351,8 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                       <button
                         key={t.tabId}
                         type="button"
+                        disabled={Boolean(activeProject && !matchesProjectCanvas(t, activeProject))}
+                        title={t.workflowKey || t.workflowName}
                         onClick={() => onSelectCanvasTab(t.tabId)}
                         className={cn(
                           "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] transition-colors",
@@ -354,7 +374,26 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                 运行时会自动从该 ComfyUI 激活标签页实时提取当前画布工作流，无需导出/导入 JSON。
               </div>
             </div>
-          ) : loadedWorkflow ? (
+          ) : usingCachedProjectWorkflow && activeProject ? (
+            <div className="space-y-1.5 rounded-lg border border-info/40 bg-background px-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-info" aria-hidden="true" />
+                  <span className="truncate font-medium text-foreground" title={activeProject.workflow_key || activeProject.name}>
+                    {activeProject.name}
+                  </span>
+                </div>
+                <Badge variant="secondary" className="text-[10px] text-info">
+                  按会话所属工作流运行
+                </Badge>
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                {canvasTabs.length > 0
+                  ? `当前 ComfyUI 画布打开的是「${canvasTabs[0].workflowName}」，为避免误跑其它工作流，点击运行将执行已缓存的「${activeProject.name}」。`
+                  : `当前未打开「${activeProject.name}」画布，点击运行将直接使用最近一次同步缓存的可执行图。`}
+              </div>
+            </div>
+          ) : (useOverrideTemplate || !activeProject) && loadedWorkflow ? (
             <div className="rounded-lg border border-border/80 bg-background px-3 py-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium text-foreground truncate" title={loadedWorkflow.label}>
@@ -381,6 +420,12 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                 </div>
               </div>
             </div>
+          ) : activeProject ? (
+            <div className="rounded-lg border border-dashed border-warning/40 bg-background/60 px-3 py-3 text-xs text-muted-foreground">
+              {canvasTabs.length > 0
+                ? `当前会话属于工作流「${activeProject.name}」，但画布打开的是「${canvasTabs[0].workflowName}」且「${activeProject.name}」尚未缓存可执行图。请在 ComfyUI 切回并保持打开，或成功运行一次「${activeProject.workflow_key || activeProject.name}」。`
+                : `当前会话属于工作流「${activeProject.name}」，请在 ComfyUI 中打开「${activeProject.workflow_key || activeProject.name}」并保持打开，或成功运行一次以缓存执行图。`}
+            </div>
           ) : (
             <div className="rounded-lg border border-dashed border-border bg-background/60 px-3 py-3 text-xs text-muted-foreground">
               未检测到同浏览器中打开的 ComfyUI 画布标签页。推荐从 ComfyUI 节点上的 <strong className="text-foreground">Web APP</strong> 按钮打开本页以自动关联，或从下方运行历史中选一条模板。
@@ -390,7 +435,7 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-4">
               <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-muted-foreground">
-                <Switch checked={bindSession} onCheckedChange={onBindSessionChange} />
+                <Switch disabled={Boolean(activeProject)} checked={bindSession} onCheckedChange={onBindSessionChange} />
                 <span>
                   绑定当前会话
                   <span className="ml-1 font-mono text-[10.5px] text-foreground/80">
@@ -488,7 +533,11 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
               <Button
                 size="sm"
                 variant="default"
-                disabled={(!usingLiveCanvas && !loadedWorkflow) || submitting || !runtimeAvailable}
+                disabled={
+                  !(canRunWorkflow ?? (usingLiveCanvas || usingCachedProjectWorkflow || Boolean(loadedWorkflow))) ||
+                  submitting ||
+                  !runtimeAvailable
+                }
                 onClick={() => void onRunWorkflow()}
               >
                 {submitting ? (
@@ -501,9 +550,9 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
               <Button
                 size="sm"
                 variant={isRunning ? "destructive" : "outline"}
-                disabled={!runtimeAvailable}
+                disabled={!runtimeAvailable || (!queue.running.length && !progress?.promptId)}
                 onClick={() => void onInterrupt()}
-                title="中断当前 ComfyUI 执行"
+                title="中断当前会话的执行"
               >
                 <Square className="h-3 w-3" />
                 中断
@@ -546,7 +595,7 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
               ) : (
                 <WifiOff className="h-4 w-4 text-muted-foreground" />
               )}
-              <h2 className="text-xs font-semibold text-foreground">ComfyUI 队列状态</h2>
+              <h2 className="text-xs font-semibold text-foreground">当前会话的 ComfyUI 队列</h2>
               <Badge variant="pill" className="text-[10.5px] tabular-nums">
                 运行中 {queue.running.length} · 等待 {queue.pending.length}
               </Badge>
@@ -874,6 +923,8 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                           <Button
                             size="xs"
                             variant={isSelected ? "secondary" : "outline"}
+                            disabled={Boolean(activeProject && !promptMatchesProject(entry.apiPrompt, activeProject))}
+                            title={activeProject ? "只能使用当前会话所属工作流的模板" : undefined}
                             onClick={() => onSelectHistoryAsWorkflow(entry)}
                           >
                             {isSelected ? "当前模板" : "设为模板"}
@@ -881,7 +932,9 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={submitting || !runtimeAvailable}
+                            disabled={submitting || !runtimeAvailable || Boolean(activeProject &&
+                              !promptMatchesProject(entry.apiPrompt, activeProject))}
+                            title={activeProject ? "只能重新运行当前会话所属工作流的历史记录" : undefined}
                             onClick={() =>
                               void onRunWorkflow(entry.apiPrompt!, `历史 #${entry.number || entry.promptId.slice(0, 8)}`)
                             }

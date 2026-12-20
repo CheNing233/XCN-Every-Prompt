@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 
-from .config import ConfigManager, get_config_manager
+from .config import ConfigManager, get_config_manager, normalize_llm_provider
 from .prompt_ops import (
     apply_rules,
     extract_tag_core,
@@ -894,7 +894,7 @@ class ToriiGateProcessor(_BaseLLMProcessor):
         llm: Any,
         supports_vision: bool,
     ) -> None:
-        provider = str(profile.get("provider") or "llama_cpp_subprocess")
+        provider = normalize_llm_provider(profile.get("provider"))
         proto: BadgeProtocol = "API" if provider == "openai_api" else "GGUF"
         display = str(profile.get("name") or profile_id or "ToriiGate")
         spec = ProcessorSpec(
@@ -934,7 +934,7 @@ class LocalLLMProcessor(_BaseLLMProcessor):
         llm: Any,
         supports_vision: bool,
     ) -> None:
-        provider = str(profile.get("provider") or "llama_cpp_subprocess")
+        provider = normalize_llm_provider(profile.get("provider"))
         proto: BadgeProtocol = "LOCAL" if provider == "transformers_local" else "GGUF"
         display = str(profile.get("name") or profile_id or "Local LLM")
         if profile_override and profile_override.get("model_path") and not profile.get("name"):
@@ -1032,7 +1032,7 @@ def _resolve_file_profile_override(model_key: str, config_manager: ConfigManager
     )
     if matched:
         return {
-            "provider": "transformers_local" if matched.get("format") == "transformers" else "llama_cpp_subprocess",
+            "provider": "transformers_local" if matched.get("format") == "transformers" else "llama_server",
             "model_path": matched["path"],
             "mmproj_path": matched.get("mmproj_path") or "",
             "name": matched["name"],
@@ -1116,7 +1116,7 @@ def resolve_processor(
         supports_vision = bool(llm.profile_supports_vision(profile)) if llm is not None else bool(
             profile.get("supports_vision", False) or profile.get("mmproj_path")
         )
-        provider = str(profile.get("provider") or "llama_cpp_subprocess")
+        provider = normalize_llm_provider(profile.get("provider"))
         if _is_toriigate_profile(profile) or profile.get("context_policy") == "single_turn":
             return ToriiGateProcessor(
                 engine_id=eng,

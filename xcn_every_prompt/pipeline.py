@@ -1302,7 +1302,7 @@ class PromptPipeline:
         latest_snap_seed: Optional[int] = None
         if overlay_latest_snapshot and messages_override is None:
             latest_snap = self.db.get_latest_run_snapshot(session_id)
-            if latest_snap is not None:
+            if latest_snap is not None and latest_snap.get("status") in ("completed", "running"):
                 latest_snap_id = int(latest_snap["id"])
                 latest_snap_seed = int(latest_snap.get("seed") or 0)
                 replayed_list = latest_snap.get("replayed_messages") or []
@@ -3033,6 +3033,10 @@ class PromptPipeline:
                     replayed_ids.add(mid)
 
                 except Exception as exc:
+                    # A user interrupt must reach ComfyUI's interrupted path even
+                    # for a step configured to fall back to its last good result.
+                    if isinstance(exc, InterruptedError) or type(exc).__name__ == "InterruptProcessingException":
+                        raise
                     diag = dict(getattr(exc, "diagnostic", None) or {})
                     code = str(diag.get("code") or ("MISSING_IMAGE" if "MISSING_IMAGE" in str(exc) else "EXECUTION_ERROR"))
                     diag.setdefault("ok", False)

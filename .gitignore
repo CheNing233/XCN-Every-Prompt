@@ -20,6 +20,8 @@ venv/
 /models/
 
 # User-configurable resources (keep directory READMEs & upstream tag submodules tracked; ignore local user data & binaries)
+resources/bin/*
+!resources/bin/README.md
 resources/skills/*
 !resources/skills/README.md
 resources/wildcards/*

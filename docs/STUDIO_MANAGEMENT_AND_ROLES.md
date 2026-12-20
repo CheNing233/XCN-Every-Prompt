@@ -48,9 +48,8 @@
 
 | 预设名称 | 底层协议 | 自动预填项 | 典型用途 |
 | :--- | :--- | :--- | :--- |
-| Local GGUF（子进程 0 残留） | `llama_cpp_subprocess` | `n_ctx=4096`、`n_gpu_layers=-1`、推理后退出回收显存 | 本机 16 GB 显存下安全运行 7B 至 12B 量化模型 |
-| Local GGUF（同进程快启） | `llama_cpp_inprocess` | 自动卸载开关开启 | 高频连续对话，减少子进程启停开销 |
-| ToriiGate 单轮反推 | `llama_cpp_subprocess` | `context_policy=single_turn`、`image_cardinality=take_first` | 专注单图识图与单轮提示词改写 |
+| Local GGUF · llama-server | `llama_server` | `n_ctx=4096`、`n_gpu_layers=-1`、托管官方 C++ `llama-server` 走本机 HTTP/SSE | 本机显存下直接运行量化模型并按空闲 TTL / 出图前回收显存 |
+| ToriiGate 单轮反推 | `llama_server` | `context_policy=single_turn`、`image_cardinality=take_first` | 专注单图识图与单轮提示词改写 |
 | LM Studio 本地服务 | `openai_api` | `base_url=http://127.0.0.1:1234/v1`、`post_unload_hook=lms_unload_all` | 一键接入本机 LM Studio 并自动卸载显存 |
 | Ollama 本地服务 | `openai_api` | `base_url=http://127.0.0.1:11434/v1`、`post_unload_hook=ollama_keep_alive_0` | 一键接入本机 Ollama 并在推理后释放显存 |
 | OpenAI 兼容远程 API | `openai_api` | `post_unload_hook=none`、远程 Base URL 与 API Key | 接入 OpenAI、DeepSeek 或中转 Chat Completions |

@@ -58,6 +58,7 @@ export interface PluginDirectoriesSummary {
   resources_root?: string;
   runtime_root?: string;
   resources?: {
+    llama_cpp_bin?: string;
     skills?: string;
     wildcards?: string;
     tags?: string;
@@ -87,7 +88,6 @@ export interface LlmProfile {
   provider: string;
   model_path?: string;
   mmproj_path?: string;
-  chat_handler?: string;
   base_url?: string;
   api_key?: string;
   model?: string;
@@ -176,6 +176,7 @@ export interface XcnConfig {
   paths: {
     auto_discover_comfy_assets: boolean;
     auto_discover_lmstudio: boolean;
+    llama_server_path?: string;
     extra_llm_dirs: string[];
     extra_tagger_dirs: string[];
     extra_wildcard_dirs: string[];
@@ -594,6 +595,7 @@ export interface ChatMessageMeta {
   stopped?: boolean;
   streaming?: boolean;
   stream_stage?: string;
+  stream_stage_message?: string;
   stream_id?: string;
   snapshot_replayed?: boolean;
   live_snapshot_id?: number;
@@ -964,9 +966,42 @@ export interface PluginUpdateSyncResponse extends ApiBaseResponse {
   status?: PluginUpdateStatusResponse;
 }
 
+export interface LlamaServerStatus {
+  found: boolean;
+  path?: string;
+  source?: "config" | "env" | "plugin_bin" | "path" | "missing" | string;
+  bin_dir?: string;
+  tag?: string;
+  backend?: string;
+  version?: string;
+  auto_install?: boolean;
+  error?: string;
+}
+
+export interface LlamaServerInstallState {
+  installing: boolean;
+  stage: string;
+  percent: number;
+  downloaded_mb?: number;
+  total_mb?: number;
+  tag?: string;
+  backend?: string;
+  asset?: string;
+  message?: string;
+  error?: string;
+  updated_at?: number;
+}
+
+export interface LlamaRuntimeStatusResponse extends ApiBaseResponse {
+  llama_server: LlamaServerStatus;
+  install_state: LlamaServerInstallState;
+  message?: string;
+}
+
 export interface ConfigResponse extends ApiBaseResponse {
   config: XcnConfig;
   directories?: PluginDirectoriesSummary;
+  llama_server?: LlamaServerStatus;
   llm_models: LlmModelInfo[];
   tagger_models: TaggerModelInfo[];
   skills?: SkillItem[];
@@ -1129,6 +1164,8 @@ export type ChatStreamEvent =
       stage: string;
       cached_in_vram?: boolean;
       size_mb?: number;
+      percent?: number;
+      message?: string;
     }
   | {
       type: "agent_delta";
@@ -2303,6 +2340,13 @@ export const xcnApi = {
     target?: "ram" | "vram";
   }) =>
     request<PreloadLlmResponse>("/llm/preload", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getLlamaRuntimeStatus: () =>
+    request<LlamaRuntimeStatusResponse>("/llm/runtime_status"),
+  installLlamaRuntime: (payload: { backend?: "auto" | "cuda" | "vulkan" | "cpu"; force?: boolean } = {}) =>
+    request<LlamaRuntimeStatusResponse>("/llm/install_runtime", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

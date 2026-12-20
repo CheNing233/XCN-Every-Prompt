@@ -14,6 +14,8 @@ const CHANNEL_NAME = "xcn_every_prompt_canvas_bridge";
 export interface CanvasTabInfo {
   tabId: string;
   workflowName: string;
+  workflowKey: string;
+  tabKey: string;
   nodeCount: number;
   xcnNodeIds: string[];
   echoNodeIds: string[];
@@ -28,6 +30,8 @@ export type CanvasExportResult =
       ok: true;
       tabId: string;
       workflowName: string;
+      workflowKey: string;
+      tabKey: string;
       apiPrompt: ComfyApiPrompt;
       workflow?: Record<string, unknown>;
       nodeCount: number;
@@ -182,7 +186,7 @@ export function createCanvasBridgeClient(opts: {
   const tabsMap = new Map<string, CanvasTabInfo>();
   const pendingExports = new Map<
     string,
-    { resolve: (res: CanvasExportResult) => void; timer: number }
+    { resolve: (res: CanvasExportResult) => void; timer: number; targetTabId: string }
   >();
 
   const emitSortedTabs = () => {
@@ -215,7 +219,7 @@ export function createCanvasBridgeClient(opts: {
       }
     } else if (data.type === "canvas_export_prompt_reply" && data.reqId && data.result) {
       const pending = pendingExports.get(data.reqId);
-      if (pending) {
+      if (pending && (!data.result.ok || data.result.tabId === pending.targetTabId)) {
         window.clearTimeout(pending.timer);
         pendingExports.delete(data.reqId);
         pending.resolve(data.result);
@@ -245,7 +249,7 @@ export function createCanvasBridgeClient(opts: {
           error: "关联的 ComfyUI 标签页未响应，请确认原画布标签页仍处于打开状态",
         });
       }, timeoutMs);
-      pendingExports.set(reqId, { resolve, timer });
+      pendingExports.set(reqId, { resolve, timer, targetTabId });
       try {
         const req: BridgeMessage = {
           type: "canvas_export_prompt",
@@ -269,11 +273,16 @@ export function createCanvasBridgeClient(opts: {
   document.addEventListener("visibilitychange", onVis);
 
   ping();
+  const heartbeat = window.setInterval(() => {
+    emitSortedTabs();
+    ping();
+  }, 15000);
 
   return {
     ping,
     exportPromptFromTab,
     dispose: () => {
+      window.clearInterval(heartbeat);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVis);
       for (const [, p] of pendingExports.entries()) {

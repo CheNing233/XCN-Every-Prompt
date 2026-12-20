@@ -1,3 +1,4 @@
+import { matchesProjectCanvas } from "@/lib/comfy-runtime";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import {
@@ -100,15 +101,6 @@ function extractSnapSummary(snap: RunSnapshotItem): string {
     }
   }
   return "";
-}
-
-function normalizeMatchName(raw: string): string {
-  return String(raw || "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^workflows\//i, "")
-    .replace(/\.json$/i, "")
-    .toLowerCase();
 }
 
 export function ProjectSidebar({
@@ -277,16 +269,6 @@ export function ProjectSidebar({
 
   // Clear all temporary projects confirmation
   const [clearTempOpen, setClearTempOpen] = React.useState(false);
-
-  const onlineWorkflowNames = React.useMemo(() => {
-    const set = new Set<string>();
-    for (const tab of liveCanvasTabs) {
-      if (tab.workflowName) {
-        set.add(normalizeMatchName(tab.workflowName));
-      }
-    }
-    return set;
-  }, [liveCanvasTabs]);
 
   const persistentProjects = React.useMemo(
     () => projects.filter((p) => !p.is_temporary),
@@ -1008,11 +990,7 @@ export function ProjectSidebar({
     const activeItems = items.filter((s) => !s.archived);
     const archivedItems = items.filter((s) => s.archived);
     const showArch = Boolean(showArchivedByProject[proj.id]) || Boolean(q);
-    const isOnline =
-      !proj.is_temporary &&
-      !proj.disconnected &&
-      (onlineWorkflowNames.has(normalizeMatchName(proj.workflow_key)) ||
-        onlineWorkflowNames.has(normalizeMatchName(proj.name)));
+    const isOnline = liveCanvasTabs.some((tab) => matchesProjectCanvas(tab, proj));
     const isActiveProj = proj.id === activeProjectId;
 
     return (

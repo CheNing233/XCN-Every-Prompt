@@ -20,7 +20,9 @@ from xcn_every_prompt.processors import list_active_processors
 from xcn_every_prompt.template_engine import prepare_q_payload
 from xcn_every_prompt.wildcards import WildcardEngine
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+# Preserve a mapped checkout path so esbuild can resolve entries without
+# traversing unrelated ancestors of the physical directory on Windows.
+REPO_ROOT = Path(__file__).absolute().parent.parent
 FRONTEND_DIR = REPO_ROOT / "frontend"
 
 
@@ -498,7 +500,7 @@ def test_processor_catalog_active_mention_and_bundle_event_markers(tmp_path):
           allowUnmanagedLocalModels: true,
         });
         const withRole = mod.buildProcessorCatalog({
-          profiles: [{ id: "qwen-role", name: "Qwen 角色", provider: "llama_cpp_subprocess", model_path: "/models/Qwen3-8B-Q8_0.gguf", enabled: true }],
+          profiles: [{ id: "qwen-role", name: "Qwen 角色", provider: "llama_server", model_path: "/models/Qwen3-8B-Q8_0.gguf", enabled: true }],
           taggerRoles: [{ id: "wd-role", name: "反推角色", model: "wd-eva02.onnx", enabled: true }],
           llmModels: [{ name: "Qwen3-8B-Q8_0.gguf", path: "/models/Qwen3-8B-Q8_0.gguf", format: "gguf", size_gb: 8.5 }, { name: "Other-Model.gguf", path: "/models/Other-Model.gguf", format: "gguf", size_gb: 4.2 }],
           taggerModels: [{ name: "wd-eva02.onnx", backend: "onnx", size_mb: 350 }, { name: "unadded-wd.onnx", backend: "onnx", size_mb: 200 }],

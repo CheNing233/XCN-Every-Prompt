@@ -2,6 +2,7 @@
 
 Plugin directory architecture:
   - `resources/` : All user-configurable resources at one unified hierarchy level
+      - `resources/bin/llama.cpp/` Official `llama-server` executable & runtime DLLs
       - `resources/skills/`        Instruction templates (*.md / *.json / *.txt)
       - `resources/wildcards/`     Wildcard lists (*.txt)
       - `resources/tags/`          Tag CSV dictionaries, `custom_tags.csv`, and `repos/`
@@ -40,6 +41,8 @@ RESOURCES_DIR = PLUGIN_ROOT / "resources"
 RUNTIME_DIR = PLUGIN_ROOT / "runtime"
 
 # Configurable resource directories (all unified under `resources/`)
+BIN_DIR = RESOURCES_DIR / "bin"
+LLAMA_CPP_BIN_DIR = BIN_DIR / "llama.cpp"
 SKILLS_DIR = RESOURCES_DIR / "skills"
 WILDCARDS_DIR = RESOURCES_DIR / "wildcards"
 TAGS_DIR = RESOURCES_DIR / "tags"
@@ -78,6 +81,14 @@ class PluginLayout:
     flat_db_path: bool = False
 
     # --- Configurable Resources ---
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.resources_dir / "bin"
+
+    @property
+    def llama_cpp_bin_dir(self) -> Path:
+        return self.bin_dir / "llama.cpp"
 
     @property
     def skills_dir(self) -> Path:
@@ -160,6 +171,8 @@ class PluginLayout:
     def all_resource_directories(self) -> List[Path]:
         return [
             self.resources_dir,
+            self.bin_dir,
+            self.llama_cpp_bin_dir,
             self.skills_dir,
             self.wildcards_dir,
             self.tags_dir,
@@ -203,6 +216,7 @@ class PluginLayout:
             "resources_root": str(self.resources_dir),
             "runtime_root": str(self.runtime_dir),
             "resources": {
+                "llama_cpp_bin": str(self.llama_cpp_bin_dir),
                 "skills": str(self.skills_dir),
                 "wildcards": str(self.wildcards_dir),
                 "tags": str(self.tags_dir),

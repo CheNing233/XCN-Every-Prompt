@@ -474,6 +474,10 @@ export function buildLiveSessionDisplayMessages(
   latestSnapshot: RunSnapshotItem | null,
   trialOverlay?: LiveTrialOverlay | null
 ): ChatMessage[] {
+  if (latestSnapshot && (latestSnapshot.status === "error" || latestSnapshot.status === "interrupted" ||
+      liveMessages.some((m) => m.session_id && m.session_id !== latestSnapshot?.session_id))) {
+    latestSnapshot = null;
+  }
   const activeTrial =
     trialOverlay && Array.isArray(trialOverlay.replayedMessages) && trialOverlay.replayedMessages.length > 0
       ? trialOverlay
@@ -559,6 +563,8 @@ export function resolveLiveOutputsWithSnapshot(
   if (opts?.trialActive || assembled?.trial_cached) return baseOutputs;
   if (
     !latestSnapshot ||
+    latestSnapshot.status === "error" || latestSnapshot.status === "interrupted" ||
+    (assembled?.session?.id && assembled.session.id !== latestSnapshot.session_id) ||
     !Array.isArray(latestSnapshot.outputs) ||
     latestSnapshot.outputs.length === 0
   ) {

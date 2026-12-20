@@ -39,7 +39,6 @@ import {
 } from "@/lib/canvas-bridge";
 import {
   cancelComfyQueueItems,
-  clearComfyPendingQueue,
   computeNextSeedAfterRun,
   connectComfyWebSocket,
   deleteComfyHistoryItems,
@@ -48,7 +47,11 @@ import {
   generateRandomSeed,
   inspectApiPrompt,
   interruptComfyExecution,
+  matchesProjectCanvas,
   normalizeSeedControlMode,
+  promptMatchesProject,
+  selectCanvasTab,
+  type SessionRunDraft,
   submitComfyPrompt,
   type ComfyApiPrompt,
   type ComfyHistoryEntry,
@@ -233,6 +236,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const activeSessionIdRef = React.useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
 
+  const runDraftRef = React.useRef<SessionRunDraft | null>(null);
+  const selectionSeq = React.useRef(0);
+  const projectsSeq = React.useRef(0);
   const [projects, setProjects] = React.useState<WorkflowProject[]>([]);
   const [allSessions, setAllSessions] = React.useState<ChatSession[]>([]);
   const allSessionsRef = React.useRef<ChatSession[]>(allSessions);
@@ -251,6 +257,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const [snapshotsBySession, setSnapshotsBySession] = React.useState<
     Record<string, SessionSnapshotsBucket>
   >({});
+  const snapshotsOpenRef = React.useRef(snapshotsBySession);
+  snapshotsOpenRef.current = snapshotsBySession;
   const inFlightSnapshotsRef = React.useRef<Set<string>>(new Set());
   const snapshotLoadSeqRef = React.useRef<Record<string, number>>({});
   const [snapshotActionBusy, setSnapshotActionBusy] = React.useState(false);
@@ -281,7 +289,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       setSnapshotsBySession((prev) => ({
         ...prev,
         [clean]: {
-          items: res.items || [],
+          items: (res.items || []).filter((snap) => snap.session_id === clean),
           loaded: true,
           loading: false,
         },
@@ -323,6 +331,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     }
     const unsub = binding.subscribeState?.(() => {
       const next = binding.getState();
+      if (next.composer_state.session_id !== activeSessionIdRef.current) return;
       if (typeof next.seed === "number" && Number.isFinite(next.seed)) {
         setSeed((prev) => {
           const clean = Math.max(0, Math.floor(next.seed));
@@ -340,6 +349,10 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   React.useEffect(() => {
     if (!isOpen || !activeSessionId) return;
     void loadSessionSnapshots(activeSessionId);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadSessionSnapshots(activeSessionId);
+    }, 8000);
+    return () => window.clearInterval(timer);
   }, [isOpen, activeSessionId, snapshotRefreshTick, loadSessionSnapshots]);
 
   // Local UI state for inspecting a run snapshot (does NOT hijack live runs or top-right "运行")
@@ -366,6 +379,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   });
 
   const refreshProjectsAndSessions = React.useCallback(async () => {
+    const seq = ++projectsSeq.current;
     setProjectsLoading(true);
     try {
       const [projRes, sessRes] = await Promise.all([
@@ -374,15 +388,20 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       ]);
       const pItems = projRes.items || [];
       const sItems = sessRes.items || [];
+      const curSid = activeSessionIdRef.current;
+      if (curSid && !sItems.some((s) => s.id === curSid)) {
+        const detail = await xcnApi.getSession(curSid, { create: false }).catch(() => null);
+        if (detail?.session) sItems.push(detail.session);
+      }
+      if (seq !== projectsSeq.current) return;
       setProjects(pItems);
       setAllSessions(sItems);
-      const curSid = activeSessionIdRef.current;
       if (curSid) {
         const matchedSess = sItems.find((s) => s.id === curSid);
         if (matchedSess?.project_id) {
           setActiveProjectId(matchedSess.project_id);
         }
-      } else if (sItems.length > 0 && !activeSessionIdRef.current) {
+      } else if (sItems.length > 0 && !activeSessionIdRef.current && selectionSeq.current === 0) {
         const first = sItems[0];
         setActiveSessionId(first.id);
         if (first.project_id) setActiveProjectId(first.project_id);
@@ -390,13 +409,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     } catch {
       // ignore offline
     } finally {
-      setProjectsLoading(false);
+      if (seq === projectsSeq.current) setProjectsLoading(false);
     }
   }, []);
 
   const activeProject = React.useMemo<WorkflowProject | null>(() => {
     const curSess = allSessions.find((s) => s.id === activeSessionId);
-    const pid = curSess?.project_id || activeProjectId;
+    const pid = curSess ? curSess.project_id : activeProjectId;
     if (!pid) return null;
     return projects.find((p) => p.id === pid) || null;
   }, [allSessions, activeSessionId, activeProjectId, projects]);
@@ -415,11 +434,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         setViewingSnapshotId(null);
         setViewingSnapshotUnlockSeed(false);
       }
+      selectionSeq.current += 1;
+      activeSessionIdRef.current = clean;
       setActiveSessionId(clean);
       const matched = allSessionsRef.current.find((s) => s.id === clean);
-      if (matched?.project_id) {
-        setActiveProjectId(matched.project_id);
-      }
+      if (matched) setActiveProjectId(matched.project_id || "");
+      else if (clean) void refreshProjectsAndSessions();
       if (mode === "standalone" && typeof window !== "undefined") {
         try {
           const url = new URL(window.location.href);
@@ -434,7 +454,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
       }
     },
-    [mode]
+    [mode, refreshProjectsAndSessions]
   );
 
   const handleToggleSidebar = React.useCallback(() => {
@@ -456,15 +476,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   // ComfyUI loosely-coupled runtime state
   const [wsConnected, setWsConnected] = React.useState(false);
   const [runtimeAvailable, setRuntimeAvailable] = React.useState(true);
-  const [comfyQueue, setComfyQueue] = React.useState<ComfyQueueSnapshot>({ running: [], pending: [] });
-  const [queueRemaining, setQueueRemaining] = React.useState(0);
-  const [comfyProgress, setComfyProgress] = React.useState<ComfyLiveProgress | null>(null);
+  const [globalQueue, setComfyQueue] = React.useState<ComfyQueueSnapshot>({ running: [], pending: [] });
+  const [globalProgress, setComfyProgress] = React.useState<ComfyLiveProgress | null>(null);
   const [comfyHistory, setComfyHistory] = React.useState<ComfyHistoryEntry[]>([]);
   const [comfyLoading, setComfyLoading] = React.useState(false);
   const [comfySubmitting, setComfySubmitting] = React.useState(false);
   const [canvasTabs, setCanvasTabs] = React.useState<CanvasTabInfo[]>([]);
   const [selectedCanvasTabId, setSelectedCanvasTabId] = React.useState<string | null>(null);
-  const [useOverrideTemplate, setUseOverrideTemplate] = React.useState(false);
+  const [wantsTemplate, setUseOverrideTemplate] = React.useState(false);
   const [loadedWorkflow, setLoadedWorkflow] = React.useState<ComfyLoadedWorkflow | null>(null);
   const userClearedWorkflowRef = React.useRef(false);
   const canvasBridgeRef = React.useRef<CanvasBridgeClient | null>(null);
@@ -502,39 +521,50 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const seedControlRef = React.useRef<SeedControlMode>(seedControl);
   seedControlRef.current = seedControl;
 
-  const activeCanvasTab = React.useMemo<CanvasTabInfo | null>(() => {
-    if (canvasTabs.length === 0) return null;
-    if (selectedCanvasTabId) {
-      const picked = canvasTabs.find((t) => t.tabId === selectedCanvasTabId);
-      if (picked) return picked;
+  // Reset manual tab/template override whenever user switches to a session belonging to another workflow
+  const lastActiveProjectIdRef = React.useRef<string>(activeProject?.id || "");
+  React.useEffect(() => {
+    const nextPid = activeProject?.id || "";
+    if (nextPid !== lastActiveProjectIdRef.current) {
+      lastActiveProjectIdRef.current = nextPid;
+      setSelectedCanvasTabId(null);
+      setUseOverrideTemplate(false);
     }
-    // Prefer a live ComfyUI tab matching the active session's bound Workflow Project!
-    if (activeProject && !activeProject.disconnected) {
-      const normKey = String(activeProject.workflow_key || "")
-        .replace(/\\/g, "/")
-        .replace(/^workflows\//i, "")
-        .replace(/\.json$/i, "")
-        .toLowerCase();
-      const normName = String(activeProject.name || "").trim().toLowerCase();
-      const matched = canvasTabs.find((t) => {
-        const tn = String(t.workflowName || "")
-          .replace(/\\/g, "/")
-          .replace(/^workflows\//i, "")
-          .replace(/\.json$/i, "")
-          .toLowerCase();
-        return Boolean(tn && (tn === normKey || tn === normName));
-      });
-      if (matched) return matched;
-    }
-    if (sourceTabId) {
-      const fromSource = canvasTabs.find((t) => t.tabId === sourceTabId);
-      if (fromSource) return fromSource;
-    }
-    const withXcn = canvasTabs.find((t) => t.xcnNodeIds.length > 0);
-    return withXcn || canvasTabs[0] || null;
-  }, [canvasTabs, selectedCanvasTabId, activeProject, sourceTabId]);
+  }, [activeProject?.id]);
+
+  const submittedSessions = React.useRef(new Map<string, string>());
+  const belongsToSession = (item: ComfyQueueSnapshot["running"][number]) =>
+    item.sessionIds.includes(activeSessionId) || submittedSessions.current.get(item.promptId) === activeSessionId;
+  const comfyQueue: ComfyQueueSnapshot = {
+    running: globalQueue.running.filter(belongsToSession),
+    pending: globalQueue.pending.filter(belongsToSession),
+  };
+  const queueRemaining = comfyQueue.running.length + comfyQueue.pending.length;
+  const comfyProgress = globalProgress?.promptId && (
+    submittedSessions.current.get(globalProgress.promptId) === activeSessionId ||
+    comfyQueue.running.some((row) => row.promptId === globalProgress.promptId)
+  ) ? globalProgress : null;
+  const selectedSession = allSessions.find((s) => s.id === activeSessionId);
+  const ownershipReady = Boolean(selectedSession && (!selectedSession.project_id || activeProject));
+  const useOverrideTemplate = Boolean(wantsTemplate && loadedWorkflow &&
+    (!activeProject || promptMatchesProject(loadedWorkflow.prompt, activeProject)));
+  const activeCanvasTab = ownershipReady
+    ? selectCanvasTab(canvasTabs, activeProject, selectedCanvasTabId, sourceTabId)
+    : null;
+  const canWriteHost = React.useCallback(() => {
+    const host = binding?.getState().composer_state;
+    return Boolean(host && host.session_id === activeSessionIdRef.current &&
+      (host.project_id || "") === (activeProject?.id || ""));
+  }, [binding, activeProject?.id]);
 
   const usingLiveCanvas = Boolean(activeCanvasTab && !useOverrideTemplate);
+  const usingCachedProjectWorkflow = Boolean(
+    !useOverrideTemplate &&
+      !usingLiveCanvas &&
+      activeProject &&
+      !activeProject.disconnected &&
+      activeProject.has_cached_api_prompt
+  );
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -738,7 +768,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       if (qRes.status === "fulfilled") {
         okAny = true;
         setComfyQueue(qRes.value);
-        setQueueRemaining(qRes.value.running.length + qRes.value.pending.length);
       }
       if (hRes.status === "fulfilled") {
         okAny = true;
@@ -827,7 +856,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               nextSessionId,
             }));
           }
-          if (reason === "echo") {
+          if (reason === "echo" && sid === activeSessionIdRef.current) {
             const actorName = String(
               (data.actor as Record<string, unknown> | undefined)?.name || "工作流回流"
             );
@@ -848,15 +877,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       });
       es.addEventListener("xcn.snapshot_updated", (ev) => {
         let evSid = "";
-        let evReason = "";
         try {
           const parsed = JSON.parse((ev as MessageEvent).data || "{}") as Record<string, unknown>;
           evSid = String(parsed.session_id || "").trim();
-          evReason = String(parsed.reason || "").trim();
         } catch {
           // ignore
         }
-        if (isDuplicateRealtimeEvent(`snapshot|${evSid}|${evReason}`)) return;
+        if (evSid && evSid !== activeSessionIdRef.current && !snapshotsOpenRef.current[evSid]?.loaded) return;
         if (evSid) {
           void loadSessionSnapshots(evSid, true);
         } else {
@@ -889,7 +916,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
       },
       onQueueRemaining: (remaining) => {
-        setQueueRemaining(remaining);
         if (remaining === 0) setComfyProgress(null);
         scheduleComfyRefresh(200);
       },
@@ -917,8 +943,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       onExecuted: () => {
         scheduleComfyRefresh(300);
       },
-      onExecutionError: ({ exception_message }) => {
+      onExecutionError: ({ exception_message, prompt_id }) => {
         setComfyProgress(null);
+        if (!prompt_id || submittedSessions.current.get(prompt_id) !== activeSessionIdRef.current) {
+          scheduleComfyRefresh(250);
+          return;
+        }
         showToast(
           `工作流执行失败${exception_message ? `：${exception_message}` : ""}`,
           true
@@ -950,8 +980,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       },
       onXcnSnapshotUpdated: (data) => {
         const evSid = String(data?.session_id || "").trim();
-        const evReason = String(data?.reason || "").trim();
-        if (isDuplicateRealtimeEvent(`snapshot|${evSid}|${evReason}`)) return;
+        if (evSid && evSid !== activeSessionIdRef.current && !snapshotsOpenRef.current[evSid]?.loaded) return;
         if (evSid) {
           void loadSessionSnapshots(evSid, true);
         } else {
@@ -1019,11 +1048,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       } catch {
         // ignore
       }
-      if (binding?.setState) {
+      if (binding?.setState && canWriteHost()) {
         binding.setState({ seed: clean });
       }
     },
-    [binding]
+    [binding, canWriteHost]
   );
 
   const handleSeedControlChange = React.useCallback(
@@ -1036,11 +1065,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       } catch {
         // ignore
       }
-      if (binding?.setState) {
+      if (binding?.setState && canWriteHost()) {
         binding.setState({ control_after_generate: clean });
       }
     },
-    [binding]
+    [binding, canWriteHost]
   );
 
   const handleImportWorkflowFile = React.useCallback(async (file: File) => {
@@ -1050,6 +1079,10 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       const inspected = inspectApiPrompt(parsed);
       if (!inspected.valid || !inspected.prompt) {
         showToast(inspected.error || "无效的工作流 JSON 文件", true);
+        return;
+      }
+      if (activeProject && !promptMatchesProject(inspected.prompt, activeProject)) {
+        showToast("导入的模板不属于当前工作流，已取消加载。", true);
         return;
       }
       userClearedWorkflowRef.current = false;
@@ -1067,7 +1100,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     } catch (err) {
       showToast(`解析工作流失败：${err instanceof Error ? err.message : String(err)}`, true);
     }
-  }, []);
+  }, [activeProject]);
 
   const handleClearLoadedWorkflow = React.useCallback(() => {
     userClearedWorkflowRef.current = true;
@@ -1094,6 +1127,10 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       showToast("该历史记录不含可执行 API 图数据", true);
       return;
     }
+    if (activeProject && !promptMatchesProject(entry.apiPrompt, activeProject)) {
+      showToast("该历史模板不属于当前会话的工作流。", true);
+      return;
+    }
     userClearedWorkflowRef.current = false;
     setUseOverrideTemplate(true);
     setLoadedWorkflow({
@@ -1107,7 +1144,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       historyPromptId: entry.promptId,
     });
     showToast(`已设为运行模板：历史 #${entry.number || entry.promptId.slice(0, 8)}`);
-  }, []);
+  }, [activeProject]);
 
   const handleRunWorkflow = React.useCallback(
     async (
@@ -1116,64 +1153,76 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       runOpts?: { snapshotFix?: { snapshotId: number; unlockSeed: boolean; lockedSeed?: number } | null }
     ) => {
       if (comfySubmitting) return;
+      const sid = activeSessionId;
+      const seq = selectionSeq.current;
+      const unchanged = () => seq === selectionSeq.current && sid === activeSessionIdRef.current;
+      const runSeed = seedRef.current;
+      const draft = runDraftRef.current;
+      const snapshotFix = runOpts?.snapshotFix ?? null;
+      if (!ownershipReady || !sid || !unchanged()) {
+        showToast("请先选中并加载要运行的会话。", true);
+        return;
+      }
       setComfySubmitting(true);
       try {
-        let targetPrompt: ComfyApiPrompt | undefined = promptOverride;
-        let runLabel = labelOverride;
+        const session = (await xcnApi.getSession(sid, { create: false })).session;
+        if (session.id !== sid || (session.project_id || "") !== (activeProject?.id || "")) {
+          void refreshProjectsAndSessions();
+          throw new Error("会话归属已变化，请重新选择会话。");
+        }
+        if (snapshotFix && (selectedSnapshotObject?.session_id !== sid ||
+            selectedSnapshotObject.id !== snapshotFix.snapshotId || selectedSnapshotObject.status !== "completed")) {
+          throw new Error("只能复现当前会话已完成的快照。");
+        }
+        const project = activeProject
+          ? (await xcnApi.getProject(activeProject.id, { include_api_prompt: true })).project
+          : null;
+        if (project?.disconnected || project?.id !== activeProject?.id ||
+            project?.workflow_key !== activeProject?.workflow_key) {
+          void refreshProjectsAndSessions();
+          throw new Error("工作流已失联或重新绑定，请在左侧栏确认归属后再运行。");
+        }
+
+        let targetPrompt = promptOverride ?? (useOverrideTemplate ? loadedWorkflow?.prompt : undefined);
+        let runLabel = labelOverride ?? (targetPrompt ? loadedWorkflow?.label : undefined);
+        let source: "canvas" | "cache" | "template" = "template";
         let extraWorkflow: Record<string, unknown> | undefined;
-
-        if (!targetPrompt && activeProject?.disconnected) {
-          showToast(
-            `工作流「${activeProject.name}」对应的文件已失联，请先在左侧栏重绑工作流`,
-            true
-          );
-          return;
+        if (targetPrompt && project && !promptMatchesProject(targetPrompt, project)) {
+          throw new Error("模板与当前会话的工作流不一致，已阻止提交。");
         }
-
-        if (!targetPrompt && usingLiveCanvas && activeCanvasTab) {
+        if (!targetPrompt && activeCanvasTab) {
           const bridge = canvasBridgeRef.current;
-          if (!bridge) {
-            showToast("画布通信通道未就绪，请重试", true);
-            return;
-          }
-          const exported = await bridge.exportPromptFromTab(activeCanvasTab.tabId);
-          if (!exported.ok) {
-            showToast(exported.error, true);
-            return;
-          }
-          targetPrompt = exported.apiPrompt;
-          extraWorkflow = exported.workflow;
-          runLabel = exported.workflowName;
-        } else if (!targetPrompt && activeProject?.has_cached_api_prompt) {
-          try {
-            const pRes = await xcnApi.getProject(activeProject.id, { include_api_prompt: true });
-            const inspected = inspectApiPrompt(pRes.project?.cached_api_prompt);
-            if (inspected.valid && inspected.prompt) {
-              targetPrompt = inspected.prompt;
-              runLabel = activeProject.name;
-            }
-          } catch {
-            // fallback to loadedWorkflow below
+          const exported = await bridge?.exportPromptFromTab(activeCanvasTab.tabId);
+          if (exported?.ok && exported.tabId === activeCanvasTab.tabId &&
+              (!project || (matchesProjectCanvas(exported, project) && promptMatchesProject(exported.apiPrompt, project)))) {
+            targetPrompt = exported.apiPrompt;
+            extraWorkflow = exported.workflow;
+            runLabel = exported.workflowName;
+            source = "canvas";
+          } else {
+            bridge?.ping();
+            if (!project) throw new Error(exported && !exported.ok ? exported.error : "画布已切换，请重试。");
           }
         }
-        if (!targetPrompt) {
+        if (!targetPrompt && project) {
+          const inspected = inspectApiPrompt(project.cached_api_prompt);
+          if (inspected.valid && inspected.prompt && promptMatchesProject(inspected.prompt, project)) {
+            targetPrompt = inspected.prompt;
+            runLabel = project.name + " · 缓存";
+            source = "cache";
+          }
+        }
+        if (!project && !targetPrompt) {
           targetPrompt = loadedWorkflow?.prompt;
-          runLabel = runLabel || loadedWorkflow?.label;
+          runLabel = loadedWorkflow?.label;
         }
-
         if (!targetPrompt) {
           switchTab("runtime");
-          showToast(
-            activeProject
-              ? `请先在 ComfyUI 中打开一次「${activeProject.workflow_key || activeProject.name}」以同步工作流`
-              : "未检测到打开的 ComfyUI 标签页，请打开画布或从运行历史中选择模板",
-            true
-          );
-          return;
+          throw new Error(project
+            ? "没有可验证的「" + (project.workflow_key || project.name) + "」执行图。请切回该画布并保持打开，或在 ComfyUI 成功运行一次后重试。"
+            : "请打开目标画布或选择工作流模板。");
         }
-
-        const runSeed = seedRef.current;
-        const snapshotFix = runOpts?.snapshotFix ?? null;
+        if (!unchanged()) throw new Error("提交期间已切换会话，本次运行已取消。");
         if (!snapshotFix && viewingSnapshotId !== null) {
           // Top-right "运行" always executes the live session; return to live view so user sees the replay & output directly.
           setViewingSnapshotId(null);
@@ -1181,15 +1230,22 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
         const res = await submitComfyPrompt(targetPrompt, {
           clientId: COMFY_CLIENT_ID,
-          sessionId: activeSessionIdRef.current || "default",
+          sessionId: sid,
+          project,
+          session,
+          draft,
+          source,
           bindSession,
           seed: runSeed,
           syncUnwiredSeeds: true,
           snapshotFix,
           extraWorkflow,
         });
+        const submitted = submittedSessions.current;
+        submitted.set(res.prompt_id, sid);
+        if (submitted.size > 256) submitted.delete(submitted.keys().next().value!);
         // Mirror ComfyUI native control_after_generate: execute ONCE on submit after using the displayed seed
-        if (!(snapshotFix && !snapshotFix.unlockSeed)) {
+        if (unchanged() && seedRef.current === runSeed && !(snapshotFix && !snapshotFix.unlockSeed)) {
           const nextSeed = computeNextSeedAfterRun(runSeed, seedControlRef.current);
           if (nextSeed !== runSeed) {
             handleSeedChange(nextSeed);
@@ -1211,8 +1267,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       }
     },
     [
-      usingLiveCanvas,
+      ownershipReady,
+      activeSessionId,
+      selectedSnapshotObject,
+      refreshProjectsAndSessions,
       activeCanvasTab,
+      useOverrideTemplate,
       activeProject,
       loadedWorkflow,
       comfySubmitting,
@@ -1224,19 +1284,23 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     ]
   );
 
-  const canRunCurrentWorkflow =
-    !activeProject?.disconnected &&
-    (usingLiveCanvas || Boolean(loadedWorkflow) || Boolean(activeProject?.has_cached_api_prompt));
+  const canRunCurrentWorkflow = ownershipReady && (activeProject
+    ? !activeProject.disconnected &&
+      (Boolean(useOverrideTemplate && loadedWorkflow) ||
+        usingLiveCanvas ||
+        Boolean(activeProject.has_cached_api_prompt))
+    : usingLiveCanvas || Boolean(loadedWorkflow));
 
+  const runningPromptId = comfyQueue.running[0]?.promptId || comfyProgress?.promptId || "";
   const handleInterrupt = React.useCallback(async () => {
     try {
-      await interruptComfyExecution();
+      await interruptComfyExecution(runningPromptId);
       showToast("已发送中断信号给 ComfyUI");
       scheduleComfyRefresh(250);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [scheduleComfyRefresh]);
+  }, [runningPromptId, scheduleComfyRefresh]);
 
   const handleCancelPending = React.useCallback(
     async (promptId: string) => {
@@ -1253,13 +1317,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const handleClearPending = React.useCallback(async () => {
     try {
-      await clearComfyPendingQueue();
-      showToast("已清空待执行队列");
+      await cancelComfyQueueItems(comfyQueue.pending.map((item) => item.promptId));
+      showToast("已清空当前会话的待执行任务");
       scheduleComfyRefresh(150);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [scheduleComfyRefresh]);
+  }, [comfyQueue.pending, scheduleComfyRefresh]);
 
   const handleDeleteHistoryItem = React.useCallback(
     async (promptId: string) => {
@@ -1281,7 +1345,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         showToast("该历史记录没有可回流的图片或视频", true);
         return;
       }
-      const targetSid = activeSessionIdRef.current || "default";
+      const targetSid = activeSessionIdRef.current;
+      if (!targetSid) {
+        showToast("请先选择回流会话。", true);
+        return;
+      }
       try {
         await xcnApi.echoToSession(targetSid, {
           role_name: `历史回流 #${entry.number || entry.promptId.slice(0, 6)}`,
@@ -1428,7 +1496,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           )}
           {/* Compact ComfyUI Run / Progress / Interrupt Controls */}
           {runtimeAvailable &&
-            (mode === "standalone" || isComfyRunning || usingLiveCanvas || loadedWorkflow) && (
+            (mode === "standalone" ||
+              isComfyRunning ||
+              usingLiveCanvas ||
+              loadedWorkflow ||
+              Boolean(activeProject)) && (
             <div className="flex h-7 items-center gap-1 rounded-md border border-border bg-background px-1.5">
               {isComfyRunning ? (
                 <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-primary tabular-nums">
@@ -1441,15 +1513,48 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                       : `队列 ${Math.max(1, queueRemaining)}`}
                   </span>
                 </span>
+              ) : useOverrideTemplate && loadedWorkflow ? (
+                <button
+                  type="button"
+                  onClick={() => switchTab("runtime")}
+                  title={`当前使用手动模板：${loadedWorkflow.label}`}
+                  className="max-w-[130px] truncate px-0.5 text-[10.5px] text-muted-foreground hover:text-foreground"
+                >
+                  {loadedWorkflow.label}
+                </button>
               ) : usingLiveCanvas && activeCanvasTab ? (
                 <button
                   type="button"
                   onClick={() => switchTab("runtime")}
-                  title={`已自动关联 ComfyUI 激活标签页：${activeCanvasTab.workflowName}（${activeCanvasTab.nodeCount} 节点）`}
+                  title={`已实时关联 ComfyUI 画布：${activeCanvasTab.workflowName}（${activeCanvasTab.nodeCount} 节点）`}
                   className="inline-flex max-w-[130px] items-center gap-1 truncate px-0.5 text-[10.5px] text-foreground/90 hover:text-primary"
                 >
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" aria-hidden="true" />
                   <span className="truncate">{activeCanvasTab.workflowName}</span>
+                </button>
+              ) : usingCachedProjectWorkflow && activeProject ? (
+                <button
+                  type="button"
+                  onClick={() => switchTab("runtime")}
+                  title={`画布当前未打开「${activeProject.name}」，点击运行将执行已缓存的「${activeProject.name}」工作流`}
+                  className="inline-flex max-w-[130px] items-center gap-1 truncate px-0.5 text-[10.5px] text-foreground/85 hover:text-primary"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-info" aria-hidden="true" />
+                  <span className="truncate">{activeProject.name}</span>
+                </button>
+              ) : activeProject ? (
+                <button
+                  type="button"
+                  onClick={() => switchTab("runtime")}
+                  title={
+                    activeProject.disconnected
+                      ? `工作流「${activeProject.name}」文件已失联，请先重绑`
+                      : `工作流「${activeProject.name}」尚未同步，请先在 ComfyUI 中打开一次「${activeProject.workflow_key || activeProject.name}」`
+                  }
+                  className="inline-flex max-w-[130px] items-center gap-1 truncate px-0.5 text-[10.5px] text-muted-foreground hover:text-foreground"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                  <span className="truncate">{activeProject.name}</span>
                 </button>
               ) : (
                 <button
@@ -1470,10 +1575,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 title={
                   activeProject?.disconnected
                     ? `工作流「${activeProject.name}」文件已失联，请先重绑`
+                    : useOverrideTemplate && loadedWorkflow
+                    ? `按当前会话重放并运行模板：${loadedWorkflow.label}（seed ${seed}）`
                     : usingLiveCanvas && activeCanvasTab
                     ? `按当前会话重放并运行：${activeCanvasTab.workflowName}（seed ${seed}）`
-                    : activeProject?.has_cached_api_prompt
-                    ? `按当前会话重放并运行：${activeProject.name}（seed ${seed}）`
+                    : usingCachedProjectWorkflow && activeProject
+                    ? `按当前会话重放并运行已缓存的工作流：${activeProject.name}（seed ${seed}）`
+                    : activeProject
+                    ? `请在 ComfyUI 中打开「${activeProject.workflow_key || activeProject.name}」并保持打开或成功运行一次`
                     : loadedWorkflow
                     ? `按当前会话重放并运行：${loadedWorkflow.label}（seed ${seed}）`
                     : "请保持 ComfyUI 画布打开，或在「运行历史」中选择模板"
@@ -1488,7 +1597,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 运行
               </Button>
 
-              {isComfyRunning && (
+              {runningPromptId && (
                 <Button
                   size="xs"
                   variant="destructive"
@@ -1684,6 +1793,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     const projSessions = allSessions.filter((s) => s.project_id === proj.id && !s.archived);
                     if (projSessions.length > 0 && !projSessions.some((s) => s.id === activeSessionId)) {
                       handleActiveSessionChange(projSessions[0].id);
+                    } else if (projSessions.length === 0) {
+                      handleActiveSessionChange("");
                     }
                   }}
                   onRefreshAll={refreshProjectsAndSessions}
@@ -1722,6 +1833,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 active={isOpen && activeTab === "compose"}
                 portalContainer={portalContainer}
                 binding={binding}
+                runDraftRef={runDraftRef}
                 openTick={openSeq}
                 config={config}
                 skills={skills}
@@ -1742,7 +1854,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 latestSnapshot={latestSessionSnapshot}
                 snapshotUnlockSeed={viewingSnapshotUnlockSeed}
                 snapshotActionBusy={snapshotActionBusy}
-                canRunSelectedSnapshot={canRunCurrentWorkflow}
+                canRunSelectedSnapshot={canRunCurrentWorkflow && selectedSnapshotObject?.status === "completed"}
                 runSnapshotBusy={comfySubmitting}
                 seed={seed}
                 seedControl={seedControl}
@@ -1774,7 +1886,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     : undefined
                 }
                 onApplySelectedSnapshot={
-                  selectedSnapshotObject
+                  selectedSnapshotObject?.status === "completed"
                     ? () => handleApplySnapshotToSession(selectedSnapshotObject)
                     : undefined
                 }
@@ -1812,6 +1924,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             active={isOpen && activeTab === "runtime"}
             portalContainer={portalContainer}
             activeSessionId={activeSessionId}
+            activeProject={activeProject}
             wsConnected={wsConnected}
             runtimeAvailable={runtimeAvailable}
             queue={comfyQueue}
@@ -1821,11 +1934,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
             activeCanvasTab={activeCanvasTab}
             sourceTabId={sourceTabId}
             usingLiveCanvas={usingLiveCanvas}
+            usingCachedProjectWorkflow={usingCachedProjectWorkflow}
+            useOverrideTemplate={useOverrideTemplate}
+            canRunWorkflow={canRunCurrentWorkflow}
             loadedWorkflow={loadedWorkflow}
             history={comfyHistory}
             loading={comfyLoading}
             submitting={comfySubmitting}
-            bindSession={bindSession}
+            bindSession={Boolean(activeProject) || bindSession}
             seed={seed}
             seedControl={seedControl}
             onBindSessionChange={handleBindSessionChange}

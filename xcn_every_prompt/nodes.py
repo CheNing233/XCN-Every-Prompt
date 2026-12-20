@@ -168,6 +168,9 @@ class XCN_EveryPrompt:
         is_live = (queue_mode or "frozen").strip().lower() == "live"
         sid = str(state.get("session_id") or "default").strip() or "default"
 
+        if (state.get("project_id") or state.get("workflow_key")) and not self.pipeline.db.get_session(sid):
+            return needed
+
         # Snapshot Fix mode: 0ms skip all upstream LLM/WD14/external_text evaluation unless a fixed image output is wired
         try:
             fixed_snap, _unlock_seed, _req_ref = self.pipeline.db.resolve_active_fixed_snapshot(sid, state)
@@ -442,7 +445,8 @@ class XCN_EveryPrompt:
                         fh.update(b"\x00")
                     return fh.hexdigest()
 
-                sess = db.ensure_session(sid)
+                # Cache probing must not recreate a deleted project session.
+                sess = db.get_session(sid) or {}
                 messages = db.list_messages(sid)
                 outputs = sess.get("outputs") or []
                 att_store = get_pipeline().attachments
@@ -578,6 +582,15 @@ class XCN_EveryPrompt:
             and isinstance(state.get("final_snapshot"), dict)
         )
 
+        lifecycle = get_run_lifecycle_manager()
+        run_id = lifecycle.get_active_prompt_id(_xcn_prompt_graph, sid)
+        if not is_pure_final_early and (
+            (not has_sid_early and (state.get("project_id") or state.get("workflow_key")))
+            or not lifecycle.binding_matches(self.pipeline.db, sid, state)
+            or not lifecycle.accepts_session(run_id, sid)
+        ):
+            raise ValueError("当前节点的会话与工作流归属不一致，请重新打开对应工作流并选择会话。")
+
         fixed_snap: Optional[Dict[str, Any]] = None
         unlock_seed = False
         requested_snap_ref: Any = None
@@ -694,7 +707,8 @@ class XCN_EveryPrompt:
                     )
                 sess_obj = self.pipeline.db.get_session(sid)
                 eff_project_id = str((sess_obj or {}).get("project_id") or state.get("project_id") or "").strip()
-                recorded_snapshot = get_run_lifecycle_manager().on_xcn_node_executed(
+                recorded_snapshot = lifecycle.on_xcn_node_executed(
+                    prompt_id=run_id,
                     session_id=sid,
                     project_id=eff_project_id,
                     seed=out_seed,
@@ -704,6 +718,7 @@ class XCN_EveryPrompt:
                     outputs=assembled.get("outputs") or [],
                     snapshot=snap_obj,
                     prompt_graph=_xcn_prompt_graph if isinstance(_xcn_prompt_graph, dict) else None,
+                    composer_state=state,
                     pipeline=self.pipeline,
                 )
             except Exception:
@@ -730,6 +745,10 @@ class XCN_EveryPrompt:
                         "value": str(o.get("value") or ""),
                     })
             updated_state = dict(state)
+            # Submission-only flags must not pin an imported PNG to a stale run.
+            if updated_state.pop("xcn_run_source", None):
+                for key in ("active_snapshot_id", "active_snapshot_override", "snapshot_unlock_seed"):
+                    updated_state.pop(key, None)
             updated_state["cached_output_snapshot"] = {
                 "session_id": sid,
                 "prompt": final_prompt,
@@ -825,6 +844,8 @@ class XCN_EveryPrompt:
             "replayed_seqs": [result.get("replayed_seqs") or []],
             "fallback_seqs": [result.get("fallback_seqs") or []],
         }
+        if out_session_id:
+            ui_payload["xcn_session_id"] = [out_session_id]
         if recorded_snapshot is not None:
             ui_payload["snapshot_id"] = [recorded_snapshot["id"]]
             ui_payload["snapshot_status"] = [recorded_snapshot.get("status") or "running"]
@@ -968,7 +989,12 @@ class XCN_Echo:
             extra_pnginfo=_xcn_extra_pnginfo,
             db=self.pipeline.db,
         )
+        lifecycle = get_run_lifecycle_manager()
+        run_id = lifecycle.get_active_prompt_id(_xcn_prompt_graph, target_sid)
+        if not lifecycle.accepts_session(run_id, target_sid):
+            raise ValueError("回流会话不属于本次运行，请检查 XCN Echo 的 session_id 连接。")
         res = record_echo_message(
+            prompt_id=run_id,
             session_id=target_sid,
             role_name=role_name,
             images=images,

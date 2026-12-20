@@ -206,8 +206,17 @@ function formatSpeakerParts(msg: ChatMessage): { seq: string; name: string; prot
   return { seq: `#${msg.seq}`, name, proto };
 }
 
-function formatStreamStageLabel(stage?: string): string {
+function formatStreamStageLabel(stage?: string, detail?: string): string {
+  if (stage === "installing_runtime") {
+    return detail && detail.trim() ? detail.trim() : "正在自动准备官方 llama-server…";
+  }
   switch (stage) {
+    case "waiting_vram":
+      return "等待本地模型资源…";
+    case "freeing_vram":
+      return "释放 ComfyUI 显存…";
+    case "starting_worker":
+      return "启动 llama-server…";
     case "loading_ram":
       return "预热运存…";
     case "loading_vram":
@@ -1272,7 +1281,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
             {isStreaming && (
               <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-info">
                 <Loader2 aria-hidden="true" className="h-2.5 w-2.5 motion-safe:animate-spin" />
-                <span>{formatStreamStageLabel(meta.stream_stage)}</span>
+                <span>{formatStreamStageLabel(meta.stream_stage, meta.stream_stage_message)}</span>
               </span>
             )}
             {metaSummary && (
@@ -1867,7 +1876,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 </>
               ) : (
                 <span className="text-muted-foreground">
-                  {formatStreamStageLabel(meta.stream_stage)}
+                  {formatStreamStageLabel(meta.stream_stage, meta.stream_stage_message)}
                 </span>
               )
             ) : (

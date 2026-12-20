@@ -36,6 +36,7 @@ from .handoff import (
     import_session_handoff_zip,
     restore_session_snapshot,
 )
+from .llama_server_installer import get_install_state as get_llama_install_state, install_llama_server
 from .lifecycle import get_lifecycle_manager
 from .mcp_server import (
     ALLOWED_IMAGE_EXTS,
@@ -162,6 +163,8 @@ def _redact_config_for_response(cfg: Dict[str, Any], *, is_loopback: bool, is_au
                 ext["mcp_roles"] = _redact_mcp_roles(ext["mcp_roles"], is_loopback=False)
         paths_cfg = out.get("paths")
         if isinstance(paths_cfg, dict):
+            if "llama_server_path" in paths_cfg:
+                paths_cfg["llama_server_path"] = ""
             for key in (
                 "extra_llm_dirs",
                 "extra_tagger_dirs",
@@ -1209,11 +1212,16 @@ def register_routes(
                 "X-Accel-Buffering": "no",
             },
         )
-        await resp.prepare(request)
-        loop = asyncio.get_running_loop()
-        q: asyncio.Queue = asyncio.Queue()
+        # Reserve before the first await so a second request cannot steal this token.
         cancel_event = threading.Event()
         active_streams[stream_token] = cancel_event
+        try:
+            await resp.prepare(request)
+        except BaseException:
+            active_streams.pop(stream_token, None)
+            raise
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
 
         def _push(kind: str, payload: Dict[str, Any]) -> None:
             if not loop.is_closed():
@@ -1249,8 +1257,8 @@ def register_routes(
                 try:
                     kind, payload = await asyncio.wait_for(q.get(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    transport = getattr(request, "transport", None)
-                    if transport is not None and transport.is_closing():
+                    transport = request.transport
+                    if transport is None or transport.is_closing():
                         cancel_event.set()
                         break
                     if time.monotonic() - last_write >= 15.0:
@@ -1303,6 +1311,11 @@ def register_routes(
             "ok": True,
             "config": _redact_config_for_response(cfg, is_loopback=is_loopback, is_authenticated=True),
             "directories": cfg_mgr.get_directories_summary() if is_loopback else {},
+            "llama_server": (
+                cfg_mgr.get_llama_server_status()
+                if is_loopback
+                else {"found": bool(cfg_mgr.get_llama_server_status().get("found"))}
+            ),
             "skills": _redact_local_items(
                 cfg_mgr.list_skills(),
                 is_loopback=is_loopback,
@@ -1340,6 +1353,11 @@ def register_routes(
                 "ok": True,
                 "config": _redact_config_for_response(cfg_mgr.get(), is_loopback=is_lb, is_authenticated=True),
                 "directories": cfg_mgr.get_directories_summary() if is_lb else {},
+                "llama_server": (
+                    cfg_mgr.get_llama_server_status()
+                    if is_lb
+                    else {"found": bool(cfg_mgr.get_llama_server_status().get("found"))}
+                ),
                 "skills": _redact_local_items(
                     cfg_mgr.list_skills(),
                     is_loopback=is_lb,
@@ -1919,6 +1937,13 @@ def register_routes(
         db = get_database()
         pipe = get_pipeline()
 
+        def sync_verified_prompt(project):
+            try:
+                return db.update_project(project["id"], {"cached_api_prompt": cached_api}) or project
+            except ValueError as exc:
+                logger.warning("Ignoring stale canvas export: %s", exc)
+                return project
+
         # Case 1: Persisted ComfyUI workflow (verified on disk!)
         if is_persisted_flag and not is_temporary_flag and raw_wf_key:
             exists, norm_key, _ = resolve_workflow_file(
@@ -1935,7 +1960,7 @@ def register_routes(
                     )
                     broadcast_event("xcn.projects_updated", {"project_id": proj["id"], "reason": "bind_canvas_project"})
                 elif cached_api is not None:
-                    proj = db.update_project(proj["id"], {"cached_api_prompt": cached_api}) or proj
+                    proj = sync_verified_prompt(proj)
 
                 proj_sessions = db.list_sessions_with_focus(
                     limit=200, project_id=proj["id"], include_temporary=False, include_archived=True
@@ -1974,7 +1999,7 @@ def register_routes(
         if existing_temp is not None:
             proj = existing_temp
             if cached_api is not None:
-                proj = db.update_project(proj["id"], {"cached_api_prompt": cached_api}) or proj
+                proj = sync_verified_prompt(proj)
             temp_sessions = db.list_sessions_with_focus(
                 limit=50, project_id=proj["id"], include_temporary=True, include_archived=True
             )
@@ -2077,6 +2102,7 @@ def register_routes(
         include_api = str(request.query.get("include_api_prompt") or "0").strip().lower() in ("1", "true", "yes")
         if include_api and _is_local_host_client(request):
             enriched["cached_api_prompt"] = db.get_project_cached_api_prompt(pid)
+            enriched["has_cached_api_prompt"] = bool(enriched["cached_api_prompt"])
         sessions = db.list_sessions_with_focus(limit=200, project_id=pid, include_temporary=True, include_archived=True)
         return web.json_response({"ok": True, "project": enriched, "sessions": sessions})
 
@@ -2879,6 +2905,8 @@ def register_routes(
             )
         except KeyError as e:
             return _json_err(str(e), status=404)
+        except ValueError as e:
+            return _json_err(str(e), status=400)
 
     @routes.post("/xcn_every_prompt/run_snapshots/{snapshot_id}/pin_echo")
     async def ep_run_snapshot_pin_echo(request):
@@ -3264,12 +3292,9 @@ def register_routes(
             if prev_pid
             else []
         )
-        remaining = db.list_sessions(ensure_default=False)
-        next_sid = (
-            str(same_proj[0]["id"])
-            if same_proj
-            else (str(remaining[0]["id"]) if remaining else "")
-        )
+        if not prev_pid:
+            same_proj = [s for s in db.list_sessions(ensure_default=False) if not s.get("project_id")]
+        next_sid = str(same_proj[0]["id"]) if same_proj else ""
         if deleted:
             broadcast_event(
                 "xcn.session_updated",
@@ -3286,7 +3311,7 @@ def register_routes(
             "deleted": deleted,
             "project_id": prev_pid,
             "next_session_id": next_sid,
-            "items": remaining,
+            "items": same_proj,
         })
 
     @routes.post("/xcn_every_prompt/sessions/{session_id}/assemble")
@@ -4199,6 +4224,54 @@ def register_routes(
         except Exception as e:
             logger.exception("LLM preload failed")
             return _json_err(str(e), status=400 if isinstance(e, ValueError) else 500)
+
+    @routes.get("/xcn_every_prompt/llm/runtime_status")
+    async def ep_llm_runtime_status(request):
+        denied = _check_remote_capability(request, "allow_read_post")
+        if denied is not None:
+            return denied
+        cfg_mgr = get_config_manager()
+        is_lb = _is_local_host_client(request)
+        status = await asyncio.to_thread(cfg_mgr.get_llama_server_status)
+        install_state = get_llama_install_state()
+        return web.json_response({
+            "ok": True,
+            "llama_server": status if is_lb else {"found": bool(status.get("found")), "tag": status.get("tag", ""), "backend": status.get("backend", "")},
+            "install_state": install_state if is_lb else {
+                "installing": bool(install_state.get("installing")),
+                "stage": install_state.get("stage", "idle"),
+                "percent": int(install_state.get("percent") or 0),
+            },
+        })
+
+    @routes.post("/xcn_every_prompt/llm/install_runtime")
+    async def ep_llm_install_runtime(request):
+        denied = _deny_remote_admin(request)
+        if denied is not None:
+            return denied
+        body = await _read_json(request)
+        backend = str(body.get("backend") or "auto").strip().lower()
+        if backend not in ("auto", "cuda", "vulkan", "cpu"):
+            return _json_err("backend must be 'auto', 'cuda', 'vulkan', or 'cpu'", status=400)
+        force = bool(body.get("force", False))
+        cfg_mgr = get_config_manager()
+        try:
+            res = await asyncio.to_thread(
+                install_llama_server,
+                cfg_mgr,
+                backend=backend,
+                force=force,
+                before_swap=get_llm_engine().unload,
+            )
+            status = await asyncio.to_thread(cfg_mgr.get_llama_server_status)
+            return web.json_response({
+                **res,
+                "llama_server": status,
+                "install_state": get_llama_install_state(),
+            })
+        except Exception as e:
+            logger.exception("llama-server auto-install failed")
+            return _json_err(str(e), status=500)
 
     @routes.post("/xcn_every_prompt/tagger/tag")
     async def ep_tagger_tag(request):

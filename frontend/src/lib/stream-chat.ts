@@ -163,6 +163,7 @@ export function applyStreamEventToMessages(
               ...m.meta,
               streaming: true,
               stream_stage: ev.stage,
+              stream_stage_message: typeof ev.message === "string" && ev.message.trim() ? ev.message.trim() : undefined,
               ...(ev.cached_in_vram !== undefined ? { cached_in_vram: ev.cached_in_vram } : {}),
             },
           }

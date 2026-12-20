@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .paths import (
     ATTACHMENTS_DIR,
+    BIN_DIR,
     CACHE_DIR,
     CONFIG_FILE,
     CUSTOM_TAGS_FILE,
@@ -25,6 +27,7 @@ from .paths import (
     DB_PATH,
     LEGACY_DATA_DIR,
     LEGACY_MODELS_DIR,
+    LLAMA_CPP_BIN_DIR,
     LLM_MODELS_DIR,
     MODELS_DIR,
     PLUGIN_ROOT,
@@ -65,6 +68,15 @@ def _validate_skill_id(skill_id: str) -> str:
 _VALID_CONTEXT_POLICIES = ("multi_turn", "single_turn", "optional")
 _VALID_IMAGE_CARDINALITIES = ("merge_all", "take_first", "take_last", "strict_one")
 _VALID_FALLBACK_POLICIES = ("fail_fast", "fallback_to_cache")
+_LEGACY_GGUF_PROVIDERS = frozenset({"", "llama_cpp_subprocess", "llama_cpp_inprocess", "llama_cpp"})
+
+
+def normalize_llm_provider(raw: Any) -> str:
+    """Normalize LLM provider IDs to the single-track local GGUF `llama_server` runtime."""
+    val = str(raw or "").strip()
+    if val in _LEGACY_GGUF_PROVIDERS:
+        return "llama_server"
+    return val
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _TAG_COL_ALIASES = {"tag", "title", "name", "en", "tag_name"}
@@ -660,6 +672,10 @@ def _validate_paths_patch(paths_patch: Any) -> None:
     for bkey in ("auto_discover_comfy_assets", "auto_discover_lmstudio"):
         if bkey in paths_patch:
             _require_bool(paths_patch[bkey], f"paths.{bkey}")
+    if "llama_server_path" in paths_patch:
+        val = paths_patch.get("llama_server_path")
+        if val is not None and not isinstance(val, str):
+            raise ValueError("字段 'paths.llama_server_path' 必须为字符串")
 
 
 def _normalize_paths_section(raw_paths: Any) -> Dict[str, Any]:
@@ -674,6 +690,9 @@ def _normalize_paths_section(raw_paths: Any) -> Dict[str, Any]:
     for bkey in ("auto_discover_comfy_assets", "auto_discover_lmstudio"):
         if isinstance(raw_paths.get(bkey), bool):
             out[bkey] = raw_paths[bkey]
+    raw_ls = raw_paths.get("llama_server_path")
+    if isinstance(raw_ls, str):
+        out["llama_server_path"] = raw_ls.strip()
     return out
 
 
@@ -683,6 +702,7 @@ def default_config() -> Dict[str, Any]:
         "paths": {
             "auto_discover_comfy_assets": True,
             "auto_discover_lmstudio": True,
+            "llama_server_path": "",
             "extra_llm_dirs": [],
             "extra_tagger_dirs": [],
             "extra_wildcard_dirs": [],
@@ -786,6 +806,10 @@ class ConfigManager:
         self._lock = threading.RLock()
         self._config: Dict[str, Any] = default_config()
         self.load()
+
+    @property
+    def llama_cpp_bin_dir(self) -> Path:
+        return self.layout.llama_cpp_bin_dir
 
     @property
     def skills_dir(self) -> Path:
@@ -1074,6 +1098,8 @@ class ConfigManager:
                 if not isinstance(p, dict):
                     continue
                 prof = copy.deepcopy(p)
+                prof["provider"] = normalize_llm_provider(prof.get("provider"))
+                prof.pop("chat_handler", None)
                 prof["enabled"] = bool(prof.get("enabled", True))
                 if "context_policy" in prof:
                     cp = str(prof.get("context_policy") or "").strip()
@@ -1425,7 +1451,7 @@ class ConfigManager:
         return {
             "id": "",
             "name": "",
-            "provider": "llama_cpp_subprocess",
+            "provider": "llama_server",
             "enabled": True,
             "model_path": "",
             "system_prompt": "",
@@ -2028,6 +2054,110 @@ class ConfigManager:
         found.sort(key=lambda m: (0 if "canary" in m["name"].lower() else 1, m["name"].casefold()))
         return found
 
+    @staticmethod
+    def _find_llama_server_in_dir(root: Path) -> Optional[Path]:
+        if not root.is_dir():
+            return None
+        names = ("llama-server.exe", "llama-server", "llama-server.cmd", "llama-server.bat") if os.name == "nt" else ("llama-server",)
+        for name in names:
+            cand = root / name
+            if cand.is_file():
+                return cand
+        try:
+            subdirs = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda p: p.name.casefold())
+        except OSError:
+            return None
+        for sub in subdirs:
+            for name in names:
+                cand = sub / name
+                if cand.is_file():
+                    return cand
+        return None
+
+    def resolve_llama_server_binary(self) -> Tuple[str, str]:
+        """Resolve official `llama-server` executable path and return `(resolved_path, source)`."""
+        cfg = self.get()
+        configured = str((cfg.get("paths") or {}).get("llama_server_path") or "").strip()
+        if configured:
+            p = Path(configured)
+            if p.is_file():
+                return str(p.resolve()), "config"
+            found = self._find_llama_server_in_dir(p)
+            if found is not None:
+                return str(found.resolve()), "config"
+            raise FileNotFoundError(f"配置的 llama-server 路径无效或未找到可执行程序: {configured}")
+
+        env_raw = str(os.environ.get("XCN_LLAMA_SERVER_PATH") or "").strip()
+        if env_raw:
+            p = Path(env_raw)
+            if p.is_file():
+                return str(p.resolve()), "env"
+            found = self._find_llama_server_in_dir(p)
+            if found is not None:
+                return str(found.resolve()), "env"
+            raise FileNotFoundError(f"环境变量 XCN_LLAMA_SERVER_PATH 无效: {env_raw}")
+
+        found = self._find_llama_server_in_dir(self.layout.llama_cpp_bin_dir)
+        if found is not None:
+            return str(found.resolve()), "plugin_bin"
+
+        for bin_name in (("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server",)):
+            which_path = shutil.which(bin_name)
+            if which_path and Path(which_path).is_file():
+                return str(Path(which_path).resolve()), "path"
+
+        exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+        raise FileNotFoundError(
+            f"未检测到 {exe_name}。首次使用本地 GGUF 模型时将自动下载安装至 {self.layout.llama_cpp_bin_dir}，"
+            "也可在「角色设置 → 运行设置」点击立即安装或指定已有路径。"
+        )
+
+    def get_llama_server_status(self) -> Dict[str, Any]:
+        from .llama_server_installer import read_installed_manifest
+
+        bin_dir = str(self.layout.llama_cpp_bin_dir)
+        manifest = read_installed_manifest(self.layout.llama_cpp_bin_dir)
+        try:
+            resolved, source = self.resolve_llama_server_binary()
+            return {
+                "found": True,
+                "path": resolved,
+                "source": source,
+                "bin_dir": bin_dir,
+                "tag": str(manifest.get("tag") or "") if source == "plugin_bin" else "",
+                "backend": str(manifest.get("backend_label") or manifest.get("backend") or "") if source == "plugin_bin" else "",
+                "version": str(manifest.get("version") or "") if source == "plugin_bin" else "",
+                "auto_install": os.environ.get("XCN_LLAMA_SERVER_AUTO_INSTALL", "1") != "0",
+                "error": "",
+            }
+        except FileNotFoundError as exc:
+            return {
+                "found": False,
+                "path": "",
+                "source": "missing",
+                "bin_dir": bin_dir,
+                "tag": "",
+                "backend": "",
+                "version": "",
+                "auto_install": os.environ.get("XCN_LLAMA_SERVER_AUTO_INSTALL", "1") != "0",
+                "error": str(exc),
+            }
+
+    @staticmethod
+    def find_mmproj(model: Path) -> str:
+        """Avoid pairing an unrelated vision encoder just because it sorts first."""
+        candidates = [p for p in model.parent.glob("*.gguf") if p.is_file() and "mmproj" in p.name.casefold()]
+        if len(candidates) > 1:
+            def tokens(file):
+                return set(re.findall(r"[a-z][a-z0-9]+", file.stem.casefold())) - {
+                    "mmproj", "model", "gguf", "bf16", "f32", "f16", "fp16", "fp32"
+                }
+            hint = tokens(model)
+            scores = {p: len(hint & tokens(p)) for p in candidates}
+            best = max(scores.values())
+            candidates = [p for p in candidates if best and scores[p] == best]
+        return str(candidates[0].resolve()) if len(candidates) == 1 else ""
+
     def discover_llm_models(self) -> List[Dict[str, Any]]:
         """Discover local GGUF files and HuggingFace model directories."""
         found: List[Dict[str, Any]] = []
@@ -2047,11 +2177,7 @@ class ConfigManager:
                 seen_paths.add(key)
 
                 # Pair sibling mmproj file in the same directory for local VLM support
-                mmproj_candidates = sorted(
-                    [p for p in gguf.parent.glob("*.gguf") if "mmproj" in p.name.casefold()],
-                    key=lambda p: p.name.casefold(),
-                )
-                mmproj_path = str(mmproj_candidates[0].resolve()) if (mmproj_candidates and not is_embed) else ""
+                mmproj_path = self.find_mmproj(gguf) if not is_embed else ""
                 quant = ""
                 for token in re.findall(r"(?:IQ\d+_[A-Z0-9]+|Q\d+_[A-Z0-9_]+|BF16|FP16|F16|F32)", gguf.stem, re.IGNORECASE):
                     quant = token.upper()

@@ -2518,6 +2518,37 @@ class PromptDatabase:
 
     # --- Workflow Projects (Persistent ⊆ ComfyUI isPersisted workflows; Ephemeral in-memory) ---
 
+    @staticmethod
+    def _validate_cached_prompt(
+        conn: sqlite3.Connection, graph: Dict[str, Any], pid: str, workflow_key: str, *, reading: bool = False,
+    ) -> None:
+        """Validate *every* node before a graph can replace the last good executable."""
+        found = False
+        for spec in graph.values():
+            if not isinstance(spec, dict) or not spec.get("class_type") or not isinstance(spec.get("inputs"), dict):
+                raise ValueError("工作流缓存必须是完整的 API Prompt。")
+            if spec["class_type"] != "XCN_EveryPrompt":
+                continue
+            found = True
+            raw = spec["inputs"].get("composer_state")
+            state = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(state, dict):
+                raise ValueError("工作流节点缺少有效的会话绑定。")
+            key = str(state.get("workflow_key") or "").strip()
+            node_pid = str(state.get("project_id") or "").strip()
+            if (not node_pid and not key) or (node_pid and node_pid != pid) or (
+                key and (not workflow_key or normalize_workflow_key(key).casefold() != workflow_key.casefold())
+            ):
+                raise ValueError("工作流缓存与项目归属不一致，请重新同步画布。")
+            sid = str(state.get("session_id") or "").strip()
+            owner = conn.execute("SELECT project_id FROM chat_sessions WHERE id = ?", (sid,)).fetchone()
+            # A validated template may outlive its original session. Its stored
+            # session is never executed directly, but conflicting owners are unsafe.
+            if not sid or (owner is None and not reading) or (owner is not None and owner[0] != pid):
+                raise ValueError("工作流缓存包含已删除或属于其他项目的会话。")
+        if not found:
+            raise ValueError("工作流缓存中没有 XCN Every Prompt 节点。")
+
     def create_project(
         self,
         workflow_key: str,
@@ -2536,7 +2567,10 @@ class PromptDatabase:
             raise ValueError("持久项目必须绑定有效的已保存 ComfyUI 工作流路径 (workflow_key)。")
         final_name = (name or "").strip() or workflow_display_name(norm_key) or norm_key
         now = _now_ts()
-        cached_json = json.dumps(cached_api_prompt, ensure_ascii=False) if isinstance(cached_api_prompt, dict) else ""
+        # A newly created project has no bound sessions yet. Sync after binding.
+        if cached_api_prompt:
+            logger.warning("Skipping unbound API prompt on project creation")
+        cached_json = ""
         with self._tx(temp=False) as conn:
             existing = conn.execute(
                 "SELECT * FROM workflow_projects WHERE LOWER(workflow_key) = LOWER(?)",
@@ -2572,7 +2606,10 @@ class PromptDatabase:
         """Create a pure in-memory temporary project (never written to SQLite; lost on restart)."""
         clean_tab = str(tab_key or "").strip()[:160]
         now = _now_ts()
-        cached_json = json.dumps(cached_api_prompt, ensure_ascii=False) if isinstance(cached_api_prompt, dict) else ""
+        # A newly created project has no bound sessions yet. Sync after binding.
+        if cached_api_prompt:
+            logger.warning("Skipping unbound API prompt on project creation")
+        cached_json = ""
         with self._tx(temp=True) as conn:
             if clean_tab:
                 existing = conn.execute(
@@ -2617,14 +2654,17 @@ class PromptDatabase:
             return None
         with self._tx(temp=is_temp_project_id(pid)) as conn:
             row = conn.execute(
-                "SELECT cached_api_prompt_json FROM workflow_projects WHERE id = ?", (pid,)
+                "SELECT cached_api_prompt_json, workflow_key FROM workflow_projects WHERE id = ?", (pid,)
             ).fetchone()
             if not row or not str(row["cached_api_prompt_json"] or "").strip():
                 return None
             try:
                 parsed = json.loads(row["cached_api_prompt_json"])
-                return parsed if isinstance(parsed, dict) else None
-            except Exception:
+                if not isinstance(parsed, dict):
+                    return None
+                self._validate_cached_prompt(conn, parsed, pid, str(row["workflow_key"] or ""), reading=True)
+                return parsed
+            except (TypeError, ValueError):
                 return None
 
     def get_project_by_workflow_key(self, workflow_key: str) -> Optional[Dict[str, Any]]:
@@ -2720,8 +2760,12 @@ class PromptDatabase:
             pinned = 1 if patch.get("pinned", bool(row["pinned"])) else 0
             archived = 1 if patch.get("archived", bool(row["archived"])) else 0
             cached_json = str(row["cached_api_prompt_json"] or "")
+            if wf_key.casefold() != str(row["workflow_key"] or "").casefold():
+                cached_json = ""
             if "cached_api_prompt" in patch:
                 cap = patch.get("cached_api_prompt")
+                if isinstance(cap, dict):
+                    self._validate_cached_prompt(conn, cap, pid, wf_key)
                 cached_json = json.dumps(cap, ensure_ascii=False) if isinstance(cap, dict) else ""
             conn.execute(
                 """
@@ -2841,7 +2885,8 @@ class PromptDatabase:
                 if not prow:
                     raise KeyError(f"临时项目不存在: {tpid}")
                 temp_proj = self._row_to_project(prow, is_temporary=True)
-                cached_api_json = str(prow["cached_api_prompt_json"] or "")
+                # Promotion changes both project and session IDs. Require a fresh export.
+                cached_api_json = ""
                 t_sessions = tconn.execute(
                     "SELECT * FROM chat_sessions WHERE project_id = ? ORDER BY created_at ASC",
                     (tpid,),
@@ -2900,11 +2945,6 @@ class PromptDatabase:
                 if existing_proj is not None:
                     target_pid = str(existing_proj["id"])
                     merged = True
-                    if cached_api_json and not str(existing_proj["cached_api_prompt_json"] or "").strip():
-                        dconn.execute(
-                            "UPDATE workflow_projects SET cached_api_prompt_json = ?, updated_at = ? WHERE id = ?",
-                            (cached_api_json, now, target_pid),
-                        )
                 else:
                     target_pid = f"proj_{uuid.uuid4().hex[:10]}"
                     final_proj_name = (
@@ -4116,7 +4156,9 @@ class PromptDatabase:
         if requested_ref is None:
             return None, False, None
         snap = self.get_run_snapshot(int(requested_ref))
-        if snap is not None and sid and str(snap.get("session_id") or "") != sid:
+        if snap is not None and (
+            snap.get("status") != "completed" or (sid and str(snap.get("session_id") or "") != sid)
+        ):
             return None, unlock_seed, requested_ref
         return snap, unlock_seed, requested_ref
 
@@ -4182,7 +4224,9 @@ class PromptDatabase:
         sess = self.get_session(sid)
         if sess is None:
             sess = self.ensure_session(sid, project_id=project_id)
-        eff_project_id = str(project_id or sess.get("project_id") or "").strip()
+        eff_project_id = str(sess.get("project_id") or "").strip()
+        if project_id and project_id != eff_project_id:
+            raise ValueError("运行快照与会话的项目归属不一致。")
         now = _now_ts()
         with self._tx(temp=is_temp_session_id(sid)) as conn:
             if pid_run:
@@ -4240,7 +4284,9 @@ class PromptDatabase:
         sid = str(session_id or "").strip()
         pid_run = str(prompt_id or "").strip()
         sess = self.get_session(sid) or self.ensure_session(sid, project_id=project_id)
-        eff_project_id = str(project_id or sess.get("project_id") or "").strip()
+        eff_project_id = str(sess.get("project_id") or "").strip()
+        if project_id and project_id != eff_project_id:
+            raise ValueError("运行快照与会话的项目归属不一致。")
         now = _now_ts()
         with self._tx(temp=is_temp_session_id(sid)) as conn:
             existing = None
@@ -4252,6 +4298,8 @@ class PromptDatabase:
             status_val = "completed" if finalize_immediately else "running"
             fin_at = now if finalize_immediately else 0.0
             if existing is not None:
+                if existing["status"] != "running":
+                    return self._row_to_run_snapshot(existing)
                 conn.execute(
                     """
                     UPDATE run_snapshots
@@ -4361,11 +4409,9 @@ class PromptDatabase:
                     "SELECT * FROM run_snapshots WHERE prompt_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1",
                     (pid_run, sid),
                 ).fetchone()
-            if target_row is None:
-                target_row = conn.execute(
-                    "SELECT * FROM run_snapshots WHERE session_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
-                    (sid,),
-                ).fetchone()
+            # Never borrow another prompt's running snapshot or mutate a terminal run.
+            if target_row is not None and target_row["status"] != "running":
+                return None
             if target_row is None:
                 eff_status = "running" if pid_run else "completed"
                 cur = conn.execute(
@@ -4593,6 +4639,8 @@ class PromptDatabase:
         snap = self.get_run_snapshot(int(snapshot_id))
         if snap is None:
             raise KeyError(f"快照不存在: {snapshot_id}")
+        if snap["status"] != "completed":
+            raise ValueError("只能将已完成的运行快照写回会话。")
         sid = snap["session_id"]
         replayed_msgs = snap.get("replayed_messages") or []
         now = _now_ts()

@@ -113,7 +113,7 @@ class _FakeLLM:
             "ok": True,
             "text": f"[{profile_id}|seed={seed}] {user_text}",
             "used_vision": bool(image_paths),
-            "provider": "openai_api" if "api" in profile_id else "llama_cpp_subprocess",
+            "provider": "openai_api" if "api" in profile_id else "llama_server",
             "model": f"mock-{profile_id}",
         }
 
@@ -345,13 +345,13 @@ def test_processor_spec_four_axis_contracts_and_subclasses(tmp_path):
                 {
                     "id": "local-gguf-default",
                     "name": "Local GGUF",
-                    "provider": "llama_cpp_subprocess",
+                    "provider": "llama_server",
                     "supports_vision": False,
                 },
                 {
                     "id": "toriigate-local",
                     "name": "ToriiGate v1.1",
-                    "provider": "llama_cpp_subprocess",
+                    "provider": "llama_server",
                     "model": "ToriiGate-v1.1",
                     "supports_vision": True,
                 },

@@ -143,6 +143,12 @@ def resolve_echo_session_id(
     database = db if db is not None else get_database()
 
     raw_explicit = str(explicit_session_id or "").strip()
+    if isinstance(extra_pnginfo, dict) and extra_pnginfo.get("xcn_project_id"):
+        # A Studio run binds the whole graph, including stale literal Echo inputs.
+        sid = str(extra_pnginfo.get("xcn_session_id") or "").strip()
+        if sid and (database.get_session(sid) or {}).get("project_id") == extra_pnginfo["xcn_project_id"]:
+            return sid
+        raise ValueError("回流会话与本次工作流不匹配。")
     if raw_explicit:
         resolved = database.resolve_session_id(raw_explicit)
         return resolved or raw_explicit
@@ -166,19 +172,15 @@ def resolve_echo_session_id(
             sid = str(cstate.get("session_id") or "").strip()
             if sid and sid not in found_sids:
                 found_sids.append(sid)
+        if len(found_sids) > 1:
+            raise ValueError("存在多个会话，请将对应 XCN 节点的 session_id 输出连接到 Echo。")
         if found_sids:
             resolved = database.resolve_session_id(found_sids[0])
             return resolved or found_sids[0]
 
-    # 3) Fallback to most recently focused session if available, else "default"
-    try:
-        sessions = database.list_sessions()
-        focused = [s for s in sessions if float(s.get("focused_at") or 0) > 0]
-        if focused:
-            focused.sort(key=lambda s: float(s.get("focused_at") or 0), reverse=True)
-            return str(focused[0]["id"])
-    except Exception:
-        pass
+    # Never inherit focus from an unrelated workflow.
+    if prompt_graph:
+        raise ValueError("无法确定回流会话，请在本工作流中连接 XCN 的 session_id 输出。")
     return "default"
 
 
@@ -736,7 +738,7 @@ def record_echo_message(
     eff_mode = str(target_mode or "snapshot").strip().lower()
     if eff_mode == "snapshot":
         lifecycle = get_run_lifecycle_manager()
-        eff_prompt_id = str(prompt_id or "").strip() or lifecycle.get_active_prompt_id()
+        eff_prompt_id = str(prompt_id or "").strip() or lifecycle.get_active_prompt_id(prompt_graph, resolved_sid)
         snap = lifecycle.on_echo_received(
             session_id=resolved_sid,
             media_items=collected_atts,

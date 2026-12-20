@@ -93,6 +93,7 @@ import { XCN_CONFIG_SAVED_EVENT, type ConfigSavedEvent } from "@/components/stud
 
 export interface NodeExecutedPayload {
   assembled?: AssembledOutput[];
+  xcn_session_id?: string[];
   turn_added?: ChatTurn[];
   replayed_seqs?: number[][];
   fallback_seqs?: number[][];
@@ -256,10 +257,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   }, []);
 
   const activeSessionIdRef = React.useRef<string>(
-    String(snap.composer_state?.session_id || "default")
+    String(snap.composer_state?.session_id ?? "default")
   );
   activeSessionIdRef.current = String(
-    snap.composer_state?.session_id || activeSession.id || "default"
+    snap.composer_state?.session_id ?? activeSession.id ?? "default"
   );
 
   const snapRef = React.useRef(snap);
@@ -349,6 +350,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const updateOutputPreview = React.useCallback(
     (nextAssembled: AssembledOutput | null | undefined, sessionId?: string) => {
       if (!nextAssembled) return;
+      const current = bridge.getSnapshot().composer_state;
+      const originSid = nextAssembled.session?.id || sessionId;
+      if (originSid && originSid !== current.session_id) return;
+      if (nextAssembled.session?.project_id && nextAssembled.session.project_id !== current.project_id) return;
       setAssembled(nextAssembled);
       if (nextAssembled.session) {
         setActiveSession(nextAssembled.session);
@@ -357,7 +362,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       }
       persistSnapshot(nextAssembled, sessionId);
     },
-    [activeTurns, activeMessages, persistSnapshot, syncCanvasOutputPorts]
+    [bridge, activeTurns, activeMessages, persistSnapshot, syncCanvasOutputPorts]
   );
 
   const reportFocus = React.useCallback(
@@ -413,24 +418,6 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         try {
           sessRes = await xcnApi.getSession(targetSid, { create: opts?.allowCreate === true });
         } catch {
-          const fallbackSid = list.find((s) => s.id !== targetSid)?.id || "";
-          if (fallbackSid && fallbackSid !== targetSid && reqSeq === sessionReqSeqRef.current) {
-            activeSessionIdRef.current = fallbackSid;
-            bridge.setCachedSessionSnapshot?.(null);
-            const cur = bridge.getSnapshot().composer_state || {};
-            const nextState: ComposerStateData = {
-              ...cur,
-              session_id: fallbackSid,
-              context_turn_ids: [],
-              context_message_ids: [],
-              cached_output_snapshot: null,
-            };
-            delete nextState.final_snapshot;
-            delete nextState.session_snapshot;
-            bridge.setSnapshot({ composer_state: nextState });
-            await loadSessionData(fallbackSid, { allowCreate: false, projectId: pidFilter });
-            return;
-          }
           if (reqSeq === sessionReqSeqRef.current) {
             setSessionsList(list);
             setActiveMessages([]);
@@ -440,6 +427,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           return;
         }
         if (reqSeq !== sessionReqSeqRef.current || activeSessionIdRef.current !== targetSid) return;
+        if (pidFilter && (sessRes.session?.project_id !== pidFilter || activeProjectIdRef.current !== pidFilter)) return;
         setSessionsList(
           sessRes.session && !list.some((s) => s.id === sessRes.session.id)
             ? [sessRes.session, ...list]
@@ -471,7 +459,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     [bridge, refreshAssemblyOnly, refreshCachedSessionSnapshot, setStatus]
   );
 
+  const resolveSeq = React.useRef(0);
   const resolveCanvasWorkspace = React.useCallback(async () => {
+    const seq = ++resolveSeq.current;
     const wfMeta = bridge.getWorkflowMeta?.() || {
       isPersisted: false,
       isTemporary: true,
@@ -498,6 +488,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               ? cur.final_snapshot
               : null,
         });
+        const now = bridge.getWorkflowMeta?.();
+        if (seq !== resolveSeq.current || (now && (now.tabKey !== wfMeta.tabKey || now.workflowKey !== wfMeta.workflowKey)) ||
+            bridge.getSnapshot().composer_state.session_id !== cur.session_id) return;
         const proj = res.project;
         setActiveProject(proj);
         activeProjectIdRef.current = proj.id;
@@ -512,6 +505,15 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           session_id: chosenSid,
           snapshot_mode: cur.snapshot_mode === "final_only" ? "final_only" : "session",
         };
+        if (chosenSid !== cur.session_id) {
+          nextState.attachments = [];
+          nextState.context_message_ids = [];
+          nextState.context_turn_ids = [];
+          nextState.cached_output_snapshot = null;
+          delete nextState.active_snapshot_id;
+          delete nextState.active_snapshot_override;
+          delete nextState.snapshot_unlock_seed;
+        }
         delete nextState.session_snapshot;
         delete nextState.final_snapshot;
         bridge.setSnapshot({ composer_state: nextState });
@@ -531,13 +533,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           setStatus(`工作流「${proj.name}」暂无会话，点击「+ 新会话」创建`, "");
         }
       } catch (err) {
-        // Fallback if backend project route unavailable
-        const fallbackSid = String(cur.session_id || "").trim();
-        if (fallbackSid) {
-          activeSessionIdRef.current = fallbackSid;
-          await loadSessionData(fallbackSid, { allowCreate: false });
-        } else {
-          setStatus(`工作流绑定失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+        if (seq === resolveSeq.current) {
+          setStatus("工作流绑定失败: " + (err instanceof Error ? err.message : String(err)), "error");
         }
       }
     })();
@@ -568,7 +565,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           delete cleanedState.final_snapshot;
           bridge.setSnapshot({ composer_state: cleanedState });
 
-          const listRes = await xcnApi.listSessions();
+          const listRes = await xcnApi.listSessions({
+          project_id: activeProjectIdRef.current, include_temporary: true,
+        });
           setSessionsList(listRes.items || []);
           if (res.session) setActiveSession(res.session);
           setActiveMessages((res as { messages?: ChatMessage[] }).messages || []);
@@ -637,6 +636,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       resolveCanvasWorkspace,
       handleExecuted: (output: NodeExecutedPayload) => {
         const outAsm = output?.assembled?.[0];
+        const sid = output.xcn_session_id?.[0] || outAsm?.session?.id;
+        if (sid && sid !== bridge.getSnapshot().composer_state.session_id) return;
         if (outAsm) {
           updateOutputPreview(outAsm);
         }
@@ -751,13 +752,13 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         void xcnApi
           .getProject(pid)
           .then((res) => {
-            if (!cancelled && res.project) {
+            if (!cancelled && res.project && activeProjectIdRef.current === pid) {
               setActiveProject(res.project);
               setSessionsList(res.sessions || []);
             }
           })
           .catch(() => {
-            if (!cancelled) void resolveCanvasWorkspace();
+            if (!cancelled && activeProjectIdRef.current === pid) void resolveCanvasWorkspace();
           });
       }
     };
@@ -1012,6 +1013,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               );
               if (ev.type === "agent_stage") {
                 const labelMap: Record<string, string> = {
+                  waiting_vram: "等待本地模型资源…",
+                  freeing_vram: "释放 ComfyUI 显存…",
+                  installing_runtime: ev.message || "正在自动准备 llama-server…",
+                  starting_worker: "启动 llama-server…",
                   loading_ram: "预热运存…",
                   loading_vram: "载入显存…",
                   prefill: "处理输入…",
@@ -1024,13 +1029,15 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           }
         );
 
-        const listRes = await xcnApi.listSessions().catch(() => null);
-        if (listRes?.items) setSessionsList(listRes.items);
+        const listRes = await xcnApi.listSessions({
+          project_id: activeProjectIdRef.current, include_temporary: true,
+        }).catch(() => null);
 
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return;
         }
 
+        if (listRes?.items) setSessionsList(listRes.items);
         setActiveMessages(res.messages || activeMessages);
         setActiveTurns(res.turns || activeTurns);
         setSessionImages(res.images || sessionImages);
@@ -1684,6 +1691,12 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const handleSwitchSession = React.useCallback(
     async (sid: string) => {
       if (!sid || sid === activeSid) return;
+      const owner = activeProjectIdRef.current;
+      const target = sessionsList.find((session) => session.id === sid);
+      if (!target || (target.project_id || "") !== (owner || "")) {
+        setStatus("只能在当前画布切换同工作流的会话", "error");
+        return;
+      }
       sessionGenRef.current += 1;
       activeSessionIdRef.current = sid;
       bridge.setCachedSessionSnapshot?.(null);
@@ -1691,20 +1704,24 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       const nextState: ComposerStateData = {
         ...cur,
         session_id: sid,
-        snapshot_mode: cur.snapshot_mode === "final_only" && !isPureFinalMode ? "final_only" : "session",
+        snapshot_mode: target.replay_config?.privacy_mode || target.privacy_mode || "session",
+        attachments: [],
+        active_snapshot_id: target.replay_config?.active_snapshot_id || null,
+        snapshot_unlock_seed: target.replay_config?.snapshot_unlock_seed,
         context_turn_ids: [],
         context_message_ids: [],
         cached_output_snapshot: null,
       };
       delete nextState.final_snapshot;
       delete nextState.session_snapshot;
+      delete nextState.active_snapshot_override;
       bridge.setSnapshot({ composer_state: nextState });
       await loadSessionData(sid);
       if (activeSessionIdRef.current === sid) {
         reportFocus(sid, nextState.snapshot_mode === "final_only" ? "final_only" : "session");
       }
     },
-    [activeSid, bridge, isPureFinalMode, loadSessionData, reportFocus]
+    [activeSid, bridge, sessionsList, setStatus, loadSessionData, reportFocus]
   );
 
   const handleCreateSession = React.useCallback(async () => {
@@ -1831,6 +1848,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         const res = await xcnApi.importSessionHandoffZip(file);
         const sid = res.session_id;
         const cur = bridge.getSnapshot().composer_state || {};
+        if ((res.session?.project_id || "") !== (cur.project_id || "")) {
+          showToast("会话已导入，请在工作台中将它移入当前工作流后再选择。");
+          return;
+        }
         const nextState: ComposerStateData = {
           ...cur,
           session_id: sid,
@@ -1846,7 +1867,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         }
         bridge.setSnapshot({ engine: "direct", composer_state: nextState });
 
-        const listRes = await xcnApi.listSessions();
+        const listRes = await xcnApi.listSessions({
+          project_id: activeProjectIdRef.current, include_temporary: true,
+        });
         setSessionsList(listRes.items || []);
         if (res.session) setActiveSession(res.session);
         setActiveMessages((res as { messages?: ChatMessage[] }).messages || []);
@@ -1950,6 +1973,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       setNodeRunSnapshots([]);
       return;
     }
+    setNodeRunSnapshots([]);
     void loadNodeSnapshots(activeSid);
   }, [activeSid, isPureFinalMode, loadNodeSnapshots]);
 
@@ -1980,12 +2004,12 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
   const selectedNodeSnapshot = React.useMemo<RunSnapshotItem | null>(() => {
     if (activeNodeSnapshotRef === null) return null;
-    return nodeRunSnapshots.find((s) => s.id === activeNodeSnapshotRef) || null;
-  }, [activeNodeSnapshotRef, nodeRunSnapshots]);
+    return nodeRunSnapshots.find((s) => s.id === activeNodeSnapshotRef && s.session_id === activeSid) || null;
+  }, [activeNodeSnapshotRef, nodeRunSnapshots, activeSid]);
 
   const latestNodeSnapshot = React.useMemo<RunSnapshotItem | null>(
-    () => findLatestRunSnapshot(nodeRunSnapshots),
-    [nodeRunSnapshots]
+    () => findLatestRunSnapshot(nodeRunSnapshots.filter((s) => s.session_id === activeSid)),
+    [nodeRunSnapshots, activeSid]
   );
 
   const nodeSeedNum = Number(snap.seed || 0);
@@ -2391,6 +2415,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                       <button
                         key={sn.id}
                         type="button"
+                        disabled={sn.status !== "completed" || sn.session_id !== activeSid}
                         onClick={() => {
                           setSnapshotPickerOpen(false);
                           void handleSetNodeSnapshotFix(

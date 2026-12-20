@@ -79,8 +79,8 @@ ComfyUI 队列执行或会话发送
   ├─ 2. 若需本地模型推理（WD14 或 LLM）
   │     ├─ 获取串行执行锁 → 卸载其他已加载槽位 → 调用 ComfyUI unload_all_models()
   │     ├─ WD14：加载 .onnx 或 timm .safetensors 反推 → finally 删除对象并清空 CUDA 缓存
-  │     ├─ LLM (llama_cpp_subprocess，默认)：常驻 NDJSON 子进程支持 L1 运存预热 / L2 显存热驻留与端到端流式输出，空闲 TTL 到期或 ComfyUI 加载前退出回收全部显存
-  │     ├─ LLM (llama_cpp_inprocess / transformers_local)：支持运存↔显存换入换出与流式输出，回收时清空 CUDA 缓存
+  │     ├─ LLM (llama_server，默认)：托管官方 C++ `llama-server` 子进程（本机 HTTP/SSE），支持 L1 运存预热 / L2 显存热驻留与端到端流式输出，空闲 TTL 到期或 ComfyUI 加载前退出回收全部显存
+  │     ├─ LLM (transformers_local)：支持运存↔显存换入换出与流式输出，回收时清空 CUDA 缓存
   │     ├─ LLM (openai_api)：调用 LM Studio / Ollama / OpenAI 兼容端点，支持 SSE 流式与可选卸载钩子
   │     └─ 自动剥离思考标签（<think>...</think>）并独立折叠展示推理过程
   │
@@ -167,7 +167,7 @@ ComfyUI 队列执行或会话发送
 | `xcn_every_prompt/handoff.py` | 两档工作流快照构建/防覆盖还原与 `.xcn-session.zip` 会话交接包导出导入 |
 | `xcn_every_prompt/config.py` | 配置读写、内置快捷指令目录、本地模型与量化标识自动发现 |
 | `xcn_every_prompt/routes.py` | ComfyUI `PromptServer` REST API 路由注册 |
-| `xcn_every_prompt/engines/` | `wd14_engine.py`、`llm_engine.py`、`llm_worker.py`（GGUF 子进程执行器） |
+| `xcn_every_prompt/engines/` | `wd14_engine.py`、`llm_engine.py`（托管官方 `llama-server` HTTP/SSE、Transformers 与 OpenAI API 引擎） |
 | `xcn_every_prompt/wildcards.py` / `tag_dict.py` / `prompt_ops.py` / `workflow_importer.py` | O(1) 词表引擎、词典索引、整词清洗规则、工作流 JSON 导入器 |
 
 ## 7. REST API 清单（`/xcn_every_prompt/...`）

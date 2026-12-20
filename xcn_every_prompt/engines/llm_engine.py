@@ -1,5 +1,5 @@
-"""Unified LLM / VLM Engine supporting persistent streaming GGUF workers,
-cached in-process GGUF, local HuggingFace Transformers (with CPU RAM <-> CUDA swap),
+"""Unified LLM / VLM Engine supporting managed official C++ `llama-server` (loopback HTTP/SSE),
+local HuggingFace Transformers (with CPU RAM <-> CUDA swap),
 and OpenAI-compatible streaming APIs (LM Studio / Ollama / Remote).
 
 Integrated with the 3-tier ModelLifecycleManager (L0 Cold / L1 RAM Warm / L2 VRAM Hot)
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import http.client
 import json
 import logging
 import os
@@ -22,18 +23,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ..config import ConfigManager, DEFAULT_TASK_PROMPTS, get_config_manager
+from ..config import ConfigManager, DEFAULT_TASK_PROMPTS, get_config_manager, normalize_llm_provider
 from ..lifecycle import ModelLifecycleManager, get_lifecycle_manager, get_ram_info
+from ..llama_server_installer import detect_torch_cuda_lib, install_llama_server, read_installed_manifest
 from ..prompt_ops import ThinkingStreamParser, strip_thinking_tags
 
 logger = logging.getLogger("xcn_every_prompt.llm")
 
-WORKER_SCRIPT = Path(__file__).resolve().parent / "llm_worker.py"
 _PREFETCH_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB sequential read buffer (zero per-chunk heap churn)
 
 
@@ -68,265 +68,625 @@ def _file_to_data_uri(path: Path) -> str:
     return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
 
 
-class _StartupCancelledError(Exception):
-    """Internal signal when user cancels before persistent GGUF worker completes startup."""
+def _default_thread_count() -> int:
+    logical = os.cpu_count() or 8
+    return min(max(1, logical // 2), 16)
 
 
-class _PersistentGGUFWorker:
-    """Long-lived GGUF subprocess daemon speaking NDJSON over stdin/stdout.
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
-    - Keeps the loaded GGUF + mmproj + KV cache HOT in VRAM across consecutive chat turns (0 ms reload).
-    - Streams token deltas in real time and supports mid-generation cancellation.
+
+def _close_http_connection(conn: Optional[http.client.HTTPConnection]) -> None:
+    if conn is None:
+        return
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _exe_launch_spec(binary_path: str) -> Tuple[List[str], str, Dict[str, str]]:
+    resolved = Path(binary_path).resolve()
+    bin_dir = str(resolved.parent)
+    env = os.environ.copy()
+    path_parts = [bin_dir]
+    # If installed via auto-installer reusing ComfyUI's matching CUDA major torch/lib, expose it to DLL loader.
+    manifest = read_installed_manifest(resolved.parent)
+    cuda_major = manifest.get("cuda_major")
+    if cuda_major and not manifest.get("cudart_asset"):
+        torch_cuda, torch_lib_dir = detect_torch_cuda_lib()
+        if torch_cuda and int(torch_cuda[0]) == int(cuda_major) and torch_lib_dir:
+            path_parts.append(torch_lib_dir)
+    existing_path = env.get("PATH", "")
+    if existing_path:
+        path_parts.append(existing_path)
+    env["PATH"] = os.pathsep.join(path_parts)
+    if os.name != "nt":
+        ld_parts = list(path_parts[:-1] if existing_path else path_parts)
+        if env.get("LD_LIBRARY_PATH"):
+            ld_parts.append(env["LD_LIBRARY_PATH"])
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(ld_parts)
+    if resolved.suffix.lower() == ".py":
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        return [sys.executable, "-u", str(resolved)], bin_dir, env
+    return [str(resolved)], bin_dir, env
+
+
+def _build_openai_messages(
+    system_prompt: str,
+    user_text: str,
+    image_paths: List[str],
+    history_messages: Optional[List[Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
+    messages: List[Dict[str, Any]] = []
+    sys_clean = (system_prompt or "").strip()
+    if sys_clean:
+        messages.append({"role": "system", "content": sys_clean})
+    for hm in history_messages or []:
+        role = str(hm.get("role") or "")
+        content = str(hm.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    if image_paths:
+        content_parts: List[Dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": _file_to_data_uri(Path(p))}}
+            for p in image_paths
+        ]
+        fallback_txt = "Follow the instructions for the attached image(s)." if sys_clean else "Describe this image."
+        content_parts.append({"type": "text", "text": user_text or fallback_txt})
+        messages.append({"role": "user", "content": content_parts})
+    else:
+        messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+class _WorkerCancelled(Exception):
+    """Stop a managed llama-server request blocked in startup, loading, prefill, or streaming."""
+
+
+class _ManagedLlamaServer:
+    """Managed official C++ `llama-server` subprocess speaking loopback HTTP/SSE.
+
+    - Keeps the loaded GGUF + mmproj + KV cache HOT in VRAM across consecutive turns (0 ms reload).
+    - Communicates strictly over direct `127.0.0.1:<ephemeral_port>` HTTP/SSE (no stdin/stdout pipe IPC,
+      no proxy interference, immune to native stdout/stderr log chatter).
     - On `shutdown()`, the OS reclaims 100% of CUDA context + weight VRAM (true 0 MB residual).
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
-        self._event_q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
-        self._stderr_tail: deque[str] = deque(maxlen=40)
-        self._stdout_thread: Optional[threading.Thread] = None
-        self._stderr_thread: Optional[threading.Thread] = None
+        self._port: int = 0
+        self._base_key: Optional[Tuple[Any, ...]] = None
+        self._loaded_vision: bool = False
+        self._loaded_mmproj: str = ""
+        self._loaded_model_name: str = ""
+        self._log_tail: deque[str] = deque(maxlen=80)
+        self._log_thread: Optional[threading.Thread] = None
 
     def is_alive(self) -> bool:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
-    def _drain_stdout(self, proc: subprocess.Popen, event_q: "queue.Queue[Optional[Dict[str, Any]]]") -> None:
-        try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        event_q.put(obj)
-                except Exception:
-                    # Non-JSON line leaked by native code; log to stderr tail without breaking stream
-                    self._stderr_tail.append(line[:240])
-        except Exception:
-            pass
-        finally:
-            event_q.put(None)
-
-    def _drain_stderr(self, proc: subprocess.Popen) -> None:
-        try:
-            assert proc.stderr is not None
-            for raw_line in proc.stderr:
-                line = raw_line.rstrip()
-                if line:
-                    self._stderr_tail.append(line[:300])
-        except Exception:
-            pass
-
-    def _ensure_started_locked(self, cancel_event: Optional[threading.Event] = None) -> None:
-        if self.is_alive():
+    @staticmethod
+    def _drain_logs(proc: subprocess.Popen, tail: deque) -> None:
+        stream = proc.stdout
+        if stream is None:
             return
+        pending = ""
+        try:
+            with stream:
+                while chunk := stream.read1(16384):
+                    text = pending + chunk.decode("utf-8", "replace")
+                    lines = text.splitlines(keepends=True)
+                    pending = ""
+                    if lines and not lines[-1].endswith(("\n", "\r")):
+                        pending = lines.pop()[-4096:]
+                    for raw_line in lines[-40:]:
+                        s = raw_line.strip()
+                        if s:
+                            tail.append(s[:300])
+                if pending.strip():
+                    tail.append(pending.strip()[:300])
+        except (OSError, ValueError):
+            pass
+
+    def _tail(self) -> str:
+        return " | ".join(list(self._log_tail)[-6:])
+
+    @staticmethod
+    def _base_key_from_payload(binary_path: str, payload: Dict[str, Any]) -> Tuple[Any, ...]:
+        n_ctx = max(128, int(payload.get("n_ctx", 4096)))
+        n_gpu_layers = int(payload.get("n_gpu_layers", -1))
+        n_batch = int(payload.get("n_batch") or min(2048, max(512, n_ctx)))
+        n_batch = max(64, min(n_batch, max(64, n_ctx)))
+        n_threads = int(payload.get("n_threads") or 0)
+        if n_threads <= 0:
+            n_threads = _default_thread_count()
+        flash_attn = bool(payload.get("flash_attn", True))
+        use_mmap = bool(payload.get("use_mmap", True))
+        return (
+            str(Path(binary_path).resolve()),
+            str(payload["model_path"]),
+            n_ctx,
+            n_gpu_layers,
+            n_batch,
+            n_threads,
+            flash_attn,
+            use_mmap,
+        )
+
+    @staticmethod
+    def _probe_health(port: int, timeout: float = 1.0) -> Tuple[Optional[int], str]:
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            conn.request("GET", "/health", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read(1024).decode("utf-8", errors="replace").strip()
+            return int(resp.status), body
+        except (OSError, http.client.HTTPException):
+            return None, ""
+        finally:
+            _close_http_connection(conn)
+
+    @staticmethod
+    def _check_abort(cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _WorkerCancelled()
+        if cancel_event is None and _is_comfy_interrupted():
+            _raise_comfy_interrupted()
+
+    def _ensure_loaded_locked(
+        self,
+        binary_path: str,
+        payload: Dict[str, Any],
+        *,
+        timeout_sec: int = 180,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, int, bool]:
+        model_path = str(payload["model_path"])
+        if not Path(model_path).is_file():
+            raise FileNotFoundError(f"Model path does not exist: {model_path}")
+        mmproj_path = str(payload.get("mmproj_path") or "")
+        image_paths = [str(p) for p in (payload.get("image_paths") or []) if p]
+        force_vision = bool(payload.get("preload_vision", False))
+        need_vision = bool(image_paths or force_vision)
+        if need_vision and (not mmproj_path or not Path(mmproj_path).is_file()):
+            raise FileNotFoundError(f"Vision requires an existing mmproj file: {mmproj_path or '(unset)'}")
+
+        base_key = self._base_key_from_payload(binary_path, payload)
+        if self.is_alive() and self._base_key == base_key:
+            if not need_vision or (self._loaded_vision and self._loaded_mmproj == mmproj_path):
+                status, _ = self._probe_health(self._port, timeout=1.5)
+                if status == 200:
+                    return True, 0, self._loaded_vision
+
         self._shutdown_locked()
-        self._stderr_tail.clear()
-        event_q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
-        self._event_q = event_q
+        self._check_abort(cancel_event)
 
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
+        if on_event is not None:
+            on_event({"type": "stage", "stage": "starting_worker"})
+            on_event({"type": "stage", "stage": "loading_vram", "model": Path(model_path).name})
 
-        cmd = [sys.executable, "-u", str(WORKER_SCRIPT), "--serve"]
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-        )
+        _, _, n_ctx, n_gpu_layers, n_batch, n_threads, flash_attn, use_mmap = base_key
+        n_threads_batch = min(max(n_threads, os.cpu_count() or n_threads), 16)
+        ngl_arg = "999" if n_gpu_layers < 0 else str(n_gpu_layers)
+        port = _pick_free_loopback_port()
+
+        exe_prefix, cwd, env = _exe_launch_spec(binary_path)
+        cmd = [
+            *exe_prefix,
+            "--model", model_path,
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--ctx-size", str(n_ctx),
+            "--n-gpu-layers", ngl_arg,
+            "--batch-size", str(n_batch),
+            "--threads", str(n_threads),
+            "--threads-batch", str(n_threads_batch),
+            "--parallel", "1",
+            "--no-webui",
+            "--flash-attn", "on" if flash_attn else "off",
+        ]
+        if need_vision and mmproj_path:
+            cmd.extend(["--mmproj", mmproj_path])
+        if not use_mmap:
+            cmd.append("--no-mmap")
+
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "cwd": cwd,
+            "env": env,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        self._log_tail = deque(maxlen=80)
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         self._proc = proc
-        self._stdout_thread = threading.Thread(
-            target=self._drain_stdout, args=(proc, event_q), name="xcn-gguf-stdout", daemon=True
+        self._port = port
+        self._log_thread = threading.Thread(
+            target=self._drain_logs,
+            args=(proc, self._log_tail),
+            name="xcn-llama-server-log",
+            daemon=True,
         )
-        self._stderr_thread = threading.Thread(
-            target=self._drain_stderr, args=(proc,), name="xcn-gguf-stderr", daemon=True
-        )
-        self._stdout_thread.start()
-        self._stderr_thread.start()
+        self._log_thread.start()
 
-        # Wait for ready handshake
-        deadline = time.monotonic() + 25.0
+        load_budget = max(1.0, float(payload.get("loading_vram_timeout_sec") or timeout_sec))
+        deadline = time.monotonic() + load_budget
         while True:
-            if _is_comfy_interrupted():
-                self._shutdown_locked()
-                _raise_comfy_interrupted()
-            if cancel_event is not None and cancel_event.is_set():
-                self._shutdown_locked()
-                raise _StartupCancelledError()
+            self._check_abort(cancel_event)
+            rc = proc.poll()
+            if rc is not None:
+                if self._log_thread is not None:
+                    self._log_thread.join(timeout=0.3)
+                raise RuntimeError(f"llama-server exited during loading_vram (code {rc}). {self._tail()}")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                tail = " | ".join(list(self._stderr_tail)[-6:])
-                self._shutdown_locked()
-                raise RuntimeError(f"Persistent GGUF worker timed out during startup. {tail}")
-            try:
-                ev = event_q.get(timeout=min(0.1, remaining))
-            except queue.Empty:
-                if proc.poll() is not None:
-                    tail = " | ".join(list(self._stderr_tail)[-6:])
-                    self._shutdown_locked()
-                    raise RuntimeError(
-                        f"Persistent GGUF worker exited during startup (code {proc.returncode}). {tail}"
-                    )
-                continue
-            if ev is None:
-                tail = " | ".join(list(self._stderr_tail)[-6:])
-                rc = proc.poll()
-                self._shutdown_locked()
-                raise RuntimeError(f"Persistent GGUF worker closed stdout unexpectedly (code {rc}). {tail}")
-            if ev.get("type") == "ready":
-                return
+                raise TimeoutError(
+                    f"llama-server timed out after {load_budget:g}s during loading_vram. {self._tail()}"
+                )
+            status, body = self._probe_health(port, timeout=min(0.35, max(0.1, remaining)))
+            if status == 200:
+                self._base_key = base_key
+                self._loaded_vision = need_vision
+                self._loaded_mmproj = mmproj_path if need_vision else ""
+                self._loaded_model_name = Path(model_path).name
+                load_ms = round((time.perf_counter() - t0) * 1000)
+                return False, load_ms, need_vision
+            if status is not None and status != 503:
+                raise RuntimeError(f"llama-server /health HTTP {status}: {body[:300]}. {self._tail()}")
+            time.sleep(min(0.15, max(0.02, deadline - time.monotonic())))
 
-    def _send_locked(self, obj: Dict[str, Any]) -> None:
-        proc = self._proc
-        if proc is None or proc.stdin is None or proc.poll() is not None:
-            raise RuntimeError("Persistent GGUF worker is not running")
-        proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
-
-    def _drain_stale_events_locked(self) -> None:
-        while True:
-            try:
-                self._event_q.get_nowait()
-            except queue.Empty:
-                break
-
-    def request(
+    def preload(
         self,
-        cmd: str,
+        binary_path: str,
         payload: Dict[str, Any],
         *,
         timeout_sec: int = 180,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
-            try:
-                self._ensure_started_locked(cancel_event=cancel_event)
-            except _StartupCancelledError:
-                return {"ok": True, "text": "", "cancelled": True, "load_ms": 0, "gen_ms": 0}
-            self._drain_stale_events_locked()
-            req_id = uuid.uuid4().hex[:12]
-            self._send_locked({"cmd": cmd, "req_id": req_id, "payload": payload})
+        cancelled = {"ok": True, "text": "", "cancelled": True, "load_ms": 0, "gen_ms": 0}
+        while not self._lock.acquire(timeout=0.1):
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled
+            if cancel_event is None and _is_comfy_interrupted():
+                _raise_comfy_interrupted()
+        try:
+            was_cached, load_ms, vision_ready = self._ensure_loaded_locked(
+                binary_path,
+                payload,
+                timeout_sec=timeout_sec,
+                on_event=on_event,
+                cancel_event=cancel_event,
+            )
+            return {
+                "ok": True,
+                "cached_in_vram": was_cached,
+                "load_ms": load_ms,
+                "used_vision": vision_ready,
+                "model": self._loaded_model_name,
+            }
+        except _WorkerCancelled:
+            self._shutdown_locked(force=True)
+            return cancelled
+        except BaseException:
+            self._shutdown_locked(force=True)
+            raise
+        finally:
+            self._lock.release()
 
-            deadline = time.monotonic() + max(5.0, float(timeout_sec))
-            cancel_sent = False
-            cancel_grace_deadline: Optional[float] = None
+    def generate(
+        self,
+        binary_path: str,
+        payload: Dict[str, Any],
+        *,
+        timeout_sec: int = 180,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        cancelled = {"ok": True, "text": "", "cancelled": True, "load_ms": 0, "gen_ms": 0}
+        while not self._lock.acquire(timeout=0.1):
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled
+            if cancel_event is None and _is_comfy_interrupted():
+                _raise_comfy_interrupted()
+
+        conn: Optional[http.client.HTTPConnection] = None
+        reader_thread: Optional[threading.Thread] = None
+        try:
+            self._check_abort(cancel_event)
+            was_cached, load_ms, vision_ready = self._ensure_loaded_locked(
+                binary_path,
+                payload,
+                timeout_sec=timeout_sec,
+                on_event=on_event,
+                cancel_event=cancel_event,
+            )
+            self._check_abort(cancel_event)
+
+            image_paths = [str(p) for p in (payload.get("image_paths") or []) if p]
+            use_vision = bool(image_paths and vision_ready)
+            if on_event is not None:
+                on_event({"type": "stage", "stage": "prefill", "load_ms": load_ms, "cached_in_vram": was_cached})
+
+            messages = _build_openai_messages(
+                str(payload.get("system_prompt") or ""),
+                str(payload.get("user_text") or ""),
+                image_paths if use_vision else [],
+                history_messages=payload.get("history_messages") or [],
+            )
+            body: Dict[str, Any] = {
+                "model": self._loaded_model_name or Path(str(payload["model_path"])).name,
+                "messages": messages,
+                "temperature": float(payload.get("temperature", 0.75)),
+                "top_p": float(payload.get("top_p", 0.90)),
+                "max_tokens": int(payload.get("max_tokens", 512)),
+                "repeat_penalty": float(payload.get("repeat_penalty", 1.08)),
+                "stream": True,
+                "chat_template_kwargs": {"enable_thinking": bool(payload.get("enable_thinking", False))},
+            }
+            seed = payload.get("seed")
+            if seed is not None:
+                body["seed"] = int(seed) & 0x7FFFFFFF
+
+            req_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            port = self._port
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
+            ev_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+
+            def _http_reader() -> None:
+                try:
+                    assert conn is not None
+                    conn.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        body=req_bytes,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream",
+                            "Connection": "close",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    ctype = str(resp.getheader("Content-Type") or "").lower()
+                    if resp.status >= 400:
+                        err_text = resp.read(2048).decode("utf-8", errors="replace").strip()
+                        ev_q.put(("http_error", (resp.status, err_text)))
+                        return
+                    if "application/json" in ctype and "text/event-stream" not in ctype:
+                        raw_json = resp.read().decode("utf-8", errors="replace")
+                        ev_q.put(("json_body", raw_json))
+                        return
+                    while True:
+                        raw_line = resp.readline()
+                        if not raw_line:
+                            break
+                        ev_q.put(("line", raw_line))
+                    ev_q.put(("eof", None))
+                except Exception as exc:
+                    ev_q.put(("exc", exc))
+
+            t_gen = time.perf_counter()
+            reader_thread = threading.Thread(target=_http_reader, name="xcn-llama-sse", daemon=True)
+            reader_thread.start()
+
+            idle_budget = max(1.0, float(timeout_sec))
+            stage = "prefill"
+            budget = max(1.0, float(payload.get("prefill_timeout_sec") or idle_budget))
+            deadline = time.monotonic() + budget
+
+            text_parts: List[str] = []
+            reasoning_parts: List[str] = []
+            raw_non_sse_lines: List[str] = []
+            usage: Dict[str, Any] = {}
+            resolved_model = self._loaded_model_name
+            saw_sse = False
+            saw_done = False
+            finish_reason: Optional[str] = None
 
             while True:
-                if _is_comfy_interrupted():
-                    try:
-                        self._send_locked({"cmd": "cancel", "req_id": req_id})
-                    except Exception:
-                        pass
-                    self._shutdown_locked()
-                    _raise_comfy_interrupted()
-
-                if cancel_event is not None and cancel_event.is_set() and not cancel_sent:
-                    cancel_sent = True
-                    cancel_grace_deadline = time.monotonic() + 4.0
-                    try:
-                        self._send_locked({"cmd": "cancel", "req_id": req_id})
-                    except Exception:
-                        pass
-
-                now = time.monotonic()
-                if cancel_grace_deadline is not None and now >= cancel_grace_deadline:
-                    # Worker is stuck inside C++ prefill/load and could not stop promptly -> kill cleanly
-                    self._shutdown_locked()
-                    return {
-                        "ok": True,
-                        "text": "",
-                        "reasoning": "",
-                        "used_vision": False,
-                        "model": Path(str(payload.get("model_path") or "")).name,
-                        "usage": {},
-                        "cancelled": True,
-                    }
-
-                remaining = deadline - now
+                self._check_abort(cancel_event)
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._shutdown_locked()
-                    raise TimeoutError(f"Local GGUF worker timed out after {timeout_sec}s")
-
+                    raise TimeoutError(
+                        f"llama-server timed out after {budget:g}s during {stage}. {self._tail()}"
+                    )
                 try:
-                    ev = self._event_q.get(timeout=min(0.15, remaining))
+                    kind, item = ev_q.get(timeout=min(0.1, remaining))
                 except queue.Empty:
                     if not self.is_alive():
-                        rc = self._proc.returncode if self._proc else -1
-                        tail = " | ".join(list(self._stderr_tail)[-8:])
-                        self._shutdown_locked()
-                        raise RuntimeError(f"Local GGUF worker crashed (code {rc}). {tail}")
+                        rc = self._proc.poll() if self._proc else None
+                        raise RuntimeError(f"llama-server exited during {stage} (code {rc}). {self._tail()}")
                     continue
 
-                if ev is None:
-                    rc = self._proc.returncode if self._proc else -1
-                    tail = " | ".join(list(self._stderr_tail)[-8:])
-                    self._shutdown_locked()
-                    raise RuntimeError(f"Local GGUF worker exited unexpectedly (code {rc}). {tail}")
+                if kind == "http_error":
+                    status_code, err_text = item
+                    raise RuntimeError(f"llama-server HTTP {status_code}: {err_text or self._tail()}")
+                if kind == "exc":
+                    self._check_abort(cancel_event)
+                    if not self.is_alive():
+                        rc = self._proc.poll() if self._proc else None
+                        raise RuntimeError(f"llama-server exited during {stage} (code {rc}). {self._tail()}")
+                    raise RuntimeError(f"llama-server HTTP stream failed during {stage}: {item}. {self._tail()}")
+                if kind == "json_body":
+                    data = json.loads(item)
+                    if isinstance(data, dict) and data.get("error"):
+                        err_obj = data["error"]
+                        err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        raise RuntimeError(f"llama-server error: {err_msg or err_obj}")
+                    choices = data.get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    txt = str(msg.get("content") or "")
+                    rsn = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                    if on_event is not None and (txt or rsn):
+                        on_event({"type": "delta", "content": txt, "reasoning": rsn})
+                    return {
+                        "ok": True,
+                        "text": txt,
+                        "reasoning": rsn,
+                        "used_vision": use_vision,
+                        "model": data.get("model") or resolved_model,
+                        "usage": data.get("usage") or {},
+                        "load_ms": load_ms,
+                        "gen_ms": round((time.perf_counter() - t_gen) * 1000),
+                        "cached_in_vram": was_cached,
+                        "cancelled": False,
+                    }
+                if kind == "eof":
+                    break
 
-                ev_req = ev.get("req_id")
-                if ev_req is not None and ev_req != req_id:
+                line = item.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
                     continue
+                if line.startswith("data:"):
+                    saw_sse = True
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        saw_done = True
+                        break
+                    try:
+                        chunk = json.loads(payload_str)
+                    except Exception:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
+                        err_obj = chunk["error"]
+                        err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        raise RuntimeError(f"llama-server stream error during {stage}: {err_msg or err_obj}")
+                    if chunk.get("model"):
+                        resolved_model = str(chunk["model"])
+                    if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                        usage = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    if choices[0].get("finish_reason"):
+                        finish_reason = str(choices[0]["finish_reason"])
+                    delta = choices[0].get("delta") or choices[0].get("message") or {}
+                    if not isinstance(delta, dict):
+                        continue
+                    c_delta = str(delta.get("content") or "")
+                    r_delta = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
+                    if c_delta or r_delta:
+                        stage, budget = "generating", idle_budget
+                        deadline = time.monotonic() + idle_budget
+                        if r_delta:
+                            reasoning_parts.append(r_delta)
+                        if c_delta:
+                            text_parts.append(c_delta)
+                        if on_event is not None:
+                            on_event({"type": "delta", "content": c_delta, "reasoning": r_delta})
+                elif not saw_sse:
+                    raw_non_sse_lines.append(line)
 
-                etype = ev.get("type")
-                if etype in ("stage", "delta"):
-                    if on_event is not None:
-                        on_event(ev)
-                    continue
-                if etype == "done":
-                    return ev
-                if etype == "loaded":
-                    return ev
-                if etype == "unloaded":
-                    return ev
-                if etype == "error":
-                    raise RuntimeError(f"Local GGUF inference error: {ev.get('error', 'unknown error')}")
+            if not saw_sse and raw_non_sse_lines:
+                data = json.loads("\n".join(raw_non_sse_lines))
+                if isinstance(data, dict) and data.get("error"):
+                    err_obj = data["error"]
+                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    raise RuntimeError(f"llama-server error: {err_msg or err_obj}")
+                choices = data.get("choices") or []
+                msg = (choices[0].get("message") or {}) if choices else {}
+                txt = str(msg.get("content") or "")
+                rsn = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                if on_event is not None and (txt or rsn):
+                    on_event({"type": "delta", "content": txt, "reasoning": rsn})
+                return {
+                    "ok": True,
+                    "text": txt,
+                    "reasoning": rsn,
+                    "used_vision": use_vision,
+                    "model": data.get("model") or resolved_model,
+                    "usage": data.get("usage") or usage,
+                    "load_ms": load_ms,
+                    "gen_ms": round((time.perf_counter() - t_gen) * 1000),
+                    "cached_in_vram": was_cached,
+                    "cancelled": False,
+                }
 
-    def _shutdown_locked(self) -> None:
-        proc = self._proc
-        self._proc = None
+            if saw_sse and not saw_done and not finish_reason:
+                raise RuntimeError(f"llama-server SSE 流异常中断（未收到 [DONE] 或 finish_reason）. {self._tail()}")
+
+            return {
+                "ok": True,
+                "text": "".join(text_parts),
+                "reasoning": "".join(reasoning_parts),
+                "used_vision": use_vision,
+                "model": resolved_model,
+                "usage": usage,
+                "load_ms": load_ms,
+                "gen_ms": round((time.perf_counter() - t_gen) * 1000),
+                "cached_in_vram": was_cached,
+                "cancelled": False,
+            }
+        except _WorkerCancelled:
+            _close_http_connection(conn)
+            if reader_thread is not None:
+                reader_thread.join(timeout=0.5)
+            self._shutdown_locked(force=True)
+            return cancelled
+        except BaseException:
+            _close_http_connection(conn)
+            if reader_thread is not None:
+                reader_thread.join(timeout=0.5)
+            self._shutdown_locked(force=True)
+            raise
+        finally:
+            _close_http_connection(conn)
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=0.2)
+            self._lock.release()
+
+    def _shutdown_locked(self, *, force: bool = False) -> None:
+        proc, self._proc = self._proc, None
+        self._port = 0
+        self._base_key = None
+        self._loaded_vision = False
+        self._loaded_mmproj = ""
+        self._loaded_model_name = ""
         if proc is None:
             return
         try:
-            if proc.poll() is None and proc.stdin is not None:
+            if not force and proc.poll() is None:
                 try:
-                    proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                except Exception:
+                    proc.terminate()
+                except OSError:
                     pass
                 try:
-                    proc.wait(timeout=3.0)
+                    proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            if self._log_thread is not None and self._log_thread.ident is not None:
+                self._log_thread.join(timeout=0.2)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -345,29 +705,19 @@ class LLMEngine:
     ) -> None:
         self.config_manager = config_manager or get_config_manager()
         self.lifecycle = lifecycle or get_lifecycle_manager()
-        self._gguf_worker = _PersistentGGUFWorker()
-        self._inproc_runner: Any = None
-        self._inproc_lock = threading.Lock()
+        self._llama_server = _ManagedLlamaServer()
         self._hf_model: Any = None
         self._hf_tokenizer: Any = None
         self._hf_key: Any = None
         self._hf_on_gpu: bool = False
         self.lifecycle.register_unloader(self.SLOT_NAME, self.unload)
         self.lifecycle.register_vram_evictor(self.SLOT_NAME, self.evict_vram_to_ram)
-        atexit.register(self._gguf_worker.shutdown)
+        atexit.register(self._llama_server.shutdown)
 
     def _evict_other_providers_vram(self, target_provider: str) -> None:
-        """Ensure switching between GGUF subprocess / in-process / HF never overlaps two models in VRAM."""
-        if target_provider != "llama_cpp_subprocess":
-            self._gguf_worker.shutdown()
-        if target_provider != "llama_cpp_inprocess":
-            with self._inproc_lock:
-                if self._inproc_runner is not None:
-                    try:
-                        self._inproc_runner.unload()
-                    except Exception:
-                        pass
-                    self._inproc_runner = None
+        """Ensure switching between managed llama-server and HF never overlaps two models in VRAM."""
+        if target_provider != "llama_server":
+            self._llama_server.shutdown()
         if target_provider != "transformers_local" and self._hf_model is not None and self._hf_on_gpu:
             try:
                 self._hf_model.to("cpu")
@@ -379,25 +729,15 @@ class LLMEngine:
                 self._hf_on_gpu = False
 
     def _is_provider_resident_in_vram(self, provider: str) -> bool:
-        if provider == "llama_cpp_subprocess":
-            return self._gguf_worker.is_alive()
-        if provider == "llama_cpp_inprocess":
-            with self._inproc_lock:
-                return self._inproc_runner is not None
+        if provider == "llama_server":
+            return self._llama_server.is_alive()
         if provider == "transformers_local":
             return self._hf_model is not None and self._hf_on_gpu
         return False
 
     def evict_vram_to_ram(self) -> None:
         """Release 100% of GPU VRAM (0 MB residual) while keeping L1 RAM warm cache intact."""
-        self._gguf_worker.shutdown()
-        with self._inproc_lock:
-            if self._inproc_runner is not None:
-                try:
-                    self._inproc_runner.unload()
-                except Exception:
-                    pass
-                self._inproc_runner = None
+        self._llama_server.shutdown()
         if self._hf_model is not None and self._hf_on_gpu:
             try:
                 self._hf_model.to("cpu")
@@ -412,14 +752,7 @@ class LLMEngine:
 
     def unload(self) -> None:
         """Full unload: release all GPU VRAM and drop any in-process RAM tensors."""
-        self._gguf_worker.shutdown()
-        with self._inproc_lock:
-            if self._inproc_runner is not None:
-                try:
-                    self._inproc_runner.unload()
-                except Exception:
-                    pass
-                self._inproc_runner = None
+        self._llama_server.shutdown()
         if self._hf_model is not None:
             try:
                 self._hf_model.to("cpu")
@@ -433,17 +766,12 @@ class LLMEngine:
     def _resolve_local_model_info(self, profile: Dict[str, Any], expected_format: str = "gguf") -> Dict[str, Any]:
         configured_path = str(profile.get("model_path") or "").strip()
         configured_mmproj = str(profile.get("mmproj_path") or "").strip()
-        discovered = self.config_manager.discover_llm_models()
-
         if configured_path:
             p = Path(configured_path)
             if p.exists():
                 mmproj = configured_mmproj
                 if not mmproj and p.is_file():
-                    for m in discovered:
-                        if Path(m["path"]).resolve() == p.resolve():
-                            mmproj = str(m.get("mmproj_path") or "")
-                            break
+                    mmproj = ConfigManager.find_mmproj(p)
                 return {
                     "name": p.name,
                     "path": str(p.resolve()),
@@ -451,6 +779,8 @@ class LLMEngine:
                     "supports_vision": bool(mmproj and Path(mmproj).is_file()),
                     "format": "transformers" if p.is_dir() else "gguf",
                 }
+        discovered = self.config_manager.discover_llm_models()
+        if configured_path:
             for m in discovered:
                 if configured_path.casefold() in (m["name"].casefold(), m["rel_name"].casefold()):
                     res = dict(m)
@@ -458,6 +788,7 @@ class LLMEngine:
                         res["mmproj_path"] = configured_mmproj
                         res["supports_vision"] = Path(configured_mmproj).is_file()
                     return res
+            raise FileNotFoundError(f"Configured {expected_format} model not found: {configured_path}")
 
         for m in discovered:
             if not m.get("is_embedding") and m.get("format") == expected_format:
@@ -473,10 +804,10 @@ class LLMEngine:
         )
 
     def profile_supports_vision(self, profile: Dict[str, Any]) -> bool:
-        provider = str(profile.get("provider", "llama_cpp_subprocess"))
+        provider = normalize_llm_provider(profile.get("provider"))
         if provider == "openai_api":
             return bool(profile.get("supports_vision", True))
-        if provider in ("llama_cpp_subprocess", "llama_cpp_inprocess"):
+        if provider == "llama_server":
             try:
                 info = self._resolve_local_model_info(profile, "gguf")
                 return bool(info.get("supports_vision"))
@@ -527,11 +858,13 @@ class LLMEngine:
         if not p_main.is_file():
             return {"warmed": False, "skipped_reason": "file_not_found", "elapsed_ms": 0, "size_mb": 0.0}
 
-        if not force and self.lifecycle.is_ram_warm(str(p_main)):
+        if not force and self.lifecycle.is_ram_warm(str(p_main)) and (
+            not mmproj_path or self.lifecycle.is_ram_warm(mmproj_path)
+        ):
             size_mb = round(p_main.stat().st_size / (1024 * 1024), 1)
             return {"warmed": True, "already_warm": True, "elapsed_ms": 0, "size_mb": size_mb}
 
-        files = [p_main]
+        files = [p_main] if force or not self.lifecycle.is_ram_warm(str(p_main)) else []
         if mmproj_path and Path(mmproj_path).is_file():
             files.append(Path(mmproj_path))
 
@@ -542,7 +875,7 @@ class LLMEngine:
         reserve_mb = float(vcfg.get("ram_reserve_gb", 6.0)) * 1024.0
         ram = get_ram_info()
         avail_mb = float(ram.get("available_mb") or 0)
-        if avail_mb > 0 and (avail_mb - total_mb) < reserve_mb:
+        if (avail_mb - total_mb) < reserve_mb:
             return {
                 "warmed": False,
                 "already_warm": False,
@@ -570,12 +903,15 @@ class LLMEngine:
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000),
                             "size_mb": total_mb,
                         }
+                    if cancel_event is None and _is_comfy_interrupted():
+                        _raise_comfy_interrupted()
                     n = fh.readinto(view)
                     if not n:
                         break
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000)
-        self.lifecycle.mark_ram_warm(str(p_main), p_main.name, total_mb)
+        for fp in files:
+            self.lifecycle.mark_ram_warm(str(fp), fp.name, round(fp.stat().st_size / 1048576, 1))
         return {
             "warmed": True,
             "already_warm": False,
@@ -602,22 +938,12 @@ class LLMEngine:
         raw_mmap = profile.get("use_mmap", "auto")
         mmproj = (info.get("mmproj_path") or "") if use_vision else ""
 
-        if isinstance(raw_mmap, bool):
-            if raw_mmap and allow_ram_warm and os.name == "nt" and not self.lifecycle.is_ram_warm(info["path"]):
-                self.warm_model_to_ram(info["path"], mmproj, on_stream=on_stream, cancel_event=cancel_event)
-            return raw_mmap
-
-        # "auto" mode: on Windows, warm sequentially into OS Page Cache first, then mmap from warm RAM;
-        # if RAM headroom is tight, fall back to use_mmap=False (linear C++ fread) to avoid 4KB cold page-fault stalls.
-        if os.name == "nt":
-            if self.lifecycle.is_ram_warm(info["path"]):
-                return True
-            if allow_ram_warm:
-                warm_res = self.warm_model_to_ram(info["path"], mmproj, on_stream=on_stream, cancel_event=cancel_event)
-                if warm_res.get("warmed"):
-                    return True
-            return False
-        return True
+        # Prefetch and mapping are independent. Skipping a warm-up must not force a
+        # private model-sized allocation, particularly when RAM is already scarce.
+        use_mmap = raw_mmap if isinstance(raw_mmap, bool) else True
+        if use_mmap and allow_ram_warm and os.name == "nt":
+            self.warm_model_to_ram(info["path"], mmproj, on_stream=on_stream, cancel_event=cancel_event)
+        return use_mmap
 
     def _resolve_keep_alive_policy(
         self,
@@ -654,11 +980,18 @@ class LLMEngine:
         n_ctx = int(profile.get("n_ctx", 4096))
         n_batch = int(profile.get("n_batch") or min(2048, max(512, n_ctx)))
         n_threads = int(profile.get("n_threads") or 0)
+        timeout = max(1, int(profile.get("timeout_sec", 180)))
+        mmproj = info.get("mmproj_path") or ""
+        if image_paths and not info.get("supports_vision"):
+            raise ValueError("当前 GGUF 未找到可用的 mmproj 视觉模型，请检查角色设置。")
+        # Budget cold disk I/O separately from prefill and token inactivity.
+        size = sum(Path(f).stat().st_size for f in (info["path"], mmproj) if f and Path(f).is_file())
         return {
+            "loading_vram_timeout_sec": profile.get("loading_vram_timeout_sec") or timeout + size // (32 * 1048576),
+            "prefill_timeout_sec": profile.get("prefill_timeout_sec") or timeout * (2 if image_paths else 1),
             "model_path": info["path"],
             "mmproj_path": info.get("mmproj_path") or "",
-            "chat_handler": profile.get("chat_handler") or "auto",
-            "image_paths": image_paths if info.get("supports_vision") else [],
+            "image_paths": image_paths,
             "history_messages": history_messages,
             "system_prompt": system_prompt,
             "user_text": user_text,
@@ -689,7 +1022,7 @@ class LLMEngine:
         prof = dict(profile) if isinstance(profile, dict) else self.config_manager.get_llm_profile(profile_id)
         if isinstance(profile_override, dict):
             prof.update(profile_override)
-        provider = str(prof.get("provider") or "llama_cpp_subprocess")
+        provider = normalize_llm_provider(prof.get("provider"))
         norm_target = "vram" if str(target or "ram").strip().lower() == "vram" else "ram"
 
         if provider == "openai_api":
@@ -701,7 +1034,7 @@ class LLMEngine:
                 "lifecycle": self.lifecycle.status(),
             }
 
-        if provider in ("llama_cpp_subprocess", "llama_cpp_inprocess"):
+        if provider == "llama_server":
             info = self._resolve_local_model_info(prof, "gguf")
             if norm_target == "ram":
                 res = self.warm_model_to_ram(info["path"], info.get("mmproj_path") or "", force=True)
@@ -723,7 +1056,8 @@ class LLMEngine:
                     "lifecycle": self.lifecycle.status(),
                 }
 
-            # target == "vram": warm RAM then load into L2 VRAM hot worker
+            # target == "vram": warm RAM then start managed llama-server into L2 VRAM
+            binary_path = self._resolve_or_install_llama_server()
             vcfg = cfg.get("vram", {})
             free_comfy = bool(vcfg.get("free_comfy_vram_before_load", True))
             _, keep_alive_sec = self._resolve_keep_alive_policy(prof, cfg, evict_after=False)
@@ -737,18 +1071,13 @@ class LLMEngine:
                 use_mmap = self._resolve_effective_mmap(prof, info, use_vision=bool(info.get("supports_vision")))
                 payload = self._build_gguf_payload(prof, info, "", "", [], [], None, use_mmap=use_mmap)
                 payload["preload_vision"] = bool(info.get("supports_vision"))
-                if provider == "llama_cpp_subprocess":
-                    res = self._gguf_worker.request("load", payload, timeout_sec=int(prof.get("timeout_sec", 180)))
-                    if not res.get("ok"):
-                        raise RuntimeError(str(res.get("error") or "Local GGUF worker preload failed"))
-                else:
-                    from .llm_worker import LlamaSessionRunner
-
-                    with self._inproc_lock:
-                        if self._inproc_runner is None:
-                            self._inproc_runner = LlamaSessionRunner()
-                        was_cached, load_ms, _ = self._inproc_runner.ensure_loaded(payload)
-                    res = {"ok": True, "cached_in_vram": was_cached, "load_ms": load_ms, "model": info["name"]}
+                res = self._llama_server.preload(
+                    binary_path,
+                    payload,
+                    timeout_sec=int(prof.get("timeout_sec", 180)),
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(str(res.get("error") or "Managed llama-server preload failed"))
                 self.lifecycle.mark_ram_warm(info["path"], info["name"], round(Path(info["path"]).stat().st_size / (1024 * 1024), 1))
                 loaded_ok = self._is_provider_resident_in_vram(provider)
             finally:
@@ -875,12 +1204,14 @@ class LLMEngine:
         if profile_override:
             profile.update({k: v for k, v in profile_override.items() if v is not None})
 
-        provider = str(profile.get("provider") or "llama_cpp_subprocess")
+        provider = normalize_llm_provider(profile.get("provider"))
         vcfg = cfg.get("vram", {})
         free_comfy = bool(vcfg.get("free_comfy_vram_before_load", True))
         strip_think = bool(profile.get("strip_thinking", True))
 
         valid_images = [str(Path(p).resolve()) for p in (image_paths or []) if p and Path(p).is_file()]
+        if provider == "llama_server" and len(valid_images) != len(image_paths or []):
+            raise FileNotFoundError("MISSING_IMAGE: 图片不存在或无法读取。")
         effective_task = (task or "auto").strip() or "auto"
         system_prompt = self.resolve_system_prompt(effective_task, custom_system_prompt, profile=profile)
 
@@ -888,7 +1219,7 @@ class LLMEngine:
         if not prompt_text and not valid_images:
             prompt_text = "Proceed." if system_prompt else ""
 
-        is_local_vram = provider in ("llama_cpp_subprocess", "llama_cpp_inprocess", "transformers_local") or (
+        is_local_vram = provider in ("llama_server", "transformers_local") or (
             provider == "openai_api" and profile.get("post_unload_hook", "none") != "none"
         )
         unload_immediately, keep_alive_sec = self._resolve_keep_alive_policy(profile, cfg, evict_after=evict_after)
@@ -932,20 +1263,24 @@ class LLMEngine:
                                 on_stream({"type": "delta", "content": chunk, "reasoning": ""})
 
         label = f"{provider}:{profile.get('id', 'custom')}"
+        cancelled = {"ok": True, "cancelled": True, "text": "", "provider": provider, "vram_released": True}
         if is_local_vram:
-            self.lifecycle.acquire(self.SLOT_NAME, label, free_comfy_vram=free_comfy)
+            emit_stage("waiting_vram")
+            if self.lifecycle.acquire(
+                self.SLOT_NAME, label, free_comfy_vram=free_comfy, cancel_event=cancel_event,
+                before_free=lambda: emit_stage("freeing_vram"),
+            ) is False:
+                cancelled["vram_released"] = not self._is_provider_resident_in_vram(provider)
+                return cancelled
         succeeded = False
         try:
             if is_local_vram:
+                if cancel_event is not None and cancel_event.is_set():
+                    return cancelled
                 self._evict_other_providers_vram(provider)
             hist_msgs = history_messages or []
-            if provider == "llama_cpp_subprocess":
-                raw = self._run_llama_subprocess(
-                    profile, system_prompt, prompt_text, valid_images, hist_msgs, seed,
-                    on_event=handle_raw_event, cancel_event=cancel_event,
-                )
-            elif provider == "llama_cpp_inprocess":
-                raw = self._run_llama_inprocess(
+            if provider == "llama_server":
+                raw = self._run_llama_server(
                     profile, system_prompt, prompt_text, valid_images, hist_msgs, seed,
                     on_event=handle_raw_event, cancel_event=cancel_event,
                 )
@@ -985,8 +1320,10 @@ class LLMEngine:
             raw["provider"] = provider
             raw["profile_id"] = profile.get("id", "")
             raw["task"] = effective_task
-            succeeded = True
-            still_resident = (not unload_immediately) and is_local_vram and self._is_provider_resident_in_vram(provider)
+            if cancel_event is not None and cancel_event.is_set():
+                raw["cancelled"] = True
+            succeeded = not raw.get("cancelled")
+            still_resident = succeeded and (not unload_immediately) and is_local_vram and self._is_provider_resident_in_vram(provider)
             raw["vram_released"] = not still_resident
             return raw
         finally:
@@ -998,7 +1335,44 @@ class LLMEngine:
                     keep_alive_sec=keep_alive_sec if keep_hot else 0.0,
                 )
 
-    def _run_llama_subprocess(
+    def _resolve_or_install_llama_server(
+        self,
+        *,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> str:
+        """Resolve local `llama-server` binary, automatically installing official release on first run."""
+        try:
+            binary_path, _ = self.config_manager.resolve_llama_server_binary()
+            return binary_path
+        except FileNotFoundError:
+            cfg_path = str((self.config_manager.get().get("paths") or {}).get("llama_server_path") or "").strip()
+            env_path = str(os.environ.get("XCN_LLAMA_SERVER_PATH") or "").strip()
+            auto_enabled = os.environ.get("XCN_LLAMA_SERVER_AUTO_INSTALL", "1") != "0"
+            if cfg_path or env_path or not auto_enabled:
+                raise
+
+        def _forward_progress(st: Dict[str, Any]) -> None:
+            if on_event is not None:
+                on_event({
+                    "type": "stage",
+                    "stage": "installing_runtime",
+                    "percent": int(st.get("percent") or 0),
+                    "message": str(st.get("message") or "正在自动准备官方 llama-server…"),
+                })
+
+        _forward_progress({"percent": 1, "message": "首次使用本地 GGUF，正在自动安装官方 llama-server…"})
+        res = install_llama_server(
+            self.config_manager,
+            backend="auto",
+            force=False,
+            on_progress=_forward_progress,
+            cancel_event=cancel_event,
+            before_swap=self._llama_server.shutdown,
+        )
+        return str(res["path"])
+
+    def _run_llama_server(
         self,
         profile: Dict[str, Any],
         system_prompt: str,
@@ -1011,6 +1385,12 @@ class LLMEngine:
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         info = self._resolve_local_model_info(profile, "gguf")
+        try:
+            binary_path = self._resolve_or_install_llama_server(on_event=on_event, cancel_event=cancel_event)
+        except InterruptedError:
+            if cancel_event is not None and cancel_event.is_set():
+                return {"ok": True, "text": "", "cancelled": True, "load_ms": 0, "gen_ms": 0}
+            raise
         timeout_sec = int(profile.get("timeout_sec", 180))
         use_vision = bool(image_paths and info.get("supports_vision"))
         use_mmap = self._resolve_effective_mmap(
@@ -1019,50 +1399,17 @@ class LLMEngine:
         payload = self._build_gguf_payload(
             profile, info, system_prompt, user_text, image_paths, history_messages, seed, use_mmap=use_mmap
         )
-        result = self._gguf_worker.request(
-            "generate",
+        result = self._llama_server.generate(
+            binary_path,
             payload,
             timeout_sec=timeout_sec,
             on_event=on_event,
             cancel_event=cancel_event,
         )
         if not result.get("ok"):
-            raise RuntimeError(f"Local GGUF inference error: {result.get('error', 'unknown error')}")
-        try:
-            size_mb = round(Path(info["path"]).stat().st_size / (1024 * 1024), 1)
-            self.lifecycle.mark_ram_warm(info["path"], info["name"], size_mb)
-        except OSError:
-            pass
-        return result
-
-    def _run_llama_inprocess(
-        self,
-        profile: Dict[str, Any],
-        system_prompt: str,
-        user_text: str,
-        image_paths: List[str],
-        history_messages: List[Dict[str, str]],
-        seed: Optional[int],
-        *,
-        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> Dict[str, Any]:
-        from .llm_worker import LlamaSessionRunner
-
-        info = self._resolve_local_model_info(profile, "gguf")
-        use_vision = bool(image_paths and info.get("supports_vision"))
-        use_mmap = self._resolve_effective_mmap(
-            profile, info, use_vision=use_vision, on_stream=on_event, cancel_event=cancel_event
-        )
-        payload = self._build_gguf_payload(
-            profile, info, system_prompt, user_text, image_paths, history_messages, seed, use_mmap=use_mmap
-        )
-        with self._inproc_lock:
-            if self._inproc_runner is None:
-                self._inproc_runner = LlamaSessionRunner()
-            result = self._inproc_runner.generate(payload, on_event=on_event, cancel_event=cancel_event)
-        if not result.get("ok"):
-            raise RuntimeError(f"In-process GGUF error: {result.get('error', 'unknown error')}")
+            raise RuntimeError(f"llama-server inference error: {result.get('error', 'unknown error')}")
+        if result.get("cancelled"):
+            return result
         try:
             size_mb = round(Path(info["path"]).stat().st_size / (1024 * 1024), 1)
             self.lifecycle.mark_ram_warm(info["path"], info["name"], size_mb)
@@ -1481,24 +1828,41 @@ class LLMEngine:
 
     def test_profile(self, profile: Dict[str, Any]) -> Dict[str, Any]:
         """Lightweight connectivity / model availability verification without heavy inference."""
-        provider = str(profile.get("provider") or "llama_cpp_subprocess")
-        if provider in ("llama_cpp_subprocess", "llama_cpp_inprocess"):
+        provider = normalize_llm_provider(profile.get("provider"))
+        if provider == "llama_server":
             info = self._resolve_local_model_info(profile, "gguf")
+            binary_path, source = self.config_manager.resolve_llama_server_binary()
+            ver = "ready"
             try:
-                import llama_cpp  # type: ignore
-
-                ver = getattr(llama_cpp, "__version__", "installed")
-            except ImportError as e:
-                raise RuntimeError("llama-cpp-python is not installed in the ComfyUI Python environment.") from e
+                exe_prefix, cwd, env = _exe_launch_spec(binary_path)
+                run_kwargs: Dict[str, Any] = {
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": 5,
+                    "cwd": cwd,
+                    "env": env,
+                    "check": False,
+                }
+                if os.name == "nt":
+                    run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.run([*exe_prefix, "--version"], **run_kwargs)
+                combined = (proc.stdout or proc.stderr or "").strip().splitlines()
+                if combined:
+                    ver = combined[0].strip()[:80]
+            except Exception:
+                ver = "ready"
             warm = self.lifecycle.is_ram_warm(info["path"])
             return {
                 "ok": True,
                 "message": (
-                    f"Ready: {info['name']} (llama-cpp-python {ver}, "
+                    f"Ready: {info['name']} (llama-server {ver}, "
                     f"vision={'ON' if info['supports_vision'] else 'OFF'}, "
                     f"RAM={'已预热' if warm else '未预热'})"
                 ),
                 "model": info,
+                "llama_server": {"path": binary_path, "source": source, "version": ver},
             }
         if provider == "transformers_local":
             info = self._resolve_local_model_info(profile, "transformers")

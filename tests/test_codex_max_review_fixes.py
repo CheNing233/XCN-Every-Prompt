@@ -347,11 +347,13 @@ def test_remote_openai_api_skips_vram_lock_and_gguf_honors_interrupt(tmp_path: P
     assert max_in_flight == 2
     assert acquire_calls == []
 
-    # 2) GGUF subprocess checks interrupt flag and terminates worker promptly
-    fake_worker = tmp_path / "slow_worker.py"
-    fake_worker.write_text("import time; time.sleep(30)\n", encoding="utf-8")
-    monkeypatch.setattr(llm_engine, "WORKER_SCRIPT", fake_worker)
-    monkeypatch.setattr(engine, "_resolve_local_model_info", lambda *_a, **_kw: {"path": "x.gguf", "supports_vision": False})
+    # 2) Managed llama-server checks interrupt flag and terminates process promptly
+    fake_server = tmp_path / "slow_llama_server.py"
+    fake_server.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    fake_model = tmp_path / "x.gguf"
+    fake_model.write_bytes(b"GGUF")
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_server))
+    monkeypatch.setattr(engine, "_resolve_local_model_info", lambda *_a, **_kw: {"path": str(fake_model), "name": "x.gguf", "supports_vision": False})
 
     checks = {"n": 0}
 
@@ -363,7 +365,7 @@ def test_remote_openai_api_skips_vram_lock_and_gguf_honors_interrupt(tmp_path: P
 
     t0 = time.monotonic()
     with pytest.raises(InterruptedError):
-        engine._run_llama_subprocess({"timeout_sec": 30}, "sys", "hi", [], [], 1)
+        engine._run_llama_server({"timeout_sec": 30}, "sys", "hi", [], [], 1)
     assert time.monotonic() - t0 < 5.0
 
 
