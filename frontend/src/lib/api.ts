@@ -591,6 +591,7 @@ export interface ChatMessageMeta {
   reasoning?: string;
   load_ms?: number;
   gen_ms?: number;
+  device?: string;
   cached_in_vram?: boolean;
   stopped?: boolean;
   streaming?: boolean;
@@ -974,6 +975,8 @@ export interface LlamaServerStatus {
   tag?: string;
   backend?: string;
   version?: string;
+  devices?: string[];
+  needs_gpu_repair?: boolean;
   auto_install?: boolean;
   error?: string;
 }

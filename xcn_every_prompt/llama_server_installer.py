@@ -449,11 +449,42 @@ def _download_file(
         raise
 
 
-def _verify_llama_server_binary(
-    binary_path: Path,
-    *,
-    extra_lib_dir: Optional[str] = None,
-) -> Tuple[bool, str]:
+def extract_device_id(device_line: str) -> str:
+    """Extract canonical llama-server `--device` ID (e.g. `CUDA0`, `Vulkan0`) from a `--list-devices` line."""
+    m = re.match(r"^\s*((?:CUDA|Vulkan|Metal|ROCm|HIP|SYCL|OpenCL|RPC)\d*)\s*:", str(device_line or ""), re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def find_missing_cuda_runtime_dlls(cuda_major: int, search_dirs: Sequence[Path]) -> List[str]:
+    """Deterministically check required CUDA runtime shared libraries for `cuda_major` across search dirs + PATH."""
+    if os.name == "nt":
+        required = [f"cudart64_{cuda_major}.dll", f"cublas64_{cuda_major}.dll", f"cublasLt64_{cuda_major}.dll"]
+        env_dirs = [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()]
+    else:
+        required = [f"libcudart.so.{cuda_major}", f"libcublas.so.{cuda_major}", f"libcublasLt.so.{cuda_major}"]
+        env_dirs = [
+            Path(p) for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p.strip()
+        ] + [Path("/usr/local/cuda/lib64"), Path("/usr/lib/x86_64-linux-gnu")]
+
+    dirs: List[Path] = []
+    seen = set()
+    for d in (*search_dirs, *env_dirs):
+        try:
+            key = str(d.resolve()).casefold()
+        except OSError:
+            key = str(d).casefold()
+        if key not in seen and d.is_dir():
+            seen.add(key)
+            dirs.append(d)
+
+    missing: List[str] = []
+    for lib_name in required:
+        if not any((d / lib_name).is_file() for d in dirs):
+            missing.append(lib_name)
+    return missing
+
+
+def _build_runtime_env(binary_path: Path, *, extra_lib_dir: Optional[str] = None) -> Dict[str, str]:
     env = os.environ.copy()
     path_parts = [str(binary_path.parent)]
     if extra_lib_dir:
@@ -468,7 +499,63 @@ def _verify_llama_server_binary(
         if env.get("LD_LIBRARY_PATH"):
             ld.append(env["LD_LIBRARY_PATH"])
         env["LD_LIBRARY_PATH"] = os.pathsep.join(ld)
+    return env
 
+
+def probe_llama_server_devices(
+    binary_path: Path,
+    *,
+    extra_lib_dir: Optional[str] = None,
+) -> List[str]:
+    """Run `llama-server --list-devices` and return discovered accelerator device lines."""
+    env = _build_runtime_env(binary_path, extra_lib_dir=extra_lib_dir)
+    cmd = (
+        [sys.executable, "-u", str(binary_path), "--list-devices"]
+        if binary_path.suffix.lower() == ".py"
+        else [str(binary_path), "--list-devices"]
+    )
+    kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 15,
+        "cwd": str(binary_path.parent),
+        "env": env,
+        "check": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+    except OSError:
+        return []
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    devices: List[str] = []
+    in_list = False
+    for raw_line in combined.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("available devices"):
+            in_list = True
+            continue
+        if not in_list:
+            continue
+        if line.lower() in ("(none)", "none"):
+            continue
+        if re.match(r"^(?:CUDA|Vulkan|Metal|ROCm|HIP|SYCL|OpenCL|RPC)\d*\s*:", line, re.IGNORECASE):
+            devices.append(line[:160])
+    return devices
+
+
+def _verify_llama_server_binary(
+    binary_path: Path,
+    *,
+    extra_lib_dir: Optional[str] = None,
+    expected_backend: str = "cpu",
+) -> Tuple[bool, str, List[str]]:
+    env = _build_runtime_env(binary_path, extra_lib_dir=extra_lib_dir)
     cmd = [sys.executable, "-u", str(binary_path), "--version"] if binary_path.suffix.lower() == ".py" else [str(binary_path), "--version"]
     kwargs: Dict[str, Any] = {
         "capture_output": True,
@@ -485,10 +572,21 @@ def _verify_llama_server_binary(
     try:
         proc = subprocess.run(cmd, **kwargs)
     except OSError as exc:
-        return False, str(exc)
+        return False, str(exc), []
     lines = [ln.strip() for ln in f"{proc.stdout or ''}\n{proc.stderr or ''}".splitlines() if ln.strip()]
     summary = lines[0][:120] if lines else f"exit={proc.returncode}"
-    return proc.returncode == 0, summary
+    if proc.returncode != 0:
+        return False, summary, []
+
+    backend_low = str(expected_backend or "").lower()
+    devices = probe_llama_server_devices(binary_path, extra_lib_dir=extra_lib_dir)
+    if backend_low.startswith("cuda"):
+        if not any("cuda" in d.lower() for d in devices):
+            return False, f"CUDA 后端未加载（--list-devices 未检测到 CUDA 设备，通常缺少 cudart/cublas 动态库）", devices
+    elif backend_low == "vulkan":
+        if not any("vulkan" in d.lower() for d in devices):
+            return False, f"Vulkan 后端未加载（--list-devices 未检测到 Vulkan 设备）", devices
+    return True, summary, devices
 
 
 def install_llama_server(
@@ -521,16 +619,25 @@ def install_llama_server(
             try:
                 existing, source = config_manager.resolve_llama_server_binary()
                 manifest = read_installed_manifest(bin_dir)
-                return {
-                    "ok": True,
-                    "already_installed": True,
-                    "path": existing,
-                    "source": source,
-                    "tag": manifest.get("tag", ""),
-                    "backend": manifest.get("backend_label") or manifest.get("backend", ""),
-                    "version": manifest.get("version", ""),
-                    "message": f"llama-server 已就绪：{existing}",
-                }
+                # If a plugin-managed CUDA install lacks verified GPU devices (e.g. missing cudart DLLs), repair it.
+                needs_gpu_repair = (
+                    source == "plugin_bin"
+                    and str(manifest.get("backend") or "").lower().startswith("cuda")
+                    and not manifest.get("devices")
+                    and not any("cuda" in d.lower() for d in probe_llama_server_devices(Path(existing)))
+                )
+                if not needs_gpu_repair:
+                    return {
+                        "ok": True,
+                        "already_installed": True,
+                        "path": existing,
+                        "source": source,
+                        "tag": manifest.get("tag", ""),
+                        "backend": manifest.get("backend_label") or manifest.get("backend", ""),
+                        "version": manifest.get("version", ""),
+                        "devices": list(manifest.get("devices") or []),
+                        "message": f"llama-server 已就绪：{existing}",
+                    }
             except FileNotFoundError:
                 pass
 
@@ -550,75 +657,86 @@ def install_llama_server(
             cuda_ver: Optional[Tuple[int, int]] = plan["cuda_version"]
             main_name = str(main_asset["name"])
             main_size = int(main_asset.get("size") or 0)
-
-            _emit(
-                "downloading",
-                f"正在自动下载官方 llama-server（{tag} · {backend_label}）…",
-                tag=tag,
-                backend=backend_label,
-                asset=main_name,
-                percent=5,
-                downloaded_mb=0.0,
-                total_mb=round(main_size / 1048576, 1) if main_size else 0.0,
+            existing_manifest = read_installed_manifest(bin_dir)
+            reuse_existing_main = (
+                (bin_dir / exe_name).is_file()
+                and existing_manifest.get("tag") == tag
+                and existing_manifest.get("asset") == main_name
+                and cudart_asset is not None
+                and not existing_manifest.get("cudart_asset")
             )
 
-            def _on_main_progress(done_b: int, total_b: int) -> None:
-                pct = int(5 + (done_b / total_b) * 65) if total_b > 0 else 25
+            if reuse_existing_main:
+                _emit("extracting", f"复用已有 {tag} 主程序，准备补齐 CUDA 运行库…", tag=tag, backend=backend_label, percent=74)
+                shutil.copytree(bin_dir, staging_dir)
+                staged_bin = staging_dir / exe_name
+            else:
                 _emit(
                     "downloading",
-                    f"正在自动下载官方 llama-server（{tag} · {backend_label}）{min(99, pct)}%…",
-                    percent=min(70, pct),
-                    downloaded_mb=round(done_b / 1048576, 1),
-                    total_mb=round(total_b / 1048576, 1) if total_b else 0.0,
+                    f"正在自动下载官方 llama-server（{tag} · {backend_label}）…",
+                    tag=tag,
+                    backend=backend_label,
+                    asset=main_name,
+                    percent=5,
+                    downloaded_mb=0.0,
+                    total_mb=round(main_size / 1048576, 1) if main_size else 0.0,
                 )
 
-            main_archive = _download_file(
-                str(main_asset["browser_download_url"]),
-                cache_dir / main_name,
-                expected_size=main_size,
-                on_progress=_on_main_progress,
-                cancel_event=cancel_event,
-            )
-            downloaded_archives.append(main_archive)
+                def _on_main_progress(done_b: int, total_b: int) -> None:
+                    pct = int(5 + (done_b / total_b) * 65) if total_b > 0 else 25
+                    _emit(
+                        "downloading",
+                        f"正在自动下载官方 llama-server（{tag} · {backend_label}）{min(99, pct)}%…",
+                        percent=min(70, pct),
+                        downloaded_mb=round(done_b / 1048576, 1),
+                        total_mb=round(total_b / 1048576, 1) if total_b else 0.0,
+                    )
 
-            _emit("extracting", f"正在解压 {main_name}…", percent=74)
-            extracted_files = extract_runtime_archive(main_archive, staging_dir)
-            staged_bin = staging_dir / exe_name
-            if not staged_bin.is_file():
-                # Fallback if archive contained POSIX binary name on test or vice versa
-                alt = staging_dir / ("llama-server" if exe_name.endswith(".exe") else "llama-server.exe")
-                if alt.is_file():
-                    staged_bin = alt
-                else:
-                    raise RuntimeError(f"官方压缩包 {main_name} 中未找到 {exe_name}（提取到: {extracted_files[:10]}）")
+                main_archive = _download_file(
+                    str(main_asset["browser_download_url"]),
+                    cache_dir / main_name,
+                    expected_size=main_size,
+                    on_progress=_on_main_progress,
+                    cancel_event=cancel_event,
+                )
+                downloaded_archives.append(main_archive)
 
-            # Check if PyTorch ships the exact matching CUDA major version; otherwise test & fetch cudart if needed
+                _emit("extracting", f"正在解压 {main_name}…", percent=74)
+                extracted_files = extract_runtime_archive(main_archive, staging_dir)
+                staged_bin = staging_dir / exe_name
+                if not staged_bin.is_file():
+                    # Fallback if archive contained POSIX binary name on test or vice versa
+                    alt = staging_dir / ("llama-server" if exe_name.endswith(".exe") else "llama-server.exe")
+                    if alt.is_file():
+                        staged_bin = alt
+                    else:
+                        raise RuntimeError(f"官方压缩包 {main_name} 中未找到 {exe_name}（提取到: {extracted_files[:10]}）")
+
+            # Check if PyTorch ships the exact matching CUDA major version and deterministically check required CUDA DLLs
             compatible_torch_lib: Optional[str] = None
             torch_cuda = env_info.get("torch_cuda")
             if cuda_ver and torch_cuda and int(torch_cuda[0]) == int(cuda_ver[0]):
                 compatible_torch_lib = env_info.get("torch_lib_dir")
 
-            _emit("verifying", "正在校验 llama-server 可执行性与动态库依赖…", percent=80)
-            ok, ver_str = _verify_llama_server_binary(staged_bin, extra_lib_dir=compatible_torch_lib)
-            used_cudart = ""
-            if not ok and cudart_asset is not None:
+            def _download_and_extract_cudart(reason: str) -> str:
+                assert cudart_asset is not None
                 rt_name = str(cudart_asset["name"])
                 rt_size = int(cudart_asset.get("size") or 0)
                 _emit(
                     "downloading",
-                    f"正在补充下载对应 CUDA 运行库（{rt_name}）…",
+                    f"{reason}（{rt_name}）…",
                     asset=rt_name,
-                    percent=82,
+                    percent=76,
                     downloaded_mb=0.0,
                     total_mb=round(rt_size / 1048576, 1) if rt_size else 0.0,
                 )
 
                 def _on_rt_progress(done_b: int, total_b: int) -> None:
-                    pct = int(82 + (done_b / total_b) * 14) if total_b > 0 else 88
+                    pct = int(76 + (done_b / total_b) * 18) if total_b > 0 else 86
                     _emit(
                         "downloading",
-                        f"正在补充下载 CUDA 运行库 {min(96, pct)}%…",
-                        percent=min(96, pct),
+                        f"正在下载 CUDA 运行库 {min(94, pct)}%…",
+                        percent=min(94, pct),
                         downloaded_mb=round(done_b / 1048576, 1),
                         total_mb=round(total_b / 1048576, 1) if total_b else 0.0,
                     )
@@ -631,14 +749,39 @@ def install_llama_server(
                     cancel_event=cancel_event,
                 )
                 downloaded_archives.append(rt_archive)
-                _emit("extracting", f"正在解压 CUDA 运行库 {rt_name}…", percent=97)
+                _emit("extracting", f"正在解压 CUDA 运行库 {rt_name}…", percent=95)
                 extract_runtime_archive(rt_archive, staging_dir)
-                used_cudart = rt_name
-                ok, ver_str = _verify_llama_server_binary(staged_bin, extra_lib_dir=None)
+                return rt_name
+
+            used_cudart = ""
+            if cuda_ver and cudart_asset is not None:
+                check_dirs = [staging_dir] + ([Path(compatible_torch_lib)] if compatible_torch_lib else [])
+                missing_dlls = find_missing_cuda_runtime_dlls(cuda_ver[0], check_dirs)
+                if missing_dlls:
+                    used_cudart = _download_and_extract_cudart(
+                        f"检测到缺少 {', '.join(missing_dlls[:2])}，正在自动补齐 CUDA {cuda_ver[0]}.{cuda_ver[1]} 运行库"
+                    )
+
+            _emit("verifying", "正在校验 llama-server 可执行性与 GPU 设备识别…", percent=97)
+            ok, ver_str, devices = _verify_llama_server_binary(
+                staged_bin,
+                extra_lib_dir=None if used_cudart else compatible_torch_lib,
+                expected_backend=backend_id,
+            )
+            if not ok and cudart_asset is not None and not used_cudart:
+                used_cudart = _download_and_extract_cudart(
+                    f"正在补充下载对应 CUDA {cuda_ver[0]}.{cuda_ver[1]} 运行库" if cuda_ver else "正在补充下载对应 CUDA 运行库"
+                )
+                ok, ver_str, devices = _verify_llama_server_binary(
+                    staged_bin,
+                    extra_lib_dir=None,
+                    expected_backend=backend_id,
+                )
 
             if not ok:
                 raise RuntimeError(f"llama-server 校验失败（{ver_str}）。请尝试切换 Vulkan/CPU 后端或检查显卡驱动。")
 
+            device_ids = [did for did in (extract_device_id(d) for d in devices) if did]
             manifest = {
                 "tag": tag,
                 "backend": backend_id,
@@ -646,6 +789,8 @@ def install_llama_server(
                 "asset": main_name,
                 "cudart_asset": used_cudart,
                 "version": ver_str,
+                "devices": devices,
+                "device_ids": device_ids,
                 "cuda_major": cuda_ver[0] if cuda_ver else None,
                 "installed_at": round(time.time(), 2),
             }
@@ -681,9 +826,10 @@ def install_llama_server(
                     shutil.rmtree(backup_dir, ignore_errors=True)
 
             final_bin = bin_dir / staged_bin.name
+            gpu_note = f" · {devices[0]}" if devices else ""
             _emit(
                 "done",
-                f"已自动安装官方 llama-server（{tag} · {backend_label}）",
+                f"已自动安装官方 llama-server（{tag} · {backend_label}{gpu_note}）",
                 percent=100,
                 error="",
             )
@@ -695,7 +841,8 @@ def install_llama_server(
                 "tag": tag,
                 "backend": backend_label,
                 "version": ver_str,
-                "message": f"已自动安装官方 llama-server（{tag} · {backend_label}）",
+                "devices": devices,
+                "message": f"已自动安装官方 llama-server（{tag} · {backend_label}{gpu_note}）",
             }
         except BaseException as exc:
             _emit("error", f"自动安装 llama-server 失败：{exc}", error=str(exc))

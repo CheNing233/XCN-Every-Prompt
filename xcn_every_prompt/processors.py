@@ -869,6 +869,8 @@ class _BaseLLMProcessor(BaseProcessor):
                 out_meta[key] = True
         if "vram_released" in llm_res:
             out_meta["vram_released"] = bool(llm_res["vram_released"])
+        if llm_res.get("device"):
+            out_meta["device"] = str(llm_res["device"])
         if llm_res.get("reasoning"):
             out_meta["reasoning"] = str(llm_res["reasoning"])
         return ProcessOutput(

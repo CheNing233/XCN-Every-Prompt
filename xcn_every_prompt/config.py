@@ -2119,14 +2119,19 @@ class ConfigManager:
         manifest = read_installed_manifest(self.layout.llama_cpp_bin_dir)
         try:
             resolved, source = self.resolve_llama_server_binary()
+            devices = list(manifest.get("devices") or []) if source == "plugin_bin" else []
+            backend_raw = str(manifest.get("backend") or "") if source == "plugin_bin" else ""
+            needs_gpu_repair = bool(source == "plugin_bin" and backend_raw.lower().startswith("cuda") and not devices)
             return {
                 "found": True,
                 "path": resolved,
                 "source": source,
                 "bin_dir": bin_dir,
                 "tag": str(manifest.get("tag") or "") if source == "plugin_bin" else "",
-                "backend": str(manifest.get("backend_label") or manifest.get("backend") or "") if source == "plugin_bin" else "",
+                "backend": str(manifest.get("backend_label") or backend_raw) if source == "plugin_bin" else "",
                 "version": str(manifest.get("version") or "") if source == "plugin_bin" else "",
+                "devices": devices,
+                "needs_gpu_repair": needs_gpu_repair,
                 "auto_install": os.environ.get("XCN_LLAMA_SERVER_AUTO_INSTALL", "1") != "0",
                 "error": "",
             }
@@ -2139,6 +2144,8 @@ class ConfigManager:
                 "tag": "",
                 "backend": "",
                 "version": "",
+                "devices": [],
+                "needs_gpu_repair": False,
                 "auto_install": os.environ.get("XCN_LLAMA_SERVER_AUTO_INSTALL", "1") != "0",
                 "error": str(exc),
             }

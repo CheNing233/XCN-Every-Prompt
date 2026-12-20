@@ -137,11 +137,11 @@ def test_install_llama_server_downloads_verifies_cudart_fallback_and_writes_mani
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
 
-    # Simulate verification failing before cudart64_12.dll is present, then passing once cudart is extracted
-    def _fake_verify(bin_path: Path, *, extra_lib_dir=None):
+    # Simulate verification failing before cudart64_12.dll is present (even if --version succeeded), then passing with CUDA0
+    def _fake_verify(bin_path: Path, *, extra_lib_dir=None, expected_backend="cpu"):
         if (bin_path.parent / "cudart64_12.dll").is_file():
-            return True, "version: b13548 (cuda-12.4)"
-        return False, "missing cudart64_12.dll"
+            return True, "version: b13548 (cuda-12.4)", ["CUDA0: NVIDIA GeForce RTX 5080 (16275 MiB)"]
+        return False, "CUDA 后端未加载（--list-devices 未检测到 CUDA 设备）", []
 
     monkeypatch.setattr(installer, "_verify_llama_server_binary", _fake_verify)
 
@@ -192,10 +192,125 @@ def test_install_llama_server_downloads_verifies_cudart_fallback_and_writes_mani
     manifest = installer.read_installed_manifest(cfg.llama_cpp_bin_dir)
     assert manifest["tag"] == "b13548"
     assert manifest["cudart_asset"] == cudart_zip.name
+    assert manifest["devices"] == ["CUDA0: NVIDIA GeForce RTX 5080 (16275 MiB)"]
     status = cfg.get_llama_server_status()
     assert status["found"] is True
     assert status["tag"] == "b13548"
     assert status["backend"] == "CUDA 12.4"
+    assert status["devices"] == ["CUDA0: NVIDIA GeForce RTX 5080 (16275 MiB)"]
+    assert status["needs_gpu_repair"] is False
+
+
+def test_verify_binary_rejects_cuda_backend_when_list_devices_returns_none(tmp_path: Path):
+    fake_bin = tmp_path / "fake_llama_server.py"
+    fake_bin.write_text(
+        """
+import sys
+from pathlib import Path
+if "--version" in sys.argv:
+    print("version: b13548")
+    sys.exit(0)
+if "--list-devices" in sys.argv:
+    print("Available devices:")
+    if (Path(__file__).parent / "cudart64_12.dll").is_file():
+        print("  CUDA0: NVIDIA GeForce RTX 5080 Laptop GPU (16275 MiB)")
+    else:
+        print("  (none)")
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    # Without cudart64_12.dll, --version succeeds (0) yet --list-devices is (none) -> MUST fail CUDA verify!
+    ok1, msg1, devs1 = installer._verify_llama_server_binary(fake_bin, expected_backend="cuda-12.4")
+    assert ok1 is False
+    assert "CUDA" in msg1
+    assert devs1 == []
+
+    # With cudart64_12.dll present, --list-devices lists CUDA0 -> verify succeeds!
+    (tmp_path / "cudart64_12.dll").write_bytes(b"DLL")
+    ok2, ver2, devs2 = installer._verify_llama_server_binary(fake_bin, expected_backend="cuda-12.4")
+    assert ok2 is True
+    assert "b13548" in ver2
+    assert devs2 == ["CUDA0: NVIDIA GeForce RTX 5080 Laptop GPU (16275 MiB)"]
+    assert installer.extract_device_id(devs2[0]) == "CUDA0"
+
+
+def test_find_missing_cuda_dlls_and_device_pinning_prevents_silent_cpu_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tests.test_system_prompt_lifecycle_streaming import _write_fake_llama_server
+
+    # 1) Deterministic DLL check catches missing CUDA 12 triad before verification even runs
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "")
+    search_dir = tmp_path / "cuda_check"
+    search_dir.mkdir()
+    missing_all = installer.find_missing_cuda_runtime_dlls(12, [search_dir])
+    assert len(missing_all) == 3
+    for name in missing_all:
+        (search_dir / name).write_bytes(b"DLL")
+    assert installer.find_missing_cuda_runtime_dlls(12, [search_dir]) == []
+
+    # 2) Managed llama-server pins `--device CUDA0` from manifest (and `--device none` when n_gpu_layers=0)
+    srv_dir = tmp_path / "bin_dir"
+    argv_log = tmp_path / "pin_argv.json"
+    fake_srv = _write_fake_llama_server(srv_dir / "fake_llama_server.py", argv_log_file=argv_log)
+    (srv_dir / "manifest.json").write_text(
+        json.dumps({
+            "tag": "b13548",
+            "backend": "cuda-12.4",
+            "backend_label": "CUDA 12.4",
+            "devices": ["CUDA0: NVIDIA GeForce RTX 5080 Laptop GPU (16275 MiB)"],
+            "device_ids": ["CUDA0"],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_srv))
+    model_file = tmp_path / "demo.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 1024)
+
+    cfg = ConfigManager(resources_dir=tmp_path / "resources", runtime_dir=tmp_path / "runtime")
+    cfg.update({
+        "paths": {"auto_discover_comfy_assets": False},
+        "vram": {"free_comfy_vram_before_load": False, "preload_to_ram": False},
+    })
+    eng = LLMEngine(config_manager=cfg, lifecycle=ModelLifecycleManager())
+    try:
+        r_gpu = eng.generate(
+            user_text="hi",
+            profile_override={
+                "id": "gpu-role",
+                "provider": "llama_server",
+                "model_path": str(model_file),
+                "n_gpu_layers": -1,
+                "auto_unload": True,
+                "timeout_sec": 10,
+            },
+        )
+        assert r_gpu["ok"] is True
+        assert r_gpu["device"] == "CUDA0: NVIDIA GeForce RTX 5080 Laptop GPU (16275 MiB)"
+        calls = json.loads(argv_log.read_text(encoding="utf-8"))
+        dev_idx = calls[-1].index("--device")
+        assert calls[-1][dev_idx + 1] == "CUDA0"
+
+        r_cpu = eng.generate(
+            user_text="hi",
+            profile_override={
+                "id": "cpu-role",
+                "provider": "llama_server",
+                "model_path": str(model_file),
+                "n_gpu_layers": 0,
+                "auto_unload": True,
+                "timeout_sec": 10,
+            },
+        )
+        assert r_cpu["ok"] is True
+        assert r_cpu["device"] == "CPU"
+        calls = json.loads(argv_log.read_text(encoding="utf-8"))
+        dev_idx2 = calls[-1].index("--device")
+        assert calls[-1][dev_idx2 + 1] == "none"
+    finally:
+        eng.unload()
 
 
 def test_first_run_gguf_generate_auto_installs_and_streams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

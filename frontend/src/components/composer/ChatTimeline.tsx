@@ -254,6 +254,11 @@ function formatMetaSummary(msg: ChatMessage): string {
   } else if (typeof meta.load_ms === "number" && meta.load_ms > 0) {
     parts.push(`加载 ${meta.load_ms}ms`);
   }
+  if (typeof meta.device === "string" && meta.device.trim()) {
+    const devRaw = meta.device.trim();
+    const shortDev = devRaw.includes(":") ? devRaw.split(":", 1)[0].trim() : devRaw;
+    if (shortDev) parts.push(shortDev);
+  }
   if (meta.used_vision) {
     parts.push("识图");
   }

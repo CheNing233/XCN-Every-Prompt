@@ -29,7 +29,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..config import ConfigManager, DEFAULT_TASK_PROMPTS, get_config_manager, normalize_llm_provider
 from ..lifecycle import ModelLifecycleManager, get_lifecycle_manager, get_ram_info
-from ..llama_server_installer import detect_torch_cuda_lib, install_llama_server, read_installed_manifest
+from ..llama_server_installer import (
+    detect_torch_cuda_lib,
+    extract_device_id,
+    install_llama_server,
+    probe_llama_server_devices,
+    read_installed_manifest,
+)
 from ..prompt_ops import ThinkingStreamParser, strip_thinking_tags
 
 logger = logging.getLogger("xcn_every_prompt.llm")
@@ -171,6 +177,7 @@ class _ManagedLlamaServer:
         self._loaded_vision: bool = False
         self._loaded_mmproj: str = ""
         self._loaded_model_name: str = ""
+        self._loaded_device: str = ""
         self._log_tail: deque[str] = deque(maxlen=80)
         self._log_thread: Optional[threading.Thread] = None
 
@@ -285,6 +292,27 @@ class _ManagedLlamaServer:
         ngl_arg = "999" if n_gpu_layers < 0 else str(n_gpu_layers)
         port = _pick_free_loopback_port()
 
+        # Deterministically pin `--device` when manifest knows the verified GPU device so
+        # llama-server can never silently fall back to CPU when GPU offloading is expected.
+        manifest = read_installed_manifest(Path(binary_path).resolve().parent)
+        manifest_backend = str(manifest.get("backend") or "").lower()
+        manifest_devices = [str(d) for d in (manifest.get("devices") or []) if str(d).strip()]
+        manifest_device_ids = [str(d) for d in (manifest.get("device_ids") or []) if str(d).strip()]
+        if not manifest_device_ids and manifest_devices:
+            manifest_device_ids = [did for did in (extract_device_id(d) for d in manifest_devices) if did]
+
+        pin_device = ""
+        target_device_label = ""
+        if n_gpu_layers == 0:
+            pin_device = "none"
+            target_device_label = "CPU"
+        elif manifest_backend == "cpu":
+            pin_device = "none"
+            target_device_label = "CPU"
+        elif manifest_device_ids:
+            pin_device = manifest_device_ids[0]
+            target_device_label = manifest_devices[0] if manifest_devices else pin_device
+
         exe_prefix, cwd, env = _exe_launch_spec(binary_path)
         cmd = [
             *exe_prefix,
@@ -300,6 +328,8 @@ class _ManagedLlamaServer:
             "--no-webui",
             "--flash-attn", "on" if flash_attn else "off",
         ]
+        if pin_device:
+            cmd.extend(["--device", pin_device])
         if need_vision and mmproj_path:
             cmd.extend(["--mmproj", mmproj_path])
         if not use_mmap:
@@ -348,6 +378,7 @@ class _ManagedLlamaServer:
                 self._loaded_vision = need_vision
                 self._loaded_mmproj = mmproj_path if need_vision else ""
                 self._loaded_model_name = Path(model_path).name
+                self._loaded_device = target_device_label
                 load_ms = round((time.perf_counter() - t0) * 1000)
                 return False, load_ms, need_vision
             if status is not None and status != 503:
@@ -383,6 +414,7 @@ class _ManagedLlamaServer:
                 "load_ms": load_ms,
                 "used_vision": vision_ready,
                 "model": self._loaded_model_name,
+                "device": self._loaded_device,
             }
         except _WorkerCancelled:
             self._shutdown_locked(force=True)
@@ -544,6 +576,7 @@ class _ManagedLlamaServer:
                         "reasoning": rsn,
                         "used_vision": use_vision,
                         "model": data.get("model") or resolved_model,
+                        "device": self._loaded_device,
                         "usage": data.get("usage") or {},
                         "load_ms": load_ms,
                         "gen_ms": round((time.perf_counter() - t_gen) * 1000),
@@ -616,6 +649,7 @@ class _ManagedLlamaServer:
                     "reasoning": rsn,
                     "used_vision": use_vision,
                     "model": data.get("model") or resolved_model,
+                    "device": self._loaded_device,
                     "usage": data.get("usage") or usage,
                     "load_ms": load_ms,
                     "gen_ms": round((time.perf_counter() - t_gen) * 1000),
@@ -632,6 +666,7 @@ class _ManagedLlamaServer:
                 "reasoning": "".join(reasoning_parts),
                 "used_vision": use_vision,
                 "model": resolved_model,
+                "device": self._loaded_device,
                 "usage": usage,
                 "load_ms": load_ms,
                 "gen_ms": round((time.perf_counter() - t_gen) * 1000),
@@ -663,6 +698,7 @@ class _ManagedLlamaServer:
         self._loaded_vision = False
         self._loaded_mmproj = ""
         self._loaded_model_name = ""
+        self._loaded_device = ""
         if proc is None:
             return
         try:
@@ -1341,10 +1377,20 @@ class LLMEngine:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
-        """Resolve local `llama-server` binary, automatically installing official release on first run."""
+        """Resolve local `llama-server` binary, auto-installing or repairing missing CUDA runtime DLLs."""
+        force_repair = False
         try:
-            binary_path, _ = self.config_manager.resolve_llama_server_binary()
-            return binary_path
+            binary_path, source = self.config_manager.resolve_llama_server_binary()
+            if source == "plugin_bin" and os.environ.get("XCN_LLAMA_SERVER_AUTO_INSTALL", "1") != "0":
+                manifest = read_installed_manifest(Path(binary_path).parent)
+                if (
+                    str(manifest.get("backend") or "").lower().startswith("cuda")
+                    and not manifest.get("devices")
+                    and not any("cuda" in d.lower() for d in probe_llama_server_devices(Path(binary_path)))
+                ):
+                    force_repair = True
+            if not force_repair:
+                return binary_path
         except FileNotFoundError:
             cfg_path = str((self.config_manager.get().get("paths") or {}).get("llama_server_path") or "").strip()
             env_path = str(os.environ.get("XCN_LLAMA_SERVER_PATH") or "").strip()
@@ -1361,11 +1407,18 @@ class LLMEngine:
                     "message": str(st.get("message") or "正在自动准备官方 llama-server…"),
                 })
 
-        _forward_progress({"percent": 1, "message": "首次使用本地 GGUF，正在自动安装官方 llama-server…"})
+        _forward_progress({
+            "percent": 1,
+            "message": (
+                "检测到 CUDA 运行库缺失，正在自动补齐 GPU 依赖…"
+                if force_repair
+                else "首次使用本地 GGUF，正在自动安装官方 llama-server…"
+            ),
+        })
         res = install_llama_server(
             self.config_manager,
             backend="auto",
-            force=False,
+            force=force_repair,
             on_progress=_forward_progress,
             cancel_event=cancel_event,
             before_swap=self._llama_server.shutdown,

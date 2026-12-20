@@ -1300,6 +1300,8 @@ function LlamaServerRuntimeCard({
   const busy = installing || Boolean(installState?.installing);
   const pct = Math.max(0, Math.min(100, Number(installState?.percent ?? 0)));
   const versionBadges = [status?.tag, status?.backend].filter(Boolean).join(" · ");
+  const primaryDevice = status?.devices?.[0] || "";
+  const needsRepair = Boolean(status?.needs_gpu_repair);
 
   async function handleInstall(force: boolean) {
     if (busy || disabled) return;
@@ -1332,18 +1334,22 @@ function LlamaServerRuntimeCard({
     <SettingsBlock title="本地 GGUF 引擎（官方 llama-server · 自动托管）">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-          <Badge variant={status?.found ? "secondary" : "outline"} className="shrink-0 px-2 py-0.5 text-[11px]">
-            {status?.found
-              ? (versionBadges ? `已就绪 · ${versionBadges}` : "已检测到 llama-server")
-              : "未安装（首次使用自动安装）"}
+          <Badge variant={needsRepair ? "destructive" : status?.found ? "secondary" : "outline"} className="shrink-0 px-2 py-0.5 text-[11px]">
+            {needsRepair
+              ? "缺少 CUDA 运行库（将回退 CPU，点击修复）"
+              : status?.found
+                ? (versionBadges ? `已就绪 · ${versionBadges}` : "已检测到 llama-server")
+                : "未安装（首次使用自动安装）"}
           </Badge>
           <span
             className="min-w-0 flex-1 break-all font-mono text-[11px] text-muted-foreground"
-            title={status?.path || status?.bin_dir || binDirFallback}
+            title={primaryDevice || status?.path || status?.bin_dir || binDirFallback}
           >
-            {status?.found
-              ? (status.path || "就绪")
-              : "无需手动下载：首次调用本地 GGUF 模型时将自动匹配 GPU 并安装，也可点击下方按钮预装。"}
+            {needsRepair
+              ? "检测到缺少对应 CUDA 运行库，下次使用或点击下方按钮将自动补齐 GPU 依赖。"
+              : status?.found
+                ? (primaryDevice ? `${primaryDevice}` : (status.path || "就绪"))
+                : "无需手动下载：首次调用本地 GGUF 模型时将自动匹配 GPU 并安装，也可点击下方按钮预装。"}
           </span>
         </div>
       </div>
@@ -1361,7 +1367,7 @@ function LlamaServerRuntimeCard({
         <Button
           type="button"
           size="sm"
-          variant={status?.found ? "outline" : "default"}
+          variant={status?.found && !needsRepair ? "outline" : "default"}
           disabled={disabled || busy}
           onClick={() => void handleInstall(Boolean(status?.found))}
         >
@@ -1370,7 +1376,7 @@ function LlamaServerRuntimeCard({
           ) : (
             <DownloadCloud aria-hidden="true" className="size-3.5" />
           )}
-          {busy ? `安装中 ${pct}%` : (status?.found ? "更新至最新版" : "立即自动安装")}
+          {busy ? `安装中 ${pct}%` : (needsRepair ? "自动补齐 CUDA 依赖" : status?.found ? "更新至最新版" : "立即自动安装")}
         </Button>
       </div>
       {busy && (
