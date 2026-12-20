@@ -337,9 +337,17 @@ def _sanitize_attachment_list(raw_atts: Any) -> List[Dict[str, Any]]:
             "filename": fname,
             "name": str(att.get("name") or fname)[:64],
         }
-        for opt_k in ("size_kb", "width", "height"):
+        for opt_k in ("size_kb", "width", "height", "media_type", "mime", "comfy_type", "source_role"):
             if att.get(opt_k) is not None:
                 entry[opt_k] = att[opt_k]
+        if att.get("comfy_filename"):
+            entry["comfy_filename"] = Path(str(att["comfy_filename"])).name
+        if isinstance(att.get("subfolder"), str):
+            sf = att["subfolder"].replace("\\", "/").strip("/")
+            if sf and ".." not in sf.split("/") and not sf.startswith("/") and ":" not in sf:
+                entry["subfolder"] = sf
+        if isinstance(att.get("url"), str) and att["url"].startswith("/"):
+            entry["url"] = att["url"]
         clean.append(entry)
     return clean
 

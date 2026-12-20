@@ -59,6 +59,7 @@ import {
   type StreamStopController,
 } from "@/lib/stream-chat";
 import { cn, getSharedPortalRoot } from "@/lib/utils";
+import { buildSnapshotDisplayMessages } from "@/lib/snapshot-messages";
 import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useXcnAssistantRuntime";
 import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
 import { PromptComposer, type StudioTabId } from "@/components/composer/PromptComposer";
@@ -509,7 +510,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (chosenSid) {
           await loadSessionData(chosenSid, { allowCreate: false, projectId: proj.id });
           if (res.action === "restored_temp_from_import" || res.action === "restored_temp_final_only") {
-            showToast(`已导入至临时工作流「${proj.name}」（保存工作流后持久化）`);
+            showToast(`已导入至临时工作流「${proj.name}」（在 ComfyUI 保存后自动保留）`);
             setStatus(`临时工作流 · 已还原会话`, "ok");
           }
         } else {
@@ -1849,18 +1850,6 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     [handleOpenStudio, handlePromptChange, setStatus]
   );
 
-  const runtime = useXcnAssistantRuntime({
-    messages: activeMessages,
-    isRunning,
-    prompt: snap.prompt || "",
-    onPromptChange: handlePromptChange,
-    onSend: handleSendTurn,
-    onDeleteMessage: handleDeleteMessage,
-    onEditMessage: async (messageId, nextText) => {
-      await handleUpdateMessage(messageId, { text: nextText });
-    },
-  });
-
   const sessionOptions = React.useMemo(() => {
     if (!activeSid) return sessionsList;
     const hasCurrent = sessionsList.some((s) => s.id === activeSid);
@@ -1932,6 +1921,28 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     return nodeRunSnapshots.find((s) => s.id === activeNodeSnapshotRef) || null;
   }, [activeNodeSnapshotRef, nodeRunSnapshots]);
 
+  const displayMessages = React.useMemo(
+    () =>
+      selectedNodeSnapshot
+        ? buildSnapshotDisplayMessages(selectedNodeSnapshot, activeMessages)
+        : activeMessages,
+    [selectedNodeSnapshot, activeMessages]
+  );
+
+  const runtime = useXcnAssistantRuntime({
+    messages: displayMessages,
+    isRunning: selectedNodeSnapshot ? false : isRunning,
+    prompt: snap.prompt || "",
+    onPromptChange: handlePromptChange,
+    onSend: handleSendTurn,
+    onDeleteMessage: selectedNodeSnapshot ? undefined : handleDeleteMessage,
+    onEditMessage: selectedNodeSnapshot
+      ? undefined
+      : async (messageId, nextText) => {
+          await handleUpdateMessage(messageId, { text: nextText });
+        },
+  });
+
   const fixedNodeResolvedOutputs = React.useMemo<ResolvedOutput[] | undefined>(() => {
     if (
       !selectedNodeSnapshot ||
@@ -1971,6 +1982,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           items: [],
           value: val,
           raw_value: String(o.raw_value ?? val),
+          char_count: val.length,
           mode: String(o.mode || "snapshot"),
           label: String(o.label || name),
         };
@@ -2034,7 +2046,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         updateOutputPreview(res.assembled, activeSid);
       }
       setSnapshotPickerOpen(false);
-      setStatus(`试算完成（seed ${targetSeed} · 运行所见即所得）`, "ok");
+      setStatus(`试算完成（seed ${targetSeed}）`, "ok");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "试算失败", true);
     } finally {
@@ -2065,7 +2077,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             <span
               title={
                 activeProject.is_temporary
-                  ? `临时工作流「${activeProject.name}」：重启 ComfyUI 后丢失；保存工作流后自动持久化`
+                  ? `临时工作流「${activeProject.name}」：重启 ComfyUI 后消失，保存工作流后自动保留`
                   : `当前工作流：${activeProject.workflow_key}`
               }
               className={cn(
@@ -2120,10 +2132,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                   disabled={snapshotFixBusy}
                   title={
                     activeNodeSnapshotRef !== null
-                      ? `当前为快照复现模式（#${activeNodeSnapshotRef}${
-                          nodeSnapshotUnlockSeed ? " · 种子已解锁" : " · 完全复现"
-                        }），点击切换`
-                      : "选择该会话的运行快照进行 Fix 复现（默认：实时会话）"
+                      ? `当前使用快照 #${activeNodeSnapshotRef}${
+                          nodeSnapshotUnlockSeed ? "（新种子）" : ""
+                        }，点击切换`
+                      : "切换此会话的历史快照（默认：实时会话）"
                   }
                   className={cn(
                     "h-6.5 gap-1 px-1.5 text-[10.5px]",
@@ -2167,7 +2179,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                     variant="outline"
                     disabled={snapshotFixBusy}
                     onClick={() => void handleNodeQuickTrial()}
-                    title="使用节点当前显示种子试算输出（运行将原样复用，所见即所得）"
+                    title="按当前种子试算输出，运行时直接使用此结果"
                     className="h-6 gap-1 px-1.5 text-[10.5px]"
                   >
                     <Dices className="h-3 w-3 text-warning" />
@@ -2265,7 +2277,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
 
                   {nodeRunSnapshots.length === 0 && (
                     <div className="px-2 py-1.5 text-[10.5px] text-muted-foreground">
-                      暂无运行快照，运行工作流后自动沉淀
+                      暂无快照，运行工作流后自动记录
                     </div>
                   )}
                 </div>
@@ -2449,7 +2461,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
                   </div>
                   <div className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground/95 select-text">
                     {entry.kind === "image"
-                      ? "（仅存结果模式不含图片原文件，请重新选图或导入会话包）"
+                      ? "（仅存结果不包含原图文件，请重新选图或导入会话包）"
                       : entry.value || "(空)"}
                   </div>
                 </div>
@@ -2521,8 +2533,8 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             canUndoOutputs={outputUndoStack.length > 0}
             onUndoOutputs={handleUndoOutputs}
             turns={activeTurns}
-            messages={activeMessages}
-            replaySummary={assembled?.replay_summary || null}
+            messages={displayMessages}
+            replaySummary={selectedNodeSnapshot ? null : assembled?.replay_summary || null}
             onLockAllMessages={handleLockAllMessages}
             sessionImages={sessionImages}
             wiredImageName={wiredImageName}
@@ -2543,9 +2555,17 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           <AssistantRuntimeProvider runtime={runtime}>
             <ChatTimeline
               compact
-              messages={activeMessages}
+              messages={displayMessages}
+              readOnly={Boolean(selectedNodeSnapshot)}
+              emptyHint={
+                selectedNodeSnapshot?.status === "running"
+                  ? "正在运行，生成结果会自动显示在这里…"
+                  : "该快照暂无可展示的对话消息"
+              }
               highlightedMessageId={highlightedMessageId}
-              dependencyNotices={assembled?.replay_summary?.dependency_notices || {}}
+              dependencyNotices={
+                selectedNodeSnapshot ? {} : assembled?.replay_summary?.dependency_notices || {}
+              }
               referencedMessageIds={referencedMessageIds}
               onUpdateMessage={async (messageId, patch) => {
                 await handleUpdateMessage(messageId, patch);
@@ -2560,59 +2580,65 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               pinnedMessageIdsInTarget={pinnedMessageIdsInTarget}
               onTogglePinToTarget={handleTogglePinToTarget}
               onCreateOutputFromMessage={handleCreateOutputFromMessage}
-              onAddHighlightSnippet={handleAddHighlightSnippet}
+              onAddHighlightSnippet={selectedNodeSnapshot ? undefined : handleAddHighlightSnippet}
               defaultFallbackPolicy={cachedConfig?.replay?.default_fallback_policy ?? "fallback_to_cache"}
               portalContainer={portalContainer}
               className="min-h-[120px] flex-1"
             />
 
-            <PromptComposer
-              compact
-              prompt={snap.prompt || ""}
-              onPromptChange={handlePromptChange}
-              engine={String(snap.engine || "direct")}
-              onEngineChange={handleEngineChange}
-              secondaryEngines={secondaryEngines}
-              onSecondaryEnginesChange={setSecondaryEngines}
-              primaryDismissed={primaryDismissed}
-              onPrimaryDismissedChange={setPrimaryDismissed}
-              attachments={composerState.attachments || []}
-              onAttachmentsChange={handleAttachmentsChange}
-              onUploadFiles={handleUploadFiles}
-              sessionImages={sessionImages}
-              wiredImageName={wiredImageName}
-              onPullWiredImage={handlePullWiredImage}
-              useContext={composerState.use_context !== false}
-              onUseContextChange={(next) => {
-                const cur = bridge.getSnapshot().composer_state || {};
-                bridge.setSnapshot({ composer_state: { ...cur, use_context: next } });
-              }}
-              contextMessageIds={
-                composerState.context_message_ids || composerState.context_turn_ids || []
-              }
-              onContextMessageIdsChange={(nextIds) => {
-                const cur = bridge.getSnapshot().composer_state || {};
-                bridge.setSnapshot({
-                  composer_state: {
-                    ...cur,
-                    context_message_ids: nextIds,
-                    context_turn_ids: nextIds,
-                  },
-                });
-              }}
-              messages={activeMessages}
-              skills={skills}
-              {...catalogSources}
-              autocompleteSettings={cachedConfig?.autocomplete}
-              isRunning={isRunning}
-              onSend={handleSendTurn}
-              onStop={handleStopGeneration}
-              onSendToAssembly={handleSendDraftToAssembly}
-              activeOutputName={targetStringOutput?.name || "prompt"}
-              onSlashAction={handleSlashAction}
-              onOpenStudioTab={handleOpenStudio}
-              portalContainer={portalContainer}
-            />
+            {selectedNodeSnapshot ? (
+              <div className="shrink-0 rounded-xl border border-border bg-card px-2.5 py-1.5 text-[10.5px] text-muted-foreground">
+                已锁定复现快照 #{selectedNodeSnapshot.id}，点击上方「返回实时」可恢复会话编辑。
+              </div>
+            ) : (
+              <PromptComposer
+                compact
+                prompt={snap.prompt || ""}
+                onPromptChange={handlePromptChange}
+                engine={String(snap.engine || "direct")}
+                onEngineChange={handleEngineChange}
+                secondaryEngines={secondaryEngines}
+                onSecondaryEnginesChange={setSecondaryEngines}
+                primaryDismissed={primaryDismissed}
+                onPrimaryDismissedChange={setPrimaryDismissed}
+                attachments={composerState.attachments || []}
+                onAttachmentsChange={handleAttachmentsChange}
+                onUploadFiles={handleUploadFiles}
+                sessionImages={sessionImages}
+                wiredImageName={wiredImageName}
+                onPullWiredImage={handlePullWiredImage}
+                useContext={composerState.use_context !== false}
+                onUseContextChange={(next) => {
+                  const cur = bridge.getSnapshot().composer_state || {};
+                  bridge.setSnapshot({ composer_state: { ...cur, use_context: next } });
+                }}
+                contextMessageIds={
+                  composerState.context_message_ids || composerState.context_turn_ids || []
+                }
+                onContextMessageIdsChange={(nextIds) => {
+                  const cur = bridge.getSnapshot().composer_state || {};
+                  bridge.setSnapshot({
+                    composer_state: {
+                      ...cur,
+                      context_message_ids: nextIds,
+                      context_turn_ids: nextIds,
+                    },
+                  });
+                }}
+                messages={activeMessages}
+                skills={skills}
+                {...catalogSources}
+                autocompleteSettings={cachedConfig?.autocomplete}
+                isRunning={isRunning}
+                onSend={handleSendTurn}
+                onStop={handleStopGeneration}
+                onSendToAssembly={handleSendDraftToAssembly}
+                activeOutputName={targetStringOutput?.name || "prompt"}
+                onSlashAction={handleSlashAction}
+                onOpenStudioTab={handleOpenStudio}
+                portalContainer={portalContainer}
+              />
+            )}
           </AssistantRuntimeProvider>
         </>
       )}

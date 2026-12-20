@@ -190,7 +190,7 @@ export function SnapshotsPanel({
     setBusyId(item.id);
     try {
       await xcnApi.pinSnapshotEchoToSession(item.id, mediaIdx);
-      showToast("已固定回流产物到静态会话");
+      showToast("已保存到当前会话");
       await onSessionUpdated?.();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "固定回流失败", true);
@@ -455,7 +455,7 @@ export function SnapshotsPanel({
                             )}
                             <button
                               type="button"
-                              title="固定此图进静态会话"
+                              title="保存到当前会话"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void handlePinEcho(item, idx);
@@ -549,7 +549,7 @@ export function SnapshotsPanel({
                       size="xs"
                       variant="outline"
                       disabled={isBusy}
-                      title="将本次重放的动态输出写回静态会话"
+                      title="将此快照的重放结果应用到当前会话"
                       onClick={() => void handleApplyToSession(item)}
                     >
                       <RotateCcw className="h-3 w-3" />
@@ -571,7 +571,7 @@ export function SnapshotsPanel({
                       size="xs"
                       variant="ghost"
                       disabled={isBusy}
-                      title="将此快照的全部回流产物固定为静态会话消息"
+                      title="将此快照的生成结果保存到当前会话"
                       onClick={() => void handlePinEcho(item)}
                     >
                       <BookmarkPlus className="h-3 w-3" />

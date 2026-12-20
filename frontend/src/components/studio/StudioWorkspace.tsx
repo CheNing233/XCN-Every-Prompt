@@ -138,15 +138,15 @@ export function formatVramLabel(lifecycle: LifecycleStatus | null): {
   if (tier === "vram_hot") {
     const ttl = idleRem !== null ? ` (${idleRem}s)` : "";
     return {
-      text: `显存热驻留${ttl} · ${vramPart}`,
-      title: `L2 显存热驻留：${lifecycle.active_model || "本地模型"}（连聊 0ms 免重载，出图或超时自动归还显存）${ramPart}${warmPart}`,
+      text: `显存已加载${ttl} · ${vramPart}`,
+      title: `模型已常驻显存：${lifecycle.active_model || "本地模型"}（连续对话免重载，出图或空闲超时自动释放）${ramPart}${warmPart}`,
       tone: "hot",
     };
   }
   if (tier === "ram_warm") {
     return {
-      text: `运存已预热 · ${vramPart}`,
-      title: `L1 运存已预热（0 MB 显存占用）${warmPart}${ramPart}`,
+      text: `内存已预载 · ${vramPart}`,
+      title: `模型已预载到内存（不占用显存）${warmPart}${ramPart}`,
       tone: "warm",
     };
   }
@@ -334,27 +334,16 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     void loadSessionSnapshots(activeSessionId);
   }, [isOpen, activeSessionId, snapshotRefreshTick, loadSessionSnapshots]);
 
-  const activeSessionRecord = React.useMemo(
-    () => allSessions.find((s) => s.id === activeSessionId) || null,
-    [allSessions, activeSessionId]
-  );
-
-  const activeSnapshotRef: number | null = React.useMemo(() => {
-    const raw = activeSessionRecord?.replay_config?.active_snapshot_id;
-    if (typeof raw === "number" && raw > 0) return raw;
-    return null;
-  }, [activeSessionRecord]);
-
-  const activeSnapshotUnlockSeed = Boolean(
-    activeSnapshotRef !== null && activeSessionRecord?.replay_config?.snapshot_unlock_seed
-  );
+  // Local UI state for inspecting a run snapshot (does NOT hijack live runs or top-right "运行")
+  const [viewingSnapshotId, setViewingSnapshotId] = React.useState<number | null>(null);
+  const [viewingSnapshotUnlockSeed, setViewingSnapshotUnlockSeed] = React.useState<boolean>(false);
 
   const selectedSnapshotObject = React.useMemo<RunSnapshotItem | null>(() => {
-    if (!activeSessionId || activeSnapshotRef === null) return null;
+    if (!activeSessionId || viewingSnapshotId === null) return null;
     const bucket = snapshotsBySession[activeSessionId];
     if (!bucket) return null;
-    return bucket.items.find((s) => s.id === activeSnapshotRef) || null;
-  }, [activeSessionId, activeSnapshotRef, snapshotsBySession]);
+    return bucket.items.find((s) => s.id === viewingSnapshotId) || null;
+  }, [activeSessionId, viewingSnapshotId, snapshotsBySession]);
 
   const shellLayout = useDefaultLayout({
     id: "xcn-workspace-shell-v1",
@@ -407,6 +396,10 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const handleActiveSessionChange = React.useCallback(
     (nextSid: string) => {
       const clean = String(nextSid || "").trim();
+      if (clean !== activeSessionIdRef.current) {
+        setViewingSnapshotId(null);
+        setViewingSnapshotUnlockSeed(false);
+      }
       setActiveSessionId(clean);
       const matched = allSessionsRef.current.find((s) => s.id === clean);
       if (matched?.project_id) {
@@ -550,71 +543,16 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     setRoute(resolveStudioRoute(tab));
   }, []);
 
-  const updateSessionSnapshotFix = React.useCallback(
-    async (
-      sid: string,
-      snapRef: number | null,
-      unlockSeed: boolean
-    ) => {
-      const cleanSid = String(sid || "").trim();
-      if (!cleanSid) return;
-      const effUnlock = snapRef !== null ? Boolean(unlockSeed) : false;
-
-      setAllSessions((prev) =>
-        prev.map((s) => {
-          if (s.id !== cleanSid) return s;
-          const nextRcfg = { ...(s.replay_config || {}) };
-          if (snapRef === null) {
-            delete nextRcfg.active_snapshot_id;
-            delete nextRcfg.snapshot_unlock_seed;
-          } else {
-            nextRcfg.active_snapshot_id = snapRef;
-            nextRcfg.snapshot_unlock_seed = effUnlock;
-          }
-          return { ...s, replay_config: nextRcfg };
-        })
-      );
-
-      const syncBindingSnapFix = () => {
-        if (!binding || binding.getState().composer_state?.session_id !== cleanSid) return;
-        const curCstate = { ...(binding.getState().composer_state || {}) };
-        if (snapRef === null) {
-          delete curCstate.active_snapshot_id;
-          delete curCstate.snapshot_unlock_seed;
-        } else {
-          curCstate.active_snapshot_id = snapRef;
-          curCstate.snapshot_unlock_seed = effUnlock;
-        }
-        binding.setState({ composer_state: curCstate });
-        void binding.syncUI?.();
-      };
-      syncBindingSnapFix();
-
-      try {
-        await xcnApi.updateSession(cleanSid, {
-          replay_config: {
-            active_snapshot_id: snapRef,
-            snapshot_unlock_seed: effUnlock,
-          },
-        });
-        syncBindingSnapFix();
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "切换快照复现状态失败", true);
-        void refreshProjectsAndSessions();
-      }
-    },
-    [binding, refreshProjectsAndSessions]
-  );
-
   React.useEffect(() => {
-    if (!activeSessionId || activeSnapshotRef === null) return;
+    if (!activeSessionId || viewingSnapshotId === null) return;
     const bucket = snapshotsBySession[activeSessionId];
     if (!bucket || !bucket.loaded || bucket.loading) return;
-    const exists = bucket.items.some((s) => s.id === activeSnapshotRef);
+    const exists = bucket.items.some((s) => s.id === viewingSnapshotId);
     if (!exists) {
-      void updateSessionSnapshotFix(activeSessionId, null, false);
+      setViewingSnapshotId(null);
+      setViewingSnapshotUnlockSeed(false);
     }
-  }, [activeSessionId, activeSnapshotRef, snapshotsBySession, updateSessionSnapshotFix]);
+  }, [activeSessionId, viewingSnapshotId, snapshotsBySession]);
 
   const handleToggleSnapshotPin = React.useCallback(
     async (snap: RunSnapshotItem) => {
@@ -623,7 +561,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         await xcnApi.setRunSnapshotPinned(snap.id, !snap.pinned);
         await loadSessionSnapshots(snap.session_id);
         void refreshProjectsAndSessions();
-        showToast(snap.pinned ? `已取消固定快照 #${snap.id}` : `已固定留存快照 #${snap.id}`);
+        showToast(snap.pinned ? `已取消固定快照 #${snap.id}` : `已固定快照 #${snap.id}`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : "操作失败", true);
       } finally {
@@ -638,8 +576,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       setSnapshotActionBusy(true);
       try {
         await xcnApi.deleteRunSnapshot(snap.id);
-        if (snap.session_id === activeSessionId && activeSnapshotRef === snap.id) {
-          await updateSessionSnapshotFix(snap.session_id, null, false);
+        if (snap.session_id === activeSessionId && viewingSnapshotId === snap.id) {
+          setViewingSnapshotId(null);
+          setViewingSnapshotUnlockSeed(false);
         }
         await loadSessionSnapshots(snap.session_id);
         void refreshProjectsAndSessions();
@@ -650,7 +589,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         setSnapshotActionBusy(false);
       }
     },
-    [activeSessionId, activeSnapshotRef, updateSessionSnapshotFix, loadSessionSnapshots, refreshProjectsAndSessions]
+    [activeSessionId, viewingSnapshotId, loadSessionSnapshots, refreshProjectsAndSessions]
   );
 
   const handlePruneUnpinnedSnapshots = React.useCallback(
@@ -677,10 +616,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         const res = await xcnApi.applyRunSnapshotToSession(snap.id);
         showToast(
           res.updated_seqs.length > 0
-            ? `已将快照 #${snap.id} 写回静态会话（更新 ${res.updated_seqs.length} 步）`
-            : `已将快照 #${snap.id} 写回静态会话`
+            ? `已将快照 #${snap.id} 应用到当前会话（更新 ${res.updated_seqs.length} 步）`
+            : `已将快照 #${snap.id} 应用到当前会话`
         );
-        await updateSessionSnapshotFix(snap.session_id, null, false);
+        setViewingSnapshotId(null);
+        setViewingSnapshotUnlockSeed(false);
         setExternalSessionEvent((prev) => ({
           tick: (prev?.tick || 0) + 1,
           sessionId: snap.session_id,
@@ -693,7 +633,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         setSnapshotActionBusy(false);
       }
     },
-    [updateSessionSnapshotFix, refreshProjectsAndSessions]
+    [refreshProjectsAndSessions]
   );
 
   const handleForkFromSnapshot = React.useCallback(
@@ -719,7 +659,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       setSnapshotActionBusy(true);
       try {
         await xcnApi.pinSnapshotEchoToSession(snap.id, mediaIdx);
-        showToast("已将回流产物固定写入静态会话");
+        showToast("已保存到当前会话");
         setExternalSessionEvent((prev) => ({
           tick: (prev?.tick || 0) + 1,
           sessionId: snap.session_id,
@@ -1149,7 +1089,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   }, []);
 
   const handleRunWorkflow = React.useCallback(
-    async (promptOverride?: ComfyApiPrompt, labelOverride?: string) => {
+    async (
+      promptOverride?: ComfyApiPrompt,
+      labelOverride?: string,
+      runOpts?: { snapshotFix?: { snapshotId: number; unlockSeed: boolean; lockedSeed?: number } | null }
+    ) => {
       if (comfySubmitting) return;
       setComfySubmitting(true);
       try {
@@ -1178,14 +1122,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           }
           targetPrompt = exported.apiPrompt;
           extraWorkflow = exported.workflow;
-          runLabel = `激活画布 · ${exported.workflowName}`;
+          runLabel = exported.workflowName;
         } else if (!targetPrompt && activeProject?.has_cached_api_prompt) {
           try {
             const pRes = await xcnApi.getProject(activeProject.id, { include_api_prompt: true });
             const inspected = inspectApiPrompt(pRes.project?.cached_api_prompt);
             if (inspected.valid && inspected.prompt) {
               targetPrompt = inspected.prompt;
-              runLabel = `工作流缓存 · ${activeProject.name}`;
+              runLabel = activeProject.name;
             }
           } catch {
             // fallback to loadedWorkflow below
@@ -1200,7 +1144,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           switchTab("runtime");
           showToast(
             activeProject
-              ? `请先在 ComfyUI 中打开一次工作流「${activeProject.workflow_key || activeProject.name}」以同步执行图`
+              ? `请先在 ComfyUI 中打开一次「${activeProject.workflow_key || activeProject.name}」以同步工作流`
               : "未检测到打开的 ComfyUI 标签页，请打开画布或从运行历史中选择模板",
             true
           );
@@ -1208,35 +1152,28 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         }
 
         const runSeed = seedRef.current;
+        const snapshotFix = runOpts?.snapshotFix ?? null;
         const res = await submitComfyPrompt(targetPrompt, {
           clientId: COMFY_CLIENT_ID,
           sessionId: activeSessionIdRef.current || "default",
           bindSession,
           seed: runSeed,
           syncUnwiredSeeds: true,
-          snapshotFix:
-            activeSnapshotRef !== null
-              ? {
-                  snapshotId: activeSnapshotRef,
-                  unlockSeed: activeSnapshotUnlockSeed,
-                  lockedSeed: selectedSnapshotObject?.seed,
-                }
-              : null,
+          snapshotFix,
           extraWorkflow,
         });
         // Mirror ComfyUI native control_after_generate: execute ONCE on submit after using the displayed seed
-        if (!(activeSnapshotRef !== null && !activeSnapshotUnlockSeed)) {
+        if (!(snapshotFix && !snapshotFix.unlockSeed)) {
           const nextSeed = computeNextSeedAfterRun(runSeed, seedControlRef.current);
           if (nextSeed !== runSeed) {
             handleSeedChange(nextSeed);
           }
         }
-        const fixHint =
-          activeSnapshotRef !== null
-            ? activeSnapshotUnlockSeed
-              ? ` · 固定快照 #${activeSnapshotRef}（seed ${runSeed}）`
-              : ` · 复现快照 #${activeSnapshotRef}`
-            : ` · seed ${runSeed}`;
+        const fixHint = snapshotFix
+          ? snapshotFix.unlockSeed
+            ? ` · 按快照 #${snapshotFix.snapshotId}（新种子 ${runSeed}）`
+            : ` · 按快照 #${snapshotFix.snapshotId}`
+          : ` · seed ${runSeed}`;
         showToast(
           `已提交运行${runLabel ? `（${runLabel}）` : ""}${fixHint} · #${res.number ?? res.prompt_id.slice(0, 8)}`
         );
@@ -1255,13 +1192,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       comfySubmitting,
       bindSession,
       handleSeedChange,
-      activeSnapshotRef,
-      activeSnapshotUnlockSeed,
-      selectedSnapshotObject,
       switchTab,
       scheduleComfyRefresh,
     ]
   );
+
+  const canRunCurrentWorkflow =
+    !activeProject?.disconnected &&
+    (usingLiveCanvas || Boolean(loadedWorkflow) || Boolean(activeProject?.has_cached_api_prompt));
 
   const handleInterrupt = React.useCallback(async () => {
     try {
@@ -1500,25 +1438,17 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               <Button
                 size="xs"
                 variant="default"
-                disabled={
-                  comfySubmitting ||
-                  Boolean(activeProject?.disconnected) ||
-                  (!usingLiveCanvas && !loadedWorkflow && !activeProject?.has_cached_api_prompt)
-                }
+                disabled={comfySubmitting || !canRunCurrentWorkflow}
                 onClick={() => void handleRunWorkflow()}
                 title={
                   activeProject?.disconnected
                     ? `工作流「${activeProject.name}」文件已失联，请先重绑`
-                    : activeSnapshotRef !== null
-                    ? activeSnapshotUnlockSeed
-                      ? `固定使用快照 #${activeSnapshotRef} 的提示词，以当前显示种子 (${seed}) 运行`
-                      : `原样复现快照 #${activeSnapshotRef}（提示词与种子均锁定）`
                     : usingLiveCanvas && activeCanvasTab
-                    ? `直接运行激活画布：${activeCanvasTab.workflowName}`
+                    ? `按当前会话重放并运行：${activeCanvasTab.workflowName}（seed ${seed}）`
                     : activeProject?.has_cached_api_prompt
-                    ? `使用工作流缓存运行：${activeProject.name}`
+                    ? `按当前会话重放并运行：${activeProject.name}（seed ${seed}）`
                     : loadedWorkflow
-                    ? `运行工作流：${loadedWorkflow.label}`
+                    ? `按当前会话重放并运行：${loadedWorkflow.label}（seed ${seed}）`
                     : "请保持 ComfyUI 画布打开，或在「运行历史」中选择模板"
                 }
                 className="h-5.5 px-1.5 text-[10.5px]"
@@ -1528,11 +1458,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 ) : (
                   <Play className="h-2.5 w-2.5" />
                 )}
-                {activeSnapshotRef !== null
-                  ? activeSnapshotUnlockSeed
-                    ? "换种运行"
-                    : "复现运行"
-                  : "运行"}
+                运行
               </Button>
 
               {isComfyRunning && (
@@ -1694,8 +1620,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   sessions={allSessions}
                   activeProjectId={activeProject?.id || activeProjectId}
                   activeSessionId={activeSessionId}
-                  activeSnapshotRef={activeSnapshotRef}
-                  activeSnapshotUnlockSeed={activeSnapshotUnlockSeed}
+                  activeSnapshotRef={viewingSnapshotId}
+                  activeSnapshotUnlockSeed={viewingSnapshotUnlockSeed}
                   snapshotsBySession={snapshotsBySession}
                   liveCanvasTabs={canvasTabs}
                   portalContainer={portalContainer}
@@ -1704,25 +1630,18 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     if (proj) setActiveProjectId(proj.id);
                     else if (sess.project_id) setActiveProjectId(sess.project_id);
                     handleActiveSessionChange(sess.id);
-                    if (sess.replay_config?.active_snapshot_id) {
-                      void updateSessionSnapshotFix(sess.id, null, false);
-                    }
+                    setViewingSnapshotId(null);
+                    setViewingSnapshotUnlockSeed(false);
                     switchTab("compose");
                   }}
                   onSelectSnapshot={(sess, snapRef, proj) => {
                     if (proj) setActiveProjectId(proj.id);
                     else if (sess.project_id) setActiveProjectId(sess.project_id);
+                    const sameSession = sess.id === activeSessionId;
                     handleActiveSessionChange(sess.id);
-                    const rawCurRef = sess.replay_config?.active_snapshot_id;
-                    const existingRef: number | null =
-                      typeof rawCurRef === "number" && rawCurRef > 0 ? rawCurRef : null;
-                    const existingUnlock = Boolean(sess.replay_config?.snapshot_unlock_seed);
-                    const nextUnlock =
-                      snapRef !== null && sess.id === activeSessionId && snapRef === activeSnapshotRef
-                        ? activeSnapshotUnlockSeed
-                        : false;
-                    if (existingRef !== snapRef || (snapRef !== null && existingUnlock !== nextUnlock)) {
-                      void updateSessionSnapshotFix(sess.id, snapRef, nextUnlock);
+                    setViewingSnapshotId(snapRef);
+                    if (snapRef === null || !sameSession || snapRef !== viewingSnapshotId) {
+                      setViewingSnapshotUnlockSeed(false);
                     }
                     if (snapRef !== null) {
                       void loadSessionSnapshots(sess.id);
@@ -1793,22 +1712,33 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 selectedSessionId={activeSessionId}
                 activeProject={activeProject}
                 selectedSnapshot={selectedSnapshotObject}
-                snapshotUnlockSeed={activeSnapshotUnlockSeed}
+                snapshotUnlockSeed={viewingSnapshotUnlockSeed}
                 snapshotActionBusy={snapshotActionBusy}
+                canRunSelectedSnapshot={canRunCurrentWorkflow}
+                runSnapshotBusy={comfySubmitting}
                 seed={seed}
                 seedControl={seedControl}
                 outputPaneOpen={outputPaneOpen}
                 onSeedChange={handleSeedChange}
                 onSeedControlChange={handleSeedControlChange}
+                onRunSelectedSnapshot={
+                  selectedSnapshotObject
+                    ? () =>
+                        handleRunWorkflow(undefined, undefined, {
+                          snapshotFix: {
+                            snapshotId: selectedSnapshotObject.id,
+                            unlockSeed: viewingSnapshotUnlockSeed,
+                            lockedSeed: selectedSnapshotObject.seed,
+                          },
+                        })
+                    : undefined
+                }
                 onToggleSnapshotUnlockSeed={(nextUnlock) => {
-                  if (activeSessionId && activeSnapshotRef !== null) {
-                    void updateSessionSnapshotFix(activeSessionId, activeSnapshotRef, nextUnlock);
-                  }
+                  setViewingSnapshotUnlockSeed(Boolean(nextUnlock));
                 }}
                 onExitSnapshotFix={() => {
-                  if (activeSessionId) {
-                    void updateSessionSnapshotFix(activeSessionId, null, false);
-                  }
+                  setViewingSnapshotId(null);
+                  setViewingSnapshotUnlockSeed(false);
                 }}
                 onToggleSelectedSnapshotPin={
                   selectedSnapshotObject

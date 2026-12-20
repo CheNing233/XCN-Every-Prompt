@@ -486,7 +486,7 @@ function LlmRoleEditor({
         />
       </section>
       <section className="grid min-w-0 gap-3 border-t border-border pt-3">
-        <h3 className="m-0 text-xs font-semibold">推理参数与三级缓存</h3>
+        <h3 className="m-0 text-xs font-semibold">推理参数与显存管理</h3>
         <SettingsSelect label="Provider" value={provider} choices={PROVIDERS} disabled={disabled || testing}
           portalContainer={portalContainer} onValueChange={(value) => onChange({ provider: value })} />
         {provider === "openai_api" ? (
@@ -528,7 +528,7 @@ function LlmRoleEditor({
               <SettingsNumber label="GPU 层数 n_gpu_layers（-1 = 全部）" value={profile.n_gpu_layers}
                 placeholder="-1" onChange={(n_gpu_layers) => onChange({ n_gpu_layers })} />
               <SettingsNumber
-                label="显存热驻留时长（秒，留空继承全局，0 = 即时卸载）"
+                label="显存保留时长（秒，留空继承全局，0 = 立即释放）"
                 value={profile.keep_alive_sec}
                 placeholder="继承全局"
                 min={0}
@@ -582,7 +582,7 @@ function LlmRoleEditor({
                 />
               )}
               <SettingsSwitch
-                label="每次生成后立即释放显存（禁用连聊热驻留）"
+                label="每次生成后立即释放显存"
                 checked={Boolean(profile.auto_unload)}
                 onChange={(auto_unload) => onChange({ auto_unload })}
               />
@@ -622,11 +622,11 @@ function LlmRoleEditor({
         </Button>
         {isLocal && onPreload && (
           <>
-            <Button variant="outline" onClick={() => onPreload("ram")} disabled={!canTest} title="将模型权重预读入系统运存页缓存（0 MB 显存占用），显著加快后续换入显存速度">
-              <HardDrive aria-hidden="true" className="size-3.5" /> 预热到运存 (L1)
+            <Button variant="outline" onClick={() => onPreload("ram")} disabled={!canTest} title="将模型权重预读到系统内存（不占显存），加快后续加载速度">
+              <HardDrive aria-hidden="true" className="size-3.5" /> 预载到内存
             </Button>
-            <Button variant="outline" onClick={() => onPreload("vram")} disabled={!canTest} title="立即加载并常驻显存（首轮 0ms 响应；空闲超时或 ComfyUI 出图前自动归还显存）">
-              <Cpu aria-hidden="true" className="size-3.5" /> 载入显存 (L2)
+            <Button variant="outline" onClick={() => onPreload("vram")} disabled={!canTest} title="立即加载到显存（连续对话免重载，空闲超时或出图前自动释放）">
+              <Cpu aria-hidden="true" className="size-3.5" /> 加载到显存
             </Button>
           </>
         )}
@@ -1268,10 +1268,10 @@ function RuntimeSettings({
     <div className="grid min-w-0 gap-3">
       <PluginUpdateCard active={active} onRestartRequired={onRestartRequired} />
       <fieldset disabled={disabled} className="grid min-w-0 gap-3">
-      <SettingsBlock title="显存与三级缓存调度（L0 / L1 运存 / L2 显存）">
+      <SettingsBlock title="显存与缓存管理">
         <div className={GRID_CLASS}>
           <SettingsNumber
-            label="默认显存热驻留时长（秒，0 = 用完立即释放）"
+            label="默认显存保留时长（秒，0 = 用完立即释放）"
             value={vram.keep_alive_sec ?? 300}
             placeholder="300"
             min={0}
@@ -1279,7 +1279,7 @@ function RuntimeSettings({
             onChange={(keep_alive_sec) => patch("vram", { keep_alive_sec: keep_alive_sec ?? 300 })}
           />
           <SettingsNumber
-            label="运存安全预留底线（GB，保护 ComfyUI）"
+            label="内存安全预留（GB，避免影响 ComfyUI）"
             value={vram.ram_reserve_gb ?? 6.0}
             placeholder="6.0"
             step={0.5}
@@ -1288,18 +1288,18 @@ function RuntimeSettings({
             onChange={(ram_reserve_gb) => patch("vram", { ram_reserve_gb: ram_reserve_gb ?? 6.0 })}
           />
           <SettingsSwitch
-            label="冷启动前预热权重至运存页缓存 (L1)"
+            label="启动前预载模型权重到内存"
             checked={vram.preload_to_ram !== false}
             onChange={(preload_to_ram) => patch("vram", { preload_to_ram })}
           />
           <SettingsSwitch
-            label="ComfyUI 出图前自动归还显存（保留运存预热）"
+            label="ComfyUI 出图前自动释放显存（保留内存预载）"
             checked={vram.unload_before_comfy_queue !== false}
             onChange={(unload_before_comfy_queue) => patch("vram", { unload_before_comfy_queue })}
           />
           <SettingsSwitch label="加载本地模型前释放 ComfyUI 显存" checked={vram.free_comfy_vram_before_load !== false}
             onChange={(free_comfy_vram_before_load) => patch("vram", { free_comfy_vram_before_load })} />
-          <SettingsSwitch label="多角色严格串行隔离（同时仅占 1 个本地模型）" checked={vram.strict_serial_unload !== false}
+          <SettingsSwitch label="多角色串行加载（同时仅保留 1 个本地模型）" checked={vram.strict_serial_unload !== false}
             onChange={(strict_serial_unload) => patch("vram", { strict_serial_unload })} />
         </div>
       </SettingsBlock>

@@ -2761,6 +2761,11 @@ class PromptPipeline:
                         meta["skills"] = [{"id": s["id"], "label": s["label"]} for s in q_res["resolved_skills"]]
                         meta["skill_instruction"] = q_res["skill_instruction"]
                         meta["seed"] = sub_seed
+                        prev_ps = str(meta.get("params_summary") or "")
+                        if "词库随机" in prev_ps:
+                            meta["params_summary"] = f"词库随机 · 种子 {int(seed)}"
+                        elif prev_ps or q_res.get("used_dynamic"):
+                            meta["params_summary"] = f"随机种子 {int(seed)}"
                         meta["elapsed_ms"] = round((time.perf_counter() - rt_start) * 1000)
                         meta["status"] = "ok"
                         meta["fallback_used"] = False
@@ -3083,6 +3088,29 @@ class PromptPipeline:
                     "meta": merged_meta,
                 }
                 patch_by_id[int(p_mid)] = staged_copy
+                compact_replay_meta: Dict[str, Any] = {}
+                for mk in (
+                    "engine",
+                    "model_used",
+                    "seed",
+                    "params_summary",
+                    "elapsed_ms",
+                    "load_ms",
+                    "gen_ms",
+                    "cached_in_vram",
+                    "used_vision",
+                    "vram_released",
+                    "reasoning",
+                    "notice",
+                    "status",
+                    "fallback_used",
+                    "retry_count",
+                    "skills",
+                    "context_seqs",
+                    "rendered_from_template",
+                ):
+                    if mk in merged_meta and merged_meta[mk] is not None:
+                        compact_replay_meta[mk] = merged_meta[mk]
                 replayed_messages_delta.append(
                     {
                         "id": int(p_mid),
@@ -3092,6 +3120,7 @@ class PromptPipeline:
                         "rendered_text": staged_copy["rendered_text"],
                         "text": staged_copy["text"],
                         "attachments": staged_copy["attachments"],
+                        "meta": compact_replay_meta,
                         "fallback_used": bool(p_is_fb),
                     }
                 )

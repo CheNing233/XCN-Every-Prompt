@@ -291,6 +291,7 @@ export interface AttachmentMeta {
   message_seq?: number;
   source_role?: "request" | "response" | "upload" | "wired" | "echo" | string;
   missing?: boolean;
+  snapshot_echo_index?: number;
 }
 
 export type AssemblySeparatorKind = "newline" | "comma";
@@ -594,6 +595,7 @@ export interface ChatMessageMeta {
   streaming?: boolean;
   stream_stage?: string;
   stream_id?: string;
+  snapshot_replayed?: boolean;
   [key: string]: unknown;
 }
 
@@ -826,6 +828,7 @@ export interface SnapshotReplayedMessage {
   rendered_text?: string;
   text?: string;
   attachments?: AttachmentMeta[];
+  meta?: ChatMessageMeta;
   fallback_used?: boolean;
 }
 

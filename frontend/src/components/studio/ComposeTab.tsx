@@ -86,7 +86,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { SnapshotInspectView } from "./SnapshotInspectView";
+import { SnapshotControlBar } from "./SnapshotInspectView";
+import { buildSnapshotDisplayMessages } from "@/lib/snapshot-messages";
 import type { CanvasPortInfo, ComposerStateData, NodeBinding } from "./StudioDialog";
 import {
   MAX_SEED,
@@ -129,11 +130,14 @@ export interface ComposeTabProps {
   selectedSnapshot?: RunSnapshotItem | null;
   snapshotUnlockSeed?: boolean;
   snapshotActionBusy?: boolean;
+  canRunSelectedSnapshot?: boolean;
+  runSnapshotBusy?: boolean;
   seed: number;
   seedControl: SeedControlMode;
   outputPaneOpen?: boolean;
   onSeedChange: (nextSeed: number) => void;
   onSeedControlChange: (nextMode: SeedControlMode) => void;
+  onRunSelectedSnapshot?: () => Promise<void> | void;
   onToggleSnapshotUnlockSeed?: (nextUnlock: boolean) => void;
   onExitSnapshotFix?: () => void;
   onToggleSelectedSnapshotPin?: () => Promise<void> | void;
@@ -210,11 +214,14 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   selectedSnapshot = null,
   snapshotUnlockSeed = false,
   snapshotActionBusy = false,
+  canRunSelectedSnapshot = true,
+  runSnapshotBusy = false,
   seed,
   seedControl,
   outputPaneOpen = true,
   onSeedChange,
   onSeedControlChange,
+  onRunSelectedSnapshot,
   onToggleSnapshotUnlockSeed,
   onExitSnapshotFix,
   onToggleSelectedSnapshotPin,
@@ -1483,8 +1490,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         }
         showToast(
           res.replayed_seqs.length > 0
-            ? `试算完成（seed ${targetSeed} · 重算 ${res.replayed_seqs.length} 步，运行时所见即所得）`
-            : `试算完成（seed ${targetSeed} · 运行时所见即所得）`
+            ? `试算完成（seed ${targetSeed}，重算 ${res.replayed_seqs.length} 步）`
+            : `试算完成（seed ${targetSeed}）`
         );
       } catch (err) {
         showToast(err instanceof Error ? err.message : "试算失败", true);
@@ -1786,7 +1793,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
 
   const handleExportHandoff = React.useCallback(() => {
     if (isPureFinalMode || !activeSid) {
-      showToast("当前为仅存结果模式，无完整会话可导出", true);
+      showToast("当前为「仅存结果」，无完整会话可导出", true);
       return;
     }
     const url = xcnApi.getSessionExportHandoffUrl(activeSid);
@@ -1852,14 +1859,24 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     [onSwitchTab, handlePromptChange, onLifecycleUpdate]
   );
 
+  const displayMessages = React.useMemo(
+    () =>
+      selectedSnapshot
+        ? buildSnapshotDisplayMessages(selectedSnapshot, activeMessages)
+        : activeMessages,
+    [selectedSnapshot, activeMessages]
+  );
+
   const runtime = useXcnAssistantRuntime({
-    messages: activeMessages,
-    isRunning,
+    messages: displayMessages,
+    isRunning: selectedSnapshot ? false : isRunning,
     prompt,
     onPromptChange: handlePromptChange,
     onSend: handleSendTurn,
-    onDeleteMessage: handleDeleteMessage,
-    onEditMessage: (messageId, nextText) => handleUpdateMessage(messageId, { text: nextText }),
+    onDeleteMessage: selectedSnapshot ? undefined : handleDeleteMessage,
+    onEditMessage: selectedSnapshot
+      ? undefined
+      : (messageId, nextText) => handleUpdateMessage(messageId, { text: nextText }),
   });
 
   const sessionOptions = React.useMemo(() => {
@@ -1913,6 +1930,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           items: [],
           value: val,
           raw_value: String(o.raw_value ?? val),
+          char_count: val.length,
           mode: String(o.mode || "snapshot"),
           label: String(o.label || name),
         };
@@ -1975,7 +1993,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 )}
                 title={
                   activeProject.is_temporary
-                    ? `临时工作流「${activeProject.name}」（保存工作流后持久化）`
+                    ? `临时工作流「${activeProject.name}」（在 ComfyUI 保存后自动保留）`
                     : `当前工作流：${activeProject.workflow_key}`
                 }
               >
@@ -2094,25 +2112,37 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           </div>
         </div>
 
-        {selectedSnapshot ? (
-          <SnapshotInspectView
+        {selectedSnapshot && (
+          <SnapshotControlBar
             snapshot={selectedSnapshot}
             unlockSeed={snapshotUnlockSeed}
             busy={snapshotActionBusy}
+            runBusy={runSnapshotBusy}
+            canRunSnapshot={canRunSelectedSnapshot}
+            onRunSnapshot={onRunSelectedSnapshot}
             onToggleUnlockSeed={(nextUnlock) => onToggleSnapshotUnlockSeed?.(nextUnlock)}
             onExitToLive={() => onExitSnapshotFix?.()}
             onTogglePin={onToggleSelectedSnapshotPin}
             onApplyToSession={() => onApplySelectedSnapshot?.()}
             onForkSession={() => onForkSelectedSnapshot?.()}
             onDeleteOrClear={() => onDeleteSelectedSnapshot?.()}
-            onPinEchoMedia={onPinSelectedSnapshotEcho}
           />
-        ) : (
+        )}
+
         <AssistantRuntimeProvider runtime={runtime}>
           <ChatTimeline
-            messages={activeMessages}
+            messages={displayMessages}
+            readOnly={Boolean(selectedSnapshot)}
+            emptyHint={
+              selectedSnapshot?.status === "running"
+                ? "正在运行，生成结果会自动显示在这里…"
+                : "该快照暂无可展示的对话消息"
+            }
+            onPinSnapshotEcho={selectedSnapshot ? onPinSelectedSnapshotEcho : undefined}
             highlightedMessageId={highlightedMessageId}
-            dependencyNotices={assembled?.replay_summary?.dependency_notices || {}}
+            dependencyNotices={
+              selectedSnapshot ? {} : assembled?.replay_summary?.dependency_notices || {}
+            }
             referencedMessageIds={referencedMessageIds}
             onUpdateMessage={handleUpdateMessage}
             onStarMessage={handleStarMessage}
@@ -2125,61 +2155,70 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
             pinnedMessageIdsInTarget={pinnedMessageIdsInTarget}
             onTogglePinToTarget={handleTogglePinToTarget}
             onCreateOutputFromMessage={handleCreateOutputFromMessage}
-            onAddHighlightSnippet={handleAddHighlightSnippet}
+            onAddHighlightSnippet={selectedSnapshot ? undefined : handleAddHighlightSnippet}
             defaultFallbackPolicy={config?.replay?.default_fallback_policy ?? "fallback_to_cache"}
             portalContainer={portalContainer}
             className="min-h-[140px]"
           />
 
-          <PromptComposer
-            prompt={prompt}
-            onPromptChange={handlePromptChange}
-            engine={engine}
-            onEngineChange={handleEngineChange}
-            secondaryEngines={secondaryEngines}
-            onSecondaryEnginesChange={setSecondaryEngines}
-            primaryDismissed={primaryDismissed}
-            onPrimaryDismissedChange={setPrimaryDismissed}
-            attachments={composerState.attachments || []}
-            onAttachmentsChange={handleAttachmentsChange}
-            onUploadFiles={handleUploadFiles}
-            sessionImages={sessionImages}
-            wiredImageName={binding?.getState().wired_image_name ?? null}
-            onPullWiredImage={handlePullWiredImage}
-            useContext={composerState.use_context !== false}
-            onUseContextChange={(next) => {
-              const nextCstate = { ...composerState, use_context: next };
-              setComposerState(nextCstate);
-              void syncToNode({ composer_state: nextCstate }, false);
-            }}
-            contextMessageIds={
-              composerState.context_message_ids || composerState.context_turn_ids || []
-            }
-            onContextMessageIdsChange={(nextIds) => {
-              const nextCstate = {
-                ...composerState,
-                context_message_ids: nextIds,
-                context_turn_ids: nextIds,
-              };
-              setComposerState(nextCstate);
-              void syncToNode({ composer_state: nextCstate }, false);
-            }}
-            messages={activeMessages}
-            skills={skills}
-            {...catalogSources}
-            autocompleteSettings={config?.autocomplete}
-            isRunning={isRunning}
-            onSend={handleSendTurn}
-            onStop={handleStopGeneration}
-            onSendToAssembly={handleSendDraftToAssembly}
-            activeOutputName={targetStringOutput?.name || "prompt"}
-            onSlashAction={handleSlashAction}
-            onOpenStudioTab={onSwitchTab}
-            tagCount={tagCount}
-            portalContainer={portalContainer}
-          />
+          {selectedSnapshot ? (
+            <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
+              <span>
+                {selectedSnapshot.status === "running"
+                  ? "正在运行，生成结果会自动显示在上方。"
+                  : "当前为历史快照；右上角「运行」仍按实时会话执行，如需复现请点上方「按快照运行」。"}
+              </span>
+            </div>
+          ) : (
+            <PromptComposer
+              prompt={prompt}
+              onPromptChange={handlePromptChange}
+              engine={engine}
+              onEngineChange={handleEngineChange}
+              secondaryEngines={secondaryEngines}
+              onSecondaryEnginesChange={setSecondaryEngines}
+              primaryDismissed={primaryDismissed}
+              onPrimaryDismissedChange={setPrimaryDismissed}
+              attachments={composerState.attachments || []}
+              onAttachmentsChange={handleAttachmentsChange}
+              onUploadFiles={handleUploadFiles}
+              sessionImages={sessionImages}
+              wiredImageName={binding?.getState().wired_image_name ?? null}
+              onPullWiredImage={handlePullWiredImage}
+              useContext={composerState.use_context !== false}
+              onUseContextChange={(next) => {
+                const nextCstate = { ...composerState, use_context: next };
+                setComposerState(nextCstate);
+                void syncToNode({ composer_state: nextCstate }, false);
+              }}
+              contextMessageIds={
+                composerState.context_message_ids || composerState.context_turn_ids || []
+              }
+              onContextMessageIdsChange={(nextIds) => {
+                const nextCstate = {
+                  ...composerState,
+                  context_message_ids: nextIds,
+                  context_turn_ids: nextIds,
+                };
+                setComposerState(nextCstate);
+                void syncToNode({ composer_state: nextCstate }, false);
+              }}
+              messages={activeMessages}
+              skills={skills}
+              {...catalogSources}
+              autocompleteSettings={config?.autocomplete}
+              isRunning={isRunning}
+              onSend={handleSendTurn}
+              onStop={handleStopGeneration}
+              onSendToAssembly={handleSendDraftToAssembly}
+              activeOutputName={targetStringOutput?.name || "prompt"}
+              onSlashAction={handleSlashAction}
+              onOpenStudioTab={onSwitchTab}
+              tagCount={tagCount}
+              portalContainer={portalContainer}
+            />
+          )}
         </AssistantRuntimeProvider>
-        )}
         </ResizablePanel>
 
         {outputPaneOpen && (
@@ -2196,10 +2235,10 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 ) : (
                   <Lock className="h-3 w-3 shrink-0 text-primary" />
                 )}
-                <span className="truncate">输出已锁定自快照 #{selectedSnapshot.id}</span>
+                <span className="truncate">快照 #{selectedSnapshot.id} 输出</span>
               </span>
               <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                {snapshotUnlockSeed ? `换种 ${seed}` : `seed ${selectedSnapshot.seed}`}
+                {snapshotUnlockSeed ? `新种子 ${seed}` : `seed ${selectedSnapshot.seed}`}
               </span>
             </div>
           ) : !isPureFinalMode && (
@@ -2210,7 +2249,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                   variant="ghost"
                   disabled={trialBusy || !activeSid}
                   onClick={handleRollSeedAndTrial}
-                  title="随机换新种子并立即试算"
+                  title="随机换新种子并试算"
                   aria-label="随机换种并试算"
                   className="h-7.5 w-7.5 shrink-0 text-warning hover:bg-accent hover:text-warning"
                 >
@@ -2238,7 +2277,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 >
                   <SelectTrigger
                     aria-label="生成后控制"
-                    title="生成后控制（与 ComfyUI 原生一致：每次运行提交后执行一次）"
+                    title="生成后控制（每次提交运行后更新一次）"
                     className="h-7.5 w-[72px] shrink-0 px-2 text-xs"
                   >
                     <SelectValue />
@@ -2255,7 +2294,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                   variant="secondary"
                   disabled={trialBusy || !activeSid}
                   onClick={() => void handleRunTrial()}
-                  title="使用当前显示种子试算输出（运行将直接复用结果，所见即所得）"
+                  title="按当前种子试算输出，本次运行将直接使用此结果"
                   className="h-7.5 shrink-0 gap-1 px-2.5 text-xs"
                 >
                   {trialBusy ? (
@@ -2266,17 +2305,6 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                   试算
                 </Button>
               </div>
-              {assembled?.trial_cached && Number(assembled.trial_seed) === seed && (
-                <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px] text-success">
-                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
-                    <span className="truncate">已试算 · 所见即所得</span>
-                  </span>
-                  <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
-                    seed {seed}
-                  </span>
-                </div>
-              )}
             </div>
           )}
 
@@ -2290,8 +2318,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           canUndoOutputs={outputUndoStack.length > 0}
           onUndoOutputs={handleUndoOutputs}
           turns={activeTurns}
-          messages={activeMessages}
-          replaySummary={assembled?.replay_summary || null}
+          messages={displayMessages}
+          replaySummary={selectedSnapshot ? null : assembled?.replay_summary || null}
           onLockAllMessages={handleLockAllMessages}
           sessionImages={sessionImages}
           wiredImageName={binding?.getState().wired_image_name ?? null}

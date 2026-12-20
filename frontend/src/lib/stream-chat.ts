@@ -252,7 +252,7 @@ export function formatStreamCompletionStatus(
   const tier = res.lifecycle?.tier;
   const memNote =
     tier === "vram_hot"
-      ? " · 显存热驻留"
+      ? " · 显存已加载"
       : tier === "ram_warm"
       ? " · 运存已预热"
       : " · 已释放显存";

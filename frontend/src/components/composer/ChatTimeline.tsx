@@ -4,6 +4,7 @@ import { MessagePrimitive, ThreadPrimitive, type MessageState } from "@assistant
 import {
   AlertTriangle,
   ArrowUpRight,
+  BookmarkPlus,
   Check,
   ChevronRight,
   Copy,
@@ -97,6 +98,9 @@ export interface ChatTimelineProps {
   onCopyMessage?: (message: ChatMessage) => void;
   defaultFallbackPolicy?: "fail_fast" | "fallback_to_cache";
   compact?: boolean;
+  readOnly?: boolean;
+  emptyHint?: string;
+  onPinSnapshotEcho?: (mediaIdx: number) => Promise<void> | void;
   className?: string;
   portalContainer?: HTMLElement | null;
 }
@@ -122,6 +126,7 @@ interface TimelineContextValue {
   onQuoteMessage: ChatTimelineProps["onQuoteMessage"];
   onReuseImage?: ChatTimelineProps["onReuseImage"];
   onExportImageOutput?: ChatTimelineProps["onExportImageOutput"];
+  onPinSnapshotEcho?: ChatTimelineProps["onPinSnapshotEcho"];
   targetStringOutputName: string;
   pinnedMessageIdsInTarget?: Set<number>;
   onTogglePinToTarget?: ChatTimelineProps["onTogglePinToTarget"];
@@ -129,6 +134,7 @@ interface TimelineContextValue {
   onCopyMessage?: ChatTimelineProps["onCopyMessage"];
   defaultFallbackPolicy: "fail_fast" | "fallback_to_cache";
   compact: boolean;
+  readOnly: boolean;
   portalContainer?: HTMLElement | null;
 }
 
@@ -235,7 +241,7 @@ function formatMetaSummary(msg: ChatMessage): string {
     parts.push(`${meta.elapsed_ms}ms`);
   }
   if (meta.cached_in_vram) {
-    parts.push("显存热复用");
+    parts.push("显存已加载");
   } else if (typeof meta.load_ms === "number" && meta.load_ms > 0) {
     parts.push(`加载 ${meta.load_ms}ms`);
   }
@@ -794,6 +800,7 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       className="h-full w-full object-cover"
                     />
                   </button>
+                  {!ctx.readOnly && (
                   <div className="absolute inset-x-0.5 bottom-0.5 flex items-center justify-between gap-0.5">
                     {ctx.onExportImageOutput && !att.missing && (
                       <button
@@ -822,6 +829,7 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       </button>
                     )}
                   </div>
+                  )}
                 </div>
               );
             })}
@@ -902,32 +910,63 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
             </button>
           </span>
 
-          {showRenderLock && (
-            <StepLockButton
-              msg={msg}
-              variant="render"
-              busy={isBusy}
-              dependencySeqs={depSeqs}
-              referencedByExcerpt={ctx.referencedMessageIds.has(msg.id)}
-              onToggle={async (nextLocked) => {
-                ctx.setBusyMessageId(msg.id);
-                try {
-                  await ctx.onUpdateMessage(msg.id, { locked: nextLocked });
-                } finally {
-                  ctx.setBusyMessageId(null);
-                }
-              }}
-            />
+          {ctx.readOnly ? (
+            meta.snapshot_replayed ? (
+              <Badge
+                variant="secondary"
+                className="border border-primary/35 bg-primary/12 px-1.5 py-0 text-[10px] font-medium text-primary"
+                title="此步骤在本次快照运行中动态重放产生"
+              >
+                本次重放
+              </Badge>
+            ) : null
+          ) : (
+            showRenderLock && (
+              <StepLockButton
+                msg={msg}
+                variant="render"
+                busy={isBusy}
+                dependencySeqs={depSeqs}
+                referencedByExcerpt={ctx.referencedMessageIds.has(msg.id)}
+                onToggle={async (nextLocked) => {
+                  ctx.setBusyMessageId(msg.id);
+                  try {
+                    await ctx.onUpdateMessage(msg.id, { locked: nextLocked });
+                  } finally {
+                    ctx.setBusyMessageId(null);
+                  }
+                }}
+              />
+            )
           )}
 
           {meta.params_summary ? <span className="tabular-nums">{String(meta.params_summary)}</span> : null}
           {contextSeqs.length > 0 && (
             <span className="text-muted-foreground">· 引用 #{contextSeqs.join(", #")}</span>
           )}
-          {timeStr && <span className="ml-auto tabular-nums opacity-75">{timeStr}</span>}
+          <span className="ml-auto inline-flex items-center gap-1">
+            {timeStr && <span className="tabular-nums opacity-75">{timeStr}</span>}
+            {ctx.readOnly && (renderedText || rawText) && (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  navigator.clipboard?.writeText(renderedText || rawText);
+                  if (ctx.onCopyMessage) ctx.onCopyMessage(msg);
+                  else showToast("已复制消息文本");
+                }}
+                title="复制消息文本"
+                aria-label="复制消息文本"
+                className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground"
+              >
+                <Copy className="h-2.5 w-2.5" />
+              </Button>
+            )}
+          </span>
         </div>
 
-        {/* Action row for SpeakOnly / User message reuse */}
+        {/* Action row for SpeakOnly / User message reuse (live editable mode only) */}
+        {!ctx.readOnly && (
         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-border pt-1.5">
           <div className="flex flex-wrap items-center gap-1">
             {renderedText && (
@@ -1019,6 +1058,7 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
             </Button>
           </div>
         </div>
+        )}
       </div>
     </div>
   );
@@ -1218,7 +1258,32 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
             )}
           </div>
 
-          {!isStreaming && !isEcho && (
+          {!isStreaming && (
+            ctx.readOnly ? (
+              <div className="flex flex-wrap items-center gap-1">
+                {meta.snapshot_replayed && !isFallback && (
+                  <Badge
+                    variant="secondary"
+                    className="border border-primary/35 bg-primary/12 px-1.5 py-0 text-[10px] font-medium text-primary"
+                    title="此步骤在本次快照运行中动态重放产生"
+                  >
+                    本次重放
+                  </Badge>
+                )}
+                {(!isEcho || hasText) && !isError && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={handleCopy}
+                    title="复制内容"
+                    aria-label="复制内容"
+                    className="h-5.5 w-5.5 p-0 text-muted-foreground hover:text-foreground"
+                  >
+                    <Copy className="h-3 w-3" />
+                  </Button>
+                )}
+              </div>
+            ) : !isEcho ? (
           <div className="flex flex-wrap items-center gap-1">
             <StepLockButton
               msg={msg}
@@ -1250,6 +1315,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               }}
             />
           </div>
+            ) : null
           )}
         </div>
 
@@ -1317,16 +1383,36 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                           </span>
                         )}
                       </span>
-                      <a
-                        href={mediaUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-foreground/85 hover:bg-accent"
-                        title="在新标签页打开视频"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        打开
-                      </a>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {ctx.onPinSnapshotEcho && typeof att.snapshot_echo_index === "number" && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            aria-label="保存到会话"
+                            title="将此视频保存到当前会话"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const mediaIdx = att.snapshot_echo_index;
+                              if (typeof mediaIdx === "number") {
+                                void ctx.onPinSnapshotEcho?.(mediaIdx);
+                              }
+                            }}
+                            className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
+                          >
+                            <BookmarkPlus className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                        <a
+                          href={mediaUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-foreground/85 hover:bg-accent"
+                          title="在新标签页打开视频"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          打开
+                        </a>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1466,6 +1552,24 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                           </button>
                         </>
                       )}
+                      {ctx.onPinSnapshotEcho && typeof att.snapshot_echo_index === "number" && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          aria-label="保存到会话"
+                          title="将此结果保存到当前会话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const mediaIdx = att.snapshot_echo_index;
+                            if (typeof mediaIdx === "number") {
+                              void ctx.onPinSnapshotEcho?.(mediaIdx);
+                            }
+                          }}
+                          className="inline-flex h-5 w-5 items-center justify-center rounded bg-secondary text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
+                        >
+                          <BookmarkPlus className="h-2.5 w-2.5" />
+                        </button>
+                      )}
                       <a
                         href={mediaUrl}
                         target="_blank"
@@ -1476,7 +1580,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       >
                         <ExternalLink className="h-2.5 w-2.5" />
                       </a>
-                      {ctx.onReuseImage && isLocalAttachment && !att.missing && (
+                      {!ctx.readOnly && ctx.onReuseImage && isLocalAttachment && !att.missing && (
                         <button
                           type="button"
                           aria-label="带入下方输入附件区"
@@ -1490,7 +1594,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                           <CornerUpLeft className="h-2.5 w-2.5" />
                         </button>
                       )}
-                      {ctx.onExportImageOutput && isLocalAttachment && !att.missing && (
+                      {!ctx.readOnly && ctx.onExportImageOutput && isLocalAttachment && !att.missing && (
                         <button
                           type="button"
                           aria-label="导出为图片输出端口"
@@ -1544,6 +1648,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       className="h-full w-full object-cover"
                     />
                   </button>
+                  {!ctx.readOnly && (
                   <div className="absolute inset-x-0.5 bottom-0.5 flex items-center justify-between gap-0.5">
                     {ctx.onExportImageOutput && !att.missing && (
                       <button
@@ -1572,6 +1677,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                       </button>
                     )}
                   </div>
+                  )}
                 </div>
               );
             })}
@@ -1602,6 +1708,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 </div>
               </div>
             </div>
+            {!ctx.readOnly && (
             <div className="flex items-center justify-end gap-1.5">
               {ctx.onRetryMessage && (
                 <Button
@@ -1626,6 +1733,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                 删除
               </Button>
             </div>
+            )}
           </div>
         ) : isEditing ? (
           <div className="space-y-1.5">
@@ -1703,8 +1811,8 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
           </div>
         )}
 
-        {/* Action Bar (for normal non-error, non-streaming agent bubbles) */}
-        {!isError && !isStreaming && (
+        {/* Action Bar (for normal non-error, non-streaming agent bubbles in live mode) */}
+        {!ctx.readOnly && !isError && !isStreaming && (
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
             <div className="flex flex-wrap items-center gap-1">
               {(!isEcho || hasText) && (
@@ -1884,6 +1992,9 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
   onCopyMessage,
   defaultFallbackPolicy = "fallback_to_cache",
   compact = false,
+  readOnly = false,
+  emptyHint,
+  onPinSnapshotEcho,
   className,
   portalContainer,
 }) => {
@@ -1918,7 +2029,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
   }, [highlightedMessageId]);
 
   const inspectSelection = React.useCallback(() => {
-    if (!onAddHighlightSnippet || !viewportRef.current) {
+    if (readOnly || !onAddHighlightSnippet || !viewportRef.current) {
       setSelectionBar(null);
       return;
     }
@@ -1980,7 +2091,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       messageSeq: Number.isFinite(msgSeqRaw) ? msgSeqRaw : undefined,
       role: roleRaw === "request" || roleRaw === "response" ? roleRaw : undefined,
     });
-  }, [onAddHighlightSnippet, portalContainer]);
+  }, [readOnly, onAddHighlightSnippet, portalContainer]);
 
   const scheduleInspectSelection = React.useCallback(() => {
     window.requestAnimationFrame(() => inspectSelection());
@@ -2025,6 +2136,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       onQuoteMessage,
       onReuseImage,
       onExportImageOutput,
+      onPinSnapshotEcho,
       targetStringOutputName,
       pinnedMessageIdsInTarget,
       onTogglePinToTarget,
@@ -2032,6 +2144,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       onCopyMessage,
       defaultFallbackPolicy,
       compact,
+      readOnly,
       portalContainer,
     }),
     [
@@ -2052,6 +2165,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       onQuoteMessage,
       onReuseImage,
       onExportImageOutput,
+      onPinSnapshotEcho,
       targetStringOutputName,
       pinnedMessageIdsInTarget,
       onTogglePinToTarget,
@@ -2059,6 +2173,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
       onCopyMessage,
       defaultFallbackPolicy,
       compact,
+      readOnly,
       portalContainer,
     ]
   );
@@ -2109,6 +2224,11 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
           className="flex-1 overflow-y-auto p-2 space-y-2"
         >
           {messages.length === 0 ? (
+            readOnly ? (
+              <div className="flex h-full min-h-[110px] flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-border bg-card/40 p-4 text-center text-xs text-muted-foreground">
+                <div>{emptyHint || "该快照暂无可展示的对话消息"}</div>
+              </div>
+            ) : (
             <div className="flex h-full min-h-[110px] flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border bg-card/40 p-4 text-center text-xs text-muted-foreground">
               <div className="font-medium text-foreground">多角色协作会话</div>
               <div className="max-w-md text-[11px] leading-relaxed">
@@ -2116,6 +2236,7 @@ export const ChatTimeline: React.FC<ChatTimelineProps> = ({
                 <span className="font-mono text-foreground">@</span> 点名处理角色参与本轮回复，按 Ctrl+Enter 发送。
               </div>
             </div>
+            )
           ) : (
             <ThreadPrimitive.Messages>{renderMessage}</ThreadPrimitive.Messages>
           )}

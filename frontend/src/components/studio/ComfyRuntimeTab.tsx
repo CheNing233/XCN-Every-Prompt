@@ -463,10 +463,10 @@ export const ComfyRuntimeTab: React.FC<ComfyRuntimeTabProps> = ({
                     side="top"
                     className="w-[min(23rem,88vw)] space-y-2 p-3 text-xs leading-relaxed"
                   >
-                    <div className="font-semibold text-foreground">种子与生成后控制 · 所见即所得</div>
+                    <div className="font-semibold text-foreground">种子与生成后控制</div>
                     <ul className="m-0 list-disc space-y-1 pl-4 text-[11.5px] text-muted-foreground">
                       <li>
-                        <strong className="text-foreground">先用再换</strong>：点击运行时严格使用当前显示的种子（若已在右侧点过「试算」，将原样复用试算结果）；提交入队后，再按「生成后控制」更新一次，与 ComfyUI 原生行为一致。
+                        <strong className="text-foreground">先用再换</strong>：点击运行时使用当前显示的种子（若已试算则直接使用试算结果）；提交后再按「生成后控制」更新一次，与 ComfyUI 原生行为一致。
                       </li>
                       <li>
                         <strong className="text-foreground">固定复现</strong>：将生成后控制设为「固定」即可在多次运行间保持同一数值种子。

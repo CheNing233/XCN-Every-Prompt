@@ -361,7 +361,7 @@ export async function submitComfyPrompt(
         cstate.snapshot_unlock_seed = Boolean(fix.unlockSeed);
       } else {
         delete cstate.active_snapshot_id;
-        delete cstate.active_snapshot_override;
+        cstate.active_snapshot_override = null;
         delete cstate.snapshot_unlock_seed;
       }
       spec.inputs.composer_state = JSON.stringify(cstate);

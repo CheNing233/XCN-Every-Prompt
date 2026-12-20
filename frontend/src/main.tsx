@@ -1666,7 +1666,7 @@ async function checkAndPromoteTempProjects(): Promise<void> {
           await node._xcnReloadAndSync?.(mappedSid);
         }
       }
-      showToast(`工作流已保存，临时工作流已持久化为「${newProj.name}」`);
+      showToast(`工作流已保存，临时工作流已转为「${newProj.name}」`);
       if (typeof window !== "undefined") {
         window.dispatchEvent(
           new CustomEvent("xcn:projects-changed", {

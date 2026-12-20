@@ -14,7 +14,6 @@ import {
   GitFork,
   Link2,
   Loader2,
-  Lock,
   MoreHorizontal,
   MoveRight,
   Pencil,
@@ -24,7 +23,6 @@ import {
   RefreshCw,
   Search,
   Trash2,
-  Unlock,
   X,
 } from "lucide-react";
 import {
@@ -558,9 +556,6 @@ export function ProjectSidebar({
       ? snapItems
       : snapItems.filter((s, idx) => s.pinned || s.status === "running" || idx < DEFAULT_VISIBLE_SNAPS);
     const hiddenSnapCount = Math.max(0, snapItems.length - visibleSnaps.length);
-    const unpinnedFinishedCount = snapItems.filter(
-      (s) => !s.pinned && s.status !== "running"
-    ).length;
 
     const handleSessionRowClick = () => {
       const next = !isExpanded;
@@ -836,28 +831,10 @@ export function ProjectSidebar({
         {/* 3rd-Tier Nested Run Snapshots under this Session */}
         {isExpanded && (
           <div className="mb-1 ml-2.5 mt-0.5 space-y-0.5 border-l border-border/50 pl-2">
-            {/* Compact snapshot micro-header */}
-            {(snapItems.length > 0 || bucket?.loading) && (
-              <div className="flex items-center justify-between gap-1 px-1 py-0.5 text-[10px] text-muted-foreground/75">
-                <div className="flex min-w-0 items-center gap-1">
-                  <span className="whitespace-nowrap font-medium">
-                    运行快照{snapItems.length > 0 ? ` · ${snapItems.length}` : ""}
-                  </span>
-                  {bucket?.loading && <Loader2 className="h-2.5 w-2.5 shrink-0 motion-safe:animate-spin" />}
-                </div>
-                {onPruneUnpinnedSnapshots && unpinnedFinishedCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void onPruneUnpinnedSnapshots(sess.id);
-                    }}
-                    className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-destructive/12 hover:text-destructive"
-                    title={`清理本会话 ${unpinnedFinishedCount} 条未固定快照`}
-                  >
-                    清理
-                  </button>
-                )}
+            {bucket?.loading && snapItems.length === 0 && (
+              <div className="flex items-center gap-1.5 px-1.5 py-1 text-[10.5px] text-muted-foreground/75">
+                <Loader2 className="h-2.5 w-2.5 shrink-0 motion-safe:animate-spin" />
+                <span>加载中…</span>
               </div>
             )}
 
@@ -908,13 +885,7 @@ export function ProjectSidebar({
                   )}
 
                   <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    {isSelectedSnap ? (
-                      activeSnapshotUnlockSeed ? (
-                        <Unlock className="h-3 w-3 shrink-0 text-warning" />
-                      ) : (
-                        <Lock className="h-3 w-3 shrink-0 text-primary" />
-                      )
-                    ) : status === "running" ? (
+                    {status === "running" ? (
                       <Loader2 className="h-3 w-3 shrink-0 text-primary motion-safe:animate-spin" />
                     ) : (
                       <span
@@ -1019,7 +990,7 @@ export function ProjectSidebar({
 
             {!bucket?.loading && snapItems.length === 0 && (
               <div className="px-1.5 py-1 text-[10px] text-muted-foreground/70">
-                暂无运行快照，运行工作流后自动沉淀
+                暂无快照，运行工作流后自动记录
               </div>
             )}
           </div>
@@ -1172,7 +1143,7 @@ export function ProjectSidebar({
                 )}
                 {proj.is_temporary && (
                   <div className="px-2 py-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                    临时工作流仅存内存，重启 ComfyUI 后丢失。在 ComfyUI 中保存后将自动持久化。
+                    未保存的临时工作流会在重启 ComfyUI 后消失，在 ComfyUI 中保存后自动保留。
                   </div>
                 )}
                 <button
@@ -1425,7 +1396,7 @@ export function ProjectSidebar({
                 : "绑定 ComfyUI 已保存工作流"}
             </DialogTitle>
             <DialogDescription>
-              持久化工作流必须对应 ComfyUI 磁盘上已保存的工作流文件（isPersisted）。
+              请选择 ComfyUI 中已保存的工作流文件。
               {workflowsDir ? ` 当前扫描目录：${workflowsDir}` : ""}
             </DialogDescription>
           </DialogHeader>

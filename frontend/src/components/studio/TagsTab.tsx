@@ -368,7 +368,7 @@ export function TagsTab({ active, portalContainer, onInsertTag, config, onConfig
           <div className="grid min-w-0 gap-3 pb-3">
             {repos.length > 0 && (
               <div className="grid gap-1.5">
-                <div className="text-[11px] font-medium text-muted-foreground">上游 Git 词库（表头自动识别 · 原子更新可回退）</div>
+                <div className="text-[11px] font-medium text-muted-foreground">上游 Git 词库（自动识别表头，支持失败回退）</div>
                 <div className="grid gap-1">
                   {repos.map((repo) => {
                     const dateStr = repo.committed_at ? repo.committed_at.slice(0, 10) : "";
