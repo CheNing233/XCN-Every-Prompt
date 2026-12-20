@@ -59,7 +59,13 @@ import {
   type StreamStopController,
 } from "@/lib/stream-chat";
 import { cn, getSharedPortalRoot } from "@/lib/utils";
-import { buildSnapshotDisplayMessages } from "@/lib/snapshot-messages";
+import {
+  buildLiveSessionDisplayMessages,
+  buildSnapshotDisplayMessages,
+  findLatestRunSnapshot,
+  resolveLiveOutputsWithSnapshot,
+  type LiveTrialOverlay,
+} from "@/lib/snapshot-messages";
 import { AssistantRuntimeProvider, useXcnAssistantRuntime } from "@/runtime/useXcnAssistantRuntime";
 import { ChatTimeline, type HighlightSnippetPayload, type RetryMessageOptions } from "@/components/composer/ChatTimeline";
 import { PromptComposer, type StudioTabId } from "@/components/composer/PromptComposer";
@@ -231,6 +237,9 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   const [deleteSessionOpen, setDeleteSessionOpen] = React.useState(false);
   const [deletingSession, setDeletingSession] = React.useState(false);
   const [nodeRunSnapshots, setNodeRunSnapshots] = React.useState<RunSnapshotItem[]>([]);
+  const [liveTrialOverlay, setLiveTrialOverlay] = React.useState<LiveTrialOverlay | null>(null);
+  const displayMessagesRef = React.useRef<ChatMessage[]>([]);
+  const nodeSnapshotLoadSeqRef = React.useRef<number>(0);
   const [snapshotPickerOpen, setSnapshotPickerOpen] = React.useState(false);
   const [snapshotFixBusy, setSnapshotFixBusy] = React.useState(false);
 
@@ -630,6 +639,19 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         const outAsm = output?.assembled?.[0];
         if (outAsm) {
           updateOutputPreview(outAsm);
+        }
+        setLiveTrialOverlay(null);
+        const curSid = activeSessionIdRef.current;
+        if (curSid) {
+          const seq = ++nodeSnapshotLoadSeqRef.current;
+          void xcnApi
+            .listSessionRunSnapshots(curSid, 20)
+            .then((res) => {
+              if (nodeSnapshotLoadSeqRef.current === seq && activeSessionIdRef.current === curSid) {
+                setNodeRunSnapshots(res.items || []);
+              }
+            })
+            .catch(() => {});
         }
         const replayed = output?.replayed_seqs?.[0];
         const fallbacks = output?.fallback_seqs?.[0];
@@ -1049,6 +1071,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         });
 
         const completion = formatStreamCompletionStatus(roleSummary, res);
+        setLiveTrialOverlay(null);
         setStatus(completion.text, completion.tone);
         if (completion.tone === "error") {
           showToast(completion.text, true);
@@ -1111,13 +1134,30 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       const reqSid = activeSid;
       const reqGen = sessionGenRef.current;
       try {
+        let extraPatch: Record<string, unknown> = {};
+        if (patch.locked === true && patch.text === undefined && patch.raw_text === undefined) {
+          const curDisplayed = displayMessagesRef.current.find((m) => m.id === messageId);
+          if (curDisplayed?.meta?.live_overlay_source) {
+            const commitMeta: Record<string, unknown> = {};
+            if (curDisplayed.meta.seed !== undefined) commitMeta.seed = curDisplayed.meta.seed;
+            if (curDisplayed.meta.params_summary) commitMeta.params_summary = curDisplayed.meta.params_summary;
+            extraPatch = {
+              text: curDisplayed.text,
+              rendered_text: curDisplayed.rendered_text,
+              mark_edited: false,
+              ...(Object.keys(commitMeta).length > 0 ? { meta: commitMeta } : {}),
+            };
+          }
+        }
         const res = await xcnApi.updateMessage(messageId, {
           ...patch,
+          ...extraPatch,
           composer_state: bridge.getSnapshot().composer_state,
         });
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return true;
         }
+        setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         updateOutputPreview(res.assembled, reqSid);
@@ -1162,6 +1202,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return;
         }
+        setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         if (res.images) setSessionImages(res.images);
@@ -1224,6 +1265,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
           return;
         }
+        setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         if (res.images) setSessionImages(res.images);
@@ -1268,10 +1310,27 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     const reqSid = activeSid;
     const reqGen = sessionGenRef.current;
     try {
-      const res = await xcnApi.lockAllMessages(reqSid);
+      const commitMessages = displayMessagesRef.current
+        .filter((m) => !m.locked && Boolean(m.meta?.live_overlay_source))
+        .map((m) => {
+          const commitMeta: Record<string, unknown> = {};
+          if (m.meta?.seed !== undefined) commitMeta.seed = m.meta.seed;
+          if (m.meta?.params_summary) commitMeta.params_summary = m.meta.params_summary;
+          return {
+            id: m.id,
+            text: m.text,
+            rendered_text: m.rendered_text,
+            ...(Object.keys(commitMeta).length > 0 ? { meta: commitMeta } : {}),
+          };
+        });
+      const res = await xcnApi.lockAllMessages(
+        reqSid,
+        commitMessages.length > 0 ? { commit_messages: commitMessages } : undefined
+      );
       if (activeSessionIdRef.current !== reqSid || sessionGenRef.current !== reqGen) {
         return;
       }
+      setLiveTrialOverlay(null);
       if (res.messages) setActiveMessages(res.messages);
       if (res.turns) setActiveTurns(res.turns);
       updateOutputPreview(res.assembled, reqSid);
@@ -1414,6 +1473,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
             setOutputUndoStack((prev) => [...prev.slice(-19), prevOutputsSnapshot]);
           }
         }
+        setLiveTrialOverlay(null);
         updateOutputPreview(res.assembled, targetSid);
         void refreshCachedSessionSnapshot(targetSid);
         return true;
@@ -1873,9 +1933,10 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       setNodeRunSnapshots([]);
       return;
     }
+    const seq = ++nodeSnapshotLoadSeqRef.current;
     try {
       const res = await xcnApi.listSessionRunSnapshots(targetSid, 20);
-      if (activeSessionIdRef.current === targetSid) {
+      if (nodeSnapshotLoadSeqRef.current === seq && activeSessionIdRef.current === targetSid) {
         setNodeRunSnapshots(res.items || []);
       }
     } catch {
@@ -1884,6 +1945,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
   }, [isPureFinalMode]);
 
   React.useEffect(() => {
+    setLiveTrialOverlay(null);
     if (!activeSid || isPureFinalMode) {
       setNodeRunSnapshots([]);
       return;
@@ -1921,13 +1983,75 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
     return nodeRunSnapshots.find((s) => s.id === activeNodeSnapshotRef) || null;
   }, [activeNodeSnapshotRef, nodeRunSnapshots]);
 
+  const latestNodeSnapshot = React.useMemo<RunSnapshotItem | null>(
+    () => findLatestRunSnapshot(nodeRunSnapshots),
+    [nodeRunSnapshots]
+  );
+
+  const nodeSeedNum = Number(snap.seed || 0);
+  const latestNodeSnapSyncKey = latestNodeSnapshot
+    ? `${latestNodeSnapshot.id}:${latestNodeSnapshot.status}:${latestNodeSnapshot.cached_from_prev ? 1 : 0}:${latestNodeSnapshot.replayed_messages?.length || 0}`
+    : "";
+  const prevLatestNodeSnapKeyRef = React.useRef<string>("");
+  React.useEffect(() => {
+    if (latestNodeSnapshot && liveTrialOverlay) {
+      const snapStart = Math.max(
+        Number(latestNodeSnapshot.started_at || 0),
+        Number(latestNodeSnapshot.created_at || 0)
+      );
+      if (snapStart >= liveTrialOverlay.createdAt - 0.5) {
+        setLiveTrialOverlay(null);
+      }
+    }
+    if (!activeSid || isPureFinalMode || selectedNodeSnapshot) return;
+    if (latestNodeSnapSyncKey === prevLatestNodeSnapKeyRef.current) return;
+    prevLatestNodeSnapKeyRef.current = latestNodeSnapSyncKey;
+    if (
+      latestNodeSnapshot &&
+      latestNodeSnapshot.status === "running" &&
+      latestNodeSnapshot.cached_from_prev &&
+      (!latestNodeSnapshot.replayed_messages || latestNodeSnapshot.replayed_messages.length === 0)
+    ) {
+      return;
+    }
+    void refreshAssemblyOnly(activeSid);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestNodeSnapSyncKey, activeSid, isPureFinalMode, selectedNodeSnapshot]);
+
+  const effectiveNodeTrialOverlay = React.useMemo<LiveTrialOverlay | null>(() => {
+    if (selectedNodeSnapshot || !activeSid) return null;
+    if (
+      liveTrialOverlay &&
+      liveTrialOverlay.sessionId === activeSid &&
+      liveTrialOverlay.seed === nodeSeedNum
+    ) {
+      return liveTrialOverlay;
+    }
+    if (
+      assembled?.trial_cached &&
+      assembled.trial_seed === nodeSeedNum &&
+      Array.isArray(assembled.trial_replayed_messages) &&
+      assembled.trial_replayed_messages.length > 0
+    ) {
+      return {
+        sessionId: activeSid,
+        seed: nodeSeedNum,
+        replayedMessages: assembled.trial_replayed_messages,
+        replayedSeqs: assembled.trial_replayed_seqs || [],
+        createdAt: 0,
+      };
+    }
+    return null;
+  }, [selectedNodeSnapshot, activeSid, liveTrialOverlay, nodeSeedNum, assembled]);
+
   const displayMessages = React.useMemo(
     () =>
       selectedNodeSnapshot
         ? buildSnapshotDisplayMessages(selectedNodeSnapshot, activeMessages)
-        : activeMessages,
-    [selectedNodeSnapshot, activeMessages]
+        : buildLiveSessionDisplayMessages(activeMessages, latestNodeSnapshot, effectiveNodeTrialOverlay),
+    [selectedNodeSnapshot, activeMessages, latestNodeSnapshot, effectiveNodeTrialOverlay]
   );
+  displayMessagesRef.current = displayMessages;
 
   const runtime = useXcnAssistantRuntime({
     messages: displayMessages,
@@ -1989,6 +2113,29 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
       });
   }, [selectedNodeSnapshot]);
 
+  const liveNodeResolvedOutputs = React.useMemo<ResolvedOutput[] | undefined>(
+    () =>
+      selectedNodeSnapshot
+        ? undefined
+        : resolveLiveOutputsWithSnapshot(assembled, latestNodeSnapshot, activeSession.updated_at, {
+            trialActive: Boolean(effectiveNodeTrialOverlay),
+          }),
+    [selectedNodeSnapshot, assembled, latestNodeSnapshot, activeSession.updated_at, effectiveNodeTrialOverlay]
+  );
+
+  const handlePinNodeSnapshotEcho = React.useCallback(
+    async (targetSnap: RunSnapshotItem, mediaIdx: number) => {
+      try {
+        await xcnApi.pinSnapshotEchoToSession(targetSnap.id, mediaIdx);
+        showToast("已保存到当前会话");
+        await loadSessionData(targetSnap.session_id);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "保存回流失败", true);
+      }
+    },
+    [loadSessionData]
+  );
+
   const handleSetNodeSnapshotFix = React.useCallback(
     async (snapRef: number | null, unlockSeed: boolean) => {
       if (!activeSid || snapshotFixBusy) return;
@@ -2042,6 +2189,17 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
         seed: targetSeed,
         composer_state: curSnap.composer_state,
       });
+      if (Array.isArray(res.replayed_messages) && res.replayed_messages.length > 0) {
+        setLiveTrialOverlay({
+          sessionId: activeSid,
+          seed: targetSeed,
+          replayedMessages: res.replayed_messages,
+          replayedSeqs: res.replayed_seqs || [],
+          createdAt: Date.now() / 1000,
+        });
+      } else {
+        setLiveTrialOverlay(null);
+      }
       if (res.assembled) {
         updateOutputPreview(res.assembled, activeSid);
       }
@@ -2526,7 +2684,7 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
           <OutputPatchbay
             layout="inline"
             outputs={sessionOutputs}
-            resolvedOutputs={fixedNodeResolvedOutputs ?? assembled?.outputs}
+            resolvedOutputs={fixedNodeResolvedOutputs ?? liveNodeResolvedOutputs}
             activeOutputId={activeOutputId}
             onSelectOutput={setActiveOutputId}
             onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}
@@ -2557,6 +2715,13 @@ export const NodeWorkbench: React.FC<NodeWorkbenchProps> = ({ bridge }) => {
               compact
               messages={displayMessages}
               readOnly={Boolean(selectedNodeSnapshot)}
+              onPinSnapshotEcho={
+                selectedNodeSnapshot
+                  ? (mediaIdx) => handlePinNodeSnapshotEcho(selectedNodeSnapshot, mediaIdx)
+                  : latestNodeSnapshot
+                  ? (mediaIdx) => handlePinNodeSnapshotEcho(latestNodeSnapshot, mediaIdx)
+                  : undefined
+              }
               emptyHint={
                 selectedNodeSnapshot?.status === "running"
                   ? "正在运行，生成结果会自动显示在这里…"

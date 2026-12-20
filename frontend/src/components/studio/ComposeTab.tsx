@@ -87,7 +87,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SnapshotControlBar } from "./SnapshotInspectView";
-import { buildSnapshotDisplayMessages } from "@/lib/snapshot-messages";
+import {
+  buildLiveSessionDisplayMessages,
+  buildSnapshotDisplayMessages,
+  resolveLiveOutputsWithSnapshot,
+  type LiveTrialOverlay,
+} from "@/lib/snapshot-messages";
 import type { CanvasPortInfo, ComposerStateData, NodeBinding } from "./StudioDialog";
 import {
   MAX_SEED,
@@ -128,6 +133,7 @@ export interface ComposeTabProps {
   selectedSessionId?: string;
   activeProject?: WorkflowProject | null;
   selectedSnapshot?: RunSnapshotItem | null;
+  latestSnapshot?: RunSnapshotItem | null;
   snapshotUnlockSeed?: boolean;
   snapshotActionBusy?: boolean;
   canRunSelectedSnapshot?: boolean;
@@ -145,6 +151,7 @@ export interface ComposeTabProps {
   onForkSelectedSnapshot?: () => Promise<void> | void;
   onDeleteSelectedSnapshot?: () => Promise<void> | void;
   onPinSelectedSnapshotEcho?: (mediaIdx: number) => Promise<void> | void;
+  onPinLatestSnapshotEcho?: (mediaIdx: number) => Promise<void> | void;
   onActiveSessionChange?: (sessionId: string) => void;
   onSessionsChanged?: () => void;
   onSelectExternalSession?: (session: ChatSession) => void;
@@ -212,6 +219,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   selectedSessionId,
   activeProject,
   selectedSnapshot = null,
+  latestSnapshot = null,
   snapshotUnlockSeed = false,
   snapshotActionBusy = false,
   canRunSelectedSnapshot = true,
@@ -229,6 +237,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   onForkSelectedSnapshot,
   onDeleteSelectedSnapshot,
   onPinSelectedSnapshotEcho,
+  onPinLatestSnapshotEcho,
   onActiveSessionChange,
   onSessionsChanged,
 }) => {
@@ -269,6 +278,8 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const [outputUndoStack, setOutputUndoStack] = React.useState<OutputSpec[][]>([]);
   const [isRunning, setIsRunning] = React.useState(false);
   const [trialBusy, setTrialBusy] = React.useState(false);
+  const [liveTrialOverlay, setLiveTrialOverlay] = React.useState<LiveTrialOverlay | null>(null);
+  const displayMessagesRef = React.useRef<ChatMessage[]>([]);
   const [seedDraft, setSeedDraft] = React.useState<string>(() => String(seed));
   const seedRef = React.useRef<number>(seed);
   seedRef.current = seed;
@@ -325,6 +336,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
 
   React.useEffect(() => {
     setOutputUndoStack([]);
+    setLiveTrialOverlay(null);
     if (activeSid && activeSid !== lastReportedSidRef.current) {
       lastReportedSidRef.current = activeSid;
       onActiveSessionChangeRef.current?.(activeSid);
@@ -914,6 +926,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         setActiveTurns(nextTurns);
         setSessionImages(nextImages);
         setAssembled(nextAsm);
+        setLiveTrialOverlay(null);
         if (nextAsm?.session) setActiveSession(nextAsm.session);
 
         setSecondaryEngines([]);
@@ -1004,11 +1017,28 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       const reqSid = activeSid;
       const reqGen = sessionGenRef.current;
       try {
+        let extraPatch: Record<string, unknown> = {};
+        if (patch.locked === true && patch.text === undefined && patch.raw_text === undefined) {
+          const curDisplayed = displayMessagesRef.current.find((m) => m.id === messageId);
+          if (curDisplayed?.meta?.live_overlay_source) {
+            const commitMeta: Record<string, unknown> = {};
+            if (curDisplayed.meta.seed !== undefined) commitMeta.seed = curDisplayed.meta.seed;
+            if (curDisplayed.meta.params_summary) commitMeta.params_summary = curDisplayed.meta.params_summary;
+            extraPatch = {
+              text: curDisplayed.text,
+              rendered_text: curDisplayed.rendered_text,
+              mark_edited: false,
+              ...(Object.keys(commitMeta).length > 0 ? { meta: commitMeta } : {}),
+            };
+          }
+        }
         const res = await xcnApi.updateMessage(messageId, {
           ...patch,
+          ...extraPatch,
           composer_state: composerState,
         });
         if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         setAssembled(res.assembled || assembled);
@@ -1054,6 +1084,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         const listRes = await xcnApi.listSessions().catch(() => null);
         if (listRes?.items) setSessionsList(listRes.items);
         if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         if (res.images) setSessionImages(res.images);
@@ -1107,6 +1138,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         );
         if (res.lifecycle) onLifecycleUpdate?.(res.lifecycle);
         if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+        setLiveTrialOverlay(null);
         if (res.messages) setActiveMessages(res.messages);
         if (res.turns) setActiveTurns(res.turns);
         if (res.images) setSessionImages(res.images);
@@ -1138,8 +1170,25 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     const reqSid = activeSid;
     const reqGen = sessionGenRef.current;
     try {
-      const res = await xcnApi.lockAllMessages(reqSid);
+      const commitMessages = displayMessagesRef.current
+        .filter((m) => !m.locked && Boolean(m.meta?.live_overlay_source))
+        .map((m) => {
+          const commitMeta: Record<string, unknown> = {};
+          if (m.meta?.seed !== undefined) commitMeta.seed = m.meta.seed;
+          if (m.meta?.params_summary) commitMeta.params_summary = m.meta.params_summary;
+          return {
+            id: m.id,
+            text: m.text,
+            rendered_text: m.rendered_text,
+            ...(Object.keys(commitMeta).length > 0 ? { meta: commitMeta } : {}),
+          };
+        });
+      const res = await xcnApi.lockAllMessages(
+        reqSid,
+        commitMessages.length > 0 ? { commit_messages: commitMessages } : undefined
+      );
       if (activeSidRef.current !== reqSid || sessionGenRef.current !== reqGen) return;
+      setLiveTrialOverlay(null);
       if (res.messages) setActiveMessages(res.messages);
       if (res.turns) setActiveTurns(res.turns);
       setAssembled(res.assembled || null);
@@ -1253,6 +1302,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           }
         }
         setAssembled(res.assembled || null);
+        setLiveTrialOverlay(null);
         await syncToNode({ composer_state: nextCstate, assembled: res.assembled }, !isDeleting);
         return true;
       } catch (err) {
@@ -1484,6 +1534,17 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
         });
         if (activeSidRef.current !== sid) return;
         lastAssembledSeedRef.current = targetSeed;
+        if (Array.isArray(res.replayed_messages) && res.replayed_messages.length > 0) {
+          setLiveTrialOverlay({
+            sessionId: sid,
+            seed: targetSeed,
+            replayedMessages: res.replayed_messages,
+            replayedSeqs: res.replayed_seqs || [],
+            createdAt: Date.now() / 1000,
+          });
+        } else {
+          setLiveTrialOverlay(null);
+        }
         if (res.assembled) {
           setAssembled(res.assembled);
           await syncToNode({ assembled: res.assembled }, false);
@@ -1859,13 +1920,84 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     [onSwitchTab, handlePromptChange, onLifecycleUpdate]
   );
 
+  // Keep live assembled preview synced whenever a new latest run snapshot executes or completes
+  const latestSnapSyncKey = latestSnapshot
+    ? `${latestSnapshot.id}:${latestSnapshot.status}:${latestSnapshot.cached_from_prev ? 1 : 0}:${latestSnapshot.replayed_messages?.length || 0}`
+    : "";
+  const prevLatestSnapKeyRef = React.useRef<string>("");
+  React.useEffect(() => {
+    if (latestSnapshot && liveTrialOverlay) {
+      const snapStart = Math.max(
+        Number(latestSnapshot.started_at || 0),
+        Number(latestSnapshot.created_at || 0)
+      );
+      if (snapStart >= liveTrialOverlay.createdAt - 0.5) {
+        setLiveTrialOverlay(null);
+      }
+    }
+    if (!active || !activeSid || isPureFinalMode || selectedSnapshot) return;
+    if (latestSnapSyncKey === prevLatestSnapKeyRef.current) return;
+    prevLatestSnapKeyRef.current = latestSnapSyncKey;
+    if (
+      latestSnapshot &&
+      latestSnapshot.status === "running" &&
+      latestSnapshot.cached_from_prev &&
+      (!latestSnapshot.replayed_messages || latestSnapshot.replayed_messages.length === 0)
+    ) {
+      return;
+    }
+    if (latestSnapshot && assembled?.latest_snapshot_id === latestSnapshot.id && !latestSnapshot.replayed_messages?.length) {
+      return;
+    }
+    void xcnApi
+      .assembleSession(activeSid, {
+        composer_state: { ...composerStateRef.current, session_id: activeSid },
+        draft_prompt: promptRef.current,
+        seed: seedRef.current,
+      })
+      .then((res) => {
+        if (activeSidRef.current === activeSid && res.assembled) {
+          setAssembled(res.assembled);
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestSnapSyncKey, active, activeSid, isPureFinalMode, selectedSnapshot]);
+
+  const effectiveTrialOverlay = React.useMemo<LiveTrialOverlay | null>(() => {
+    if (selectedSnapshot || !activeSid) return null;
+    if (
+      liveTrialOverlay &&
+      liveTrialOverlay.sessionId === activeSid &&
+      liveTrialOverlay.seed === seed
+    ) {
+      return liveTrialOverlay;
+    }
+    if (
+      assembled?.trial_cached &&
+      assembled.trial_seed === seed &&
+      Array.isArray(assembled.trial_replayed_messages) &&
+      assembled.trial_replayed_messages.length > 0
+    ) {
+      return {
+        sessionId: activeSid,
+        seed,
+        replayedMessages: assembled.trial_replayed_messages,
+        replayedSeqs: assembled.trial_replayed_seqs || [],
+        createdAt: 0,
+      };
+    }
+    return null;
+  }, [selectedSnapshot, activeSid, liveTrialOverlay, seed, assembled]);
+
   const displayMessages = React.useMemo(
     () =>
       selectedSnapshot
         ? buildSnapshotDisplayMessages(selectedSnapshot, activeMessages)
-        : activeMessages,
-    [selectedSnapshot, activeMessages]
+        : buildLiveSessionDisplayMessages(activeMessages, latestSnapshot, effectiveTrialOverlay),
+    [selectedSnapshot, activeMessages, latestSnapshot, effectiveTrialOverlay]
   );
+  displayMessagesRef.current = displayMessages;
 
   const runtime = useXcnAssistantRuntime({
     messages: displayMessages,
@@ -1937,15 +2069,27 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       });
   }, [selectedSnapshot]);
 
+  const liveResolvedOutputs = React.useMemo<ResolvedOutput[] | undefined>(
+    () =>
+      selectedSnapshot
+        ? undefined
+        : resolveLiveOutputsWithSnapshot(assembled, latestSnapshot, activeSession.updated_at, {
+            trialActive: Boolean(effectiveTrialOverlay),
+          }),
+    [selectedSnapshot, assembled, latestSnapshot, activeSession.updated_at, effectiveTrialOverlay]
+  );
+
+  const effectiveResolvedOutputs = fixedResolvedOutputs ?? liveResolvedOutputs;
+
   const finalAssembledText = React.useMemo(() => {
-    const resolvedTarget = assembled?.outputs?.find(
+    const resolvedTarget = effectiveResolvedOutputs?.find(
       (o) => o.id === targetStringOutput?.id && o.kind === "string"
     );
     if (resolvedTarget && resolvedTarget.kind === "string") {
       return resolvedTarget.value || "";
     }
     return readAssembledPrompt(assembled);
-  }, [assembled, targetStringOutput?.id]);
+  }, [effectiveResolvedOutputs, assembled, targetStringOutput?.id]);
 
   if (!active) return null;
 
@@ -2138,7 +2282,13 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
                 ? "正在运行，生成结果会自动显示在这里…"
                 : "该快照暂无可展示的对话消息"
             }
-            onPinSnapshotEcho={selectedSnapshot ? onPinSelectedSnapshotEcho : undefined}
+            onPinSnapshotEcho={
+              selectedSnapshot
+                ? onPinSelectedSnapshotEcho
+                : latestSnapshot
+                ? onPinLatestSnapshotEcho
+                : undefined
+            }
             highlightedMessageId={highlightedMessageId}
             dependencyNotices={
               selectedSnapshot ? {} : assembled?.replay_summary?.dependency_notices || {}
@@ -2170,7 +2320,35 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
               </span>
             </div>
           ) : (
-            <PromptComposer
+            <>
+              {latestSnapshot &&
+                (latestSnapshot.status === "running" || latestSnapshot.status === "error") && (
+                  <div
+                    className={cn(
+                      "flex shrink-0 items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px]",
+                      latestSnapshot.status === "error"
+                        ? "border-destructive/35 bg-destructive/10 text-destructive"
+                        : "border-primary/35 bg-primary/8 text-foreground"
+                    )}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                      {latestSnapshot.status === "running" && (
+                        <Loader2 className="h-3 w-3 shrink-0 text-primary motion-safe:animate-spin" />
+                      )}
+                      <span className="truncate">
+                        {latestSnapshot.status === "running"
+                          ? `快照 #${latestSnapshot.id} 运行中 · 完成后结果会自动显示在上方`
+                          : `快照 #${latestSnapshot.id} 执行失败${
+                              latestSnapshot.error_message ? `：${latestSnapshot.error_message}` : ""
+                            }`}
+                      </span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                      seed {latestSnapshot.seed}
+                    </span>
+                  </div>
+                )}
+              <PromptComposer
               prompt={prompt}
               onPromptChange={handlePromptChange}
               engine={engine}
@@ -2217,6 +2395,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
               tagCount={tagCount}
               portalContainer={portalContainer}
             />
+            </>
           )}
         </AssistantRuntimeProvider>
         </ResizablePanel>
@@ -2311,7 +2490,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
           <OutputPatchbay
           layout="panel"
           outputs={sessionOutputs}
-          resolvedOutputs={fixedResolvedOutputs ?? assembled?.outputs}
+          resolvedOutputs={effectiveResolvedOutputs}
           activeOutputId={activeOutputId}
           onSelectOutput={setActiveOutputId}
           onChangeOutputs={(nextOutputs, meta) => void handleCommitOutputs(nextOutputs, meta)}

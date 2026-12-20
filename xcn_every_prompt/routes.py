@@ -2494,7 +2494,7 @@ def register_routes(
         turns = db.list_turns(sid)
         images = db.list_session_images(sid)
         pipe = get_pipeline()
-        assembled = pipe.assemble_session_output(sid)
+        assembled = pipe.assemble_session_output(sid, overlay_latest_snapshot=True)
         get_diag_fn = getattr(pipe, "get_last_diagnostic", None)
         last_diag = get_diag_fn(sid) if callable(get_diag_fn) else None
         return web.json_response({
@@ -2660,9 +2660,33 @@ def register_routes(
         priv = _check_remote_privacy(request, sid)
         if priv is not None:
             return priv
+        body = await _read_json(request)
         db = get_database()
+        if _is_local_host_client(request) and isinstance(body.get("commit_messages"), list):
+            for entry in body["commit_messages"]:
+                if not isinstance(entry, dict) or entry.get("id") is None:
+                    continue
+                try:
+                    mid = int(entry["id"])
+                except (TypeError, ValueError):
+                    continue
+                existing = db.get_message(mid)
+                if not existing or existing.get("session_id") != sid or existing.get("locked", True):
+                    continue
+                patch: Dict[str, Any] = {}
+                if entry.get("text") is not None:
+                    patch["text"] = str(entry["text"])
+                if entry.get("rendered_text") is not None:
+                    patch["rendered_text"] = str(entry["rendered_text"])
+                if isinstance(entry.get("meta"), dict):
+                    patch["meta"] = entry["meta"]
+                if patch:
+                    try:
+                        db.update_message(mid, patch, mark_edited=False)
+                    except ValueError:
+                        pass
         msgs = db.lock_all_messages(sid)
-        assembled = get_pipeline().assemble_session_output(sid)
+        assembled = get_pipeline().assemble_session_output(sid, overlay_latest_snapshot=True)
         broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "lock_all"})
         return web.json_response({
             "ok": True,
@@ -2919,18 +2943,24 @@ def register_routes(
             map_denied = _check_remote_capability(request, "allow_map")
             if map_denied is not None:
                 return map_denied
-        if not _is_local_host_client(request):
+        is_local_client = _is_local_host_client(request)
+        if not is_local_client:
             if "text" not in body:
                 return _json_err("External clients may only update text")
             body = {"text": body["text"]}
+        mark_edited_flag = bool(body.get("mark_edited", True)) if is_local_client else True
         try:
-            updated = db.update_message(mid, body)
+            updated = db.update_message(mid, body, mark_edited=mark_edited_flag)
         except ValueError as e:
             return _json_err(str(e), status=400)
         if not updated:
             return _json_err("Message not found", status=404)
         sid = updated["session_id"]
-        assembled = get_pipeline().assemble_session_output(sid, composer_state=body.get("composer_state"))
+        assembled = get_pipeline().assemble_session_output(
+            sid,
+            composer_state=body.get("composer_state"),
+            overlay_latest_snapshot=True,
+        )
         broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "update_message", "message_id": mid})
         return web.json_response({
             "ok": True,
@@ -2979,6 +3009,7 @@ def register_routes(
             composer_state=clean_cstate,
             draft_prompt=str(body.get("draft_prompt") or ""),
             seed=seed_val,
+            overlay_latest_snapshot=True,
         )
         broadcast_event("xcn.session_updated", {"session_id": sid, "reason": "delete_message", "message_id": mid})
         return web.json_response({
@@ -3108,7 +3139,7 @@ def register_routes(
         turns = db.list_turns(sid)
         images = db.list_session_images(sid)
         pipe = get_pipeline()
-        assembled = pipe.assemble_session_output(sid)
+        assembled = pipe.assemble_session_output(sid, overlay_latest_snapshot=True)
         get_diag_fn = getattr(pipe, "get_last_diagnostic", None)
         last_diag = get_diag_fn(sid) if callable(get_diag_fn) else None
         return web.json_response({
@@ -3198,6 +3229,7 @@ def register_routes(
                 draft_prompt=str(body.get("draft_prompt") or ""),
                 seed=seed_val,
                 external_text=str(body.get("external_text") or ""),
+                overlay_latest_snapshot=True,
             )
         except ValueError as e:
             return _json_err(str(e), status=400)
@@ -3285,6 +3317,7 @@ def register_routes(
                 seed=int(body.get("seed") or 0),
                 external_text=str(body.get("external_text") or ""),
                 use_trial_cache=True,
+                overlay_latest_snapshot=True,
             )
             return web.json_response({"ok": True, "assembled": assembled})
         except ValueError as e:
@@ -3312,6 +3345,7 @@ def register_routes(
             composer_state=body.get("composer_state"),
             draft_prompt=str(body.get("draft_prompt") or ""),
             seed=int(body.get("seed") or 0),
+            overlay_latest_snapshot=True,
         )
         return web.json_response({
             "ok": True,
@@ -3340,7 +3374,11 @@ def register_routes(
         if not _remote_can_read_post(request):
             return web.json_response({"ok": True, "session": {"id": sid, "redacted": True}})
         messages = db.list_messages(sid)
-        assembled = get_pipeline().assemble_session_output(sid, composer_state=body.get("composer_state"))
+        assembled = get_pipeline().assemble_session_output(
+            sid,
+            composer_state=body.get("composer_state"),
+            overlay_latest_snapshot=True,
+        )
         return web.json_response({"ok": True, "messages": messages, "turns": turns, "assembled": assembled})
 
     @routes.post("/xcn_every_prompt/sessions/{session_id}/turns")

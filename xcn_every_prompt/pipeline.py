@@ -1192,6 +1192,7 @@ class PromptPipeline:
         external_text: str = "",
         messages_override: Optional[List[Dict[str, Any]]] = None,
         use_trial_cache: bool = False,
+        overlay_latest_snapshot: bool = False,
     ) -> Dict[str, Any]:
         """Evaluate all outputs O(String, j) = F_j(S) and O(Image, k) = F_k(S) for session S."""
         state = parse_composer_state(composer_state)
@@ -1291,10 +1292,75 @@ class PromptPipeline:
                 cached_asm["session"] = self.db.get_session(session_id) or cached_asm.get("session")
                 cached_asm["trial_cached"] = True
                 cached_asm["trial_seed"] = int(seed)
+                cached_asm["trial_replayed_messages"] = list(trial.get("replayed_messages") or [])
+                cached_asm["trial_replayed_seqs"] = list(trial.get("replayed_seqs") or [])
                 return cached_asm
 
         session = self.db.ensure_session(session_id)
         messages = list(messages_override) if messages_override is not None else self.db.list_messages(session_id)
+        latest_snap_id: Optional[int] = None
+        latest_snap_seed: Optional[int] = None
+        if overlay_latest_snapshot and messages_override is None:
+            latest_snap = self.db.get_latest_run_snapshot(session_id)
+            if latest_snap is not None:
+                latest_snap_id = int(latest_snap["id"])
+                latest_snap_seed = int(latest_snap.get("seed") or 0)
+                replayed_list = latest_snap.get("replayed_messages") or []
+                if isinstance(replayed_list, list) and replayed_list:
+                    snap_ts = max(
+                        float(latest_snap.get("finished_at") or 0),
+                        float(latest_snap.get("started_at") or 0),
+                        float(latest_snap.get("created_at") or 0),
+                    )
+                    rm_by_id: Dict[int, Dict[str, Any]] = {}
+                    rm_by_seq: Dict[int, Dict[str, Any]] = {}
+                    for rm in replayed_list:
+                        if not isinstance(rm, dict):
+                            continue
+                        if rm.get("id") is not None:
+                            try:
+                                rm_by_id[int(rm["id"])] = rm
+                            except (TypeError, ValueError):
+                                pass
+                        if rm.get("seq") is not None:
+                            try:
+                                rm_by_seq[int(rm["seq"])] = rm
+                            except (TypeError, ValueError):
+                                pass
+                    overlaid_messages: List[Dict[str, Any]] = []
+                    for m in messages:
+                        mmeta = m.get("meta") or {}
+                        actor = m.get("actor") or {}
+                        is_replayable = (
+                            not m.get("locked", True)
+                            and not mmeta.get("edited")
+                            and mmeta.get("replayable", True) is not False
+                            and str(actor.get("origin") or "").lower() not in ("mcp", "echo")
+                            and str(actor.get("protocol") or "").upper() not in ("MCP", "ECHO")
+                        )
+                        rm = None
+                        if is_replayable and float(m.get("updated_at") or 0) <= snap_ts + 0.001:
+                            rm = rm_by_id.get(int(m["id"]))
+                            if rm is None:
+                                cand = rm_by_seq.get(int(m["seq"]))
+                                if cand is not None and (not cand.get("kind") or cand.get("kind") == m.get("kind")):
+                                    rm = cand
+                        if rm is not None:
+                            next_m = dict(m)
+                            if rm.get("rendered_text") is not None:
+                                next_m["rendered_text"] = str(rm["rendered_text"])
+                            elif rm.get("text") is not None:
+                                next_m["rendered_text"] = str(rm["text"])
+                            if rm.get("text") is not None:
+                                next_m["text"] = str(rm["text"])
+                            elif rm.get("rendered_text") is not None:
+                                next_m["text"] = str(rm["rendered_text"])
+                            if isinstance(rm.get("attachments"), list) and rm["attachments"]:
+                                next_m["attachments"] = [dict(a) for a in rm["attachments"] if isinstance(a, dict)]
+                            overlaid_messages.append(next_m)
+                        else:
+                            overlaid_messages.append(m)
+                    messages = overlaid_messages
         messages_by_id = {int(m["id"]): m for m in messages}
         turns = self.db.project_turns_from_messages(messages)
         turns_by_id = {int(t["id"]): t for t in turns}
@@ -1466,6 +1532,7 @@ class PromptPipeline:
                 "replay_count": len(unlocked_seqs),
                 "total_messages": len(messages),
             },
+            **({"latest_snapshot_id": latest_snap_id, "latest_snapshot_seed": latest_snap_seed} if latest_snap_id is not None else {}),
             "session": {**session, "assembly_items": primary_items, "outputs": effective_outputs},
         }
 

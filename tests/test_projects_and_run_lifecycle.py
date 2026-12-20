@@ -745,3 +745,167 @@ def test_snapshot_fix_mode_and_separate_seed_unlock(tmp_path: Path, monkeypatch)
     assert db.delete_run_snapshot(snap2["id"]) is True
     sess_after_del = db.get_session(sid)
     assert "active_snapshot_id" not in ((sess_after_del or {}).get("replay_config") or {})
+
+
+def test_live_session_preview_overlays_latest_snapshot_and_preserves_non_destructive_lock(tmp_path: Path, monkeypatch):
+    import time as _time
+
+    cfg_mgr, db, _store, pipe, wf_dir = _make_isolated_env(tmp_path)
+    (wf_dir / "live-overlay.json").write_text('{"nodes": []}', encoding="utf-8")
+    (cfg_mgr.wildcards_dir / "mood.txt").write_text("calm\nexcited\nserene\n", encoding="utf-8")
+
+    proj = db.create_project(workflow_key="live-overlay.json", name="最新快照展示测试")
+    sess = db.create_session(title="主会话", project_id=proj["id"])
+    sid = sess["id"]
+
+    m1 = db.add_message(
+        session_id=sid,
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="1girl, solo",
+        rendered_text="1girl, solo",
+        text="1girl, solo",
+        locked=True,
+        pin_immediately=True,
+        meta={"engine": "direct", "replayable": True},
+    )
+    m2 = db.add_message(
+        session_id=sid,
+        kind="user",
+        actor={"id": "direct", "name": "用户", "origin": "user", "protocol": "LOCAL"},
+        raw_text="__mood__, seed={{ seed }}",
+        rendered_text="STATIC_OLD_VALUE",
+        text="STATIC_OLD_VALUE",
+        locked=False,
+        pin_immediately=True,
+        meta={"engine": "direct", "replayable": True},
+    )
+
+    app, _srv, lc = _install_fake_routes(monkeypatch, cfg_mgr, db, pipe, wf_dir)
+    node = XCN_EveryPrompt(pipeline=pipe)
+    cstate = json.dumps({"session_id": sid, "project_id": proj["id"]}, ensure_ascii=False)
+    graph = {
+        "1": {
+            "class_type": "XCN_EveryPrompt",
+            "inputs": {
+                "prompt": "",
+                "engine": "direct",
+                "llm_task": "auto",
+                "queue_mode": "frozen",
+                "seed": 314,
+                "auto_archive": False,
+                "composer_state": cstate,
+            },
+        }
+    }
+
+    # Execute a full run -> creates latest snapshot with replayed m2 while keeping static DB untouched
+    lc.on_execution_start("run-live-314", prompt_graph=graph, pipeline=pipe)
+    res1 = node.execute(
+        prompt="",
+        engine="direct",
+        llm_task="auto",
+        queue_mode="frozen",
+        seed=314,
+        auto_archive=False,
+        composer_state=cstate,
+        _xcn_prompt_graph=graph,
+        _xcn_unique_id="1",
+    )
+    lc.on_execution_end("run-live-314", status="completed", pipeline=pipe)
+    replayed_prompt_314 = res1["result"][0]
+    assert "seed=" in replayed_prompt_314
+    assert "STATIC_OLD_VALUE" not in replayed_prompt_314
+
+    # Static DB message remains untouched (read-only replay invariant)
+    assert db.get_message(m2["id"])["text"] == "STATIC_OLD_VALUE"
+
+    # Default assemble_session_output (overlay_latest_snapshot=False) stays static for engine/backend callers
+    asm_static = pipe.assemble_session_output(sid, seed=999)
+    assert "STATIC_OLD_VALUE" in asm_static["prompt"]
+
+    # UI preview assemble_session_output (overlay_latest_snapshot=True) reflects the latest snapshot!
+    asm_live = pipe.assemble_session_output(sid, seed=999, overlay_latest_snapshot=True)
+    assert asm_live["prompt"] == replayed_prompt_314
+    assert asm_live.get("latest_snapshot_seed") == 314
+
+    async def _run():
+        async with TestClient(TestServer(app)) as client:
+            # 1) GET /sessions/{sid} and POST /sessions/{sid}/assemble both return latest snapshot's prompt
+            r_get = await client.get(f"/xcn_every_prompt/sessions/{sid}")
+            assert r_get.status == 200
+            d_get = await r_get.json()
+            assert d_get["assembled"]["prompt"] == replayed_prompt_314
+
+            r_asm = await client.post(f"/xcn_every_prompt/sessions/{sid}/assemble", json={"seed": 999})
+            assert r_asm.status == 200
+            d_asm = await r_asm.json()
+            assert d_asm["assembled"]["prompt"] == replayed_prompt_314
+
+            # 2) Locking an overlaid bubble with mark_edited=False commits the displayed text AND remains unlockable!
+            snap_latest = db.get_latest_run_snapshot(sid)
+            assert snap_latest is not None
+            replayed_m2_text = snap_latest["replayed_messages"][0]["text"]
+            r_lock = await client.put(
+                f"/xcn_every_prompt/messages/{m2['id']}",
+                json={
+                    "locked": True,
+                    "text": replayed_m2_text,
+                    "rendered_text": replayed_m2_text,
+                    "mark_edited": False,
+                },
+            )
+            assert r_lock.status == 200
+            d_lock = await r_lock.json()
+            assert d_lock["message"]["locked"] is True
+            assert d_lock["message"]["text"] == replayed_m2_text
+            assert not (d_lock["message"]["meta"] or {}).get("edited")
+
+            # Can still unlock it again without error!
+            r_unlock = await client.put(
+                f"/xcn_every_prompt/messages/{m2['id']}",
+                json={"locked": False},
+            )
+            assert r_unlock.status == 200
+            assert (await r_unlock.json())["message"]["locked"] is False
+
+            # 3) Fresh retry/update after snapshot beats older snapshot overlay
+            _time.sleep(0.01)
+            r_trial = await client.post(
+                f"/xcn_every_prompt/sessions/{sid}/replay",
+                json={"seed": 555, "commit": False},
+            )
+            assert r_trial.status == 200
+            d_trial = await r_trial.json()
+            assert "seed=" in d_trial["assembled"]["prompt"]
+            assert d_trial["assembled"]["prompt"] != replayed_prompt_314
+            assert len(d_trial["replayed_messages"]) == 1
+            trial_text = d_trial["replayed_messages"][0]["text"]
+
+            # Assemble with matching trial seed returns trial_replayed_messages too
+            r_asm_trial = await client.post(
+                f"/xcn_every_prompt/sessions/{sid}/assemble",
+                json={"seed": 555},
+            )
+            assert r_asm_trial.status == 200
+            d_asm_trial = await r_asm_trial.json()
+            assert d_asm_trial["assembled"]["trial_cached"] is True
+            assert d_asm_trial["assembled"]["trial_replayed_messages"][0]["text"] == trial_text
+
+            # 4) lock_all with commit_messages commits displayed trial text cleanly while keeping edited=False
+            r_lock_all = await client.post(
+                f"/xcn_every_prompt/sessions/{sid}/lock_all",
+                json={
+                    "commit_messages": [
+                        {"id": m2["id"], "text": trial_text, "rendered_text": trial_text}
+                    ]
+                },
+            )
+            assert r_lock_all.status == 200
+            m2_after = db.get_message(m2["id"])
+            assert m2_after["locked"] is True
+            assert m2_after["text"] == trial_text
+            assert not (m2_after["meta"] or {}).get("edited")
+
+    asyncio.run(_run())
+    assert m1["id"] > 0

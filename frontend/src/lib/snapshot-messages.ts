@@ -1,13 +1,75 @@
 import type {
+  AssembledOutput,
   AttachmentMeta,
   ChatActor,
   ChatMessage,
   ChatMessageMeta,
   InputBinding,
+  ResolvedOutput,
   RunSnapshotItem,
   SnapshotEchoMedia,
   SnapshotReplayedMessage,
 } from "./api";
+
+export interface LiveTrialOverlay {
+  sessionId: string;
+  seed: number;
+  replayedMessages: SnapshotReplayedMessage[];
+  replayedSeqs: number[];
+  createdAt: number;
+}
+
+/**
+ * Picks the chronologically newest run snapshot (preferring any active `running` snapshot),
+ * regardless of `pinned` sort order returned by the backend list API.
+ */
+export function findLatestRunSnapshot(
+  items?: RunSnapshotItem[] | null
+): RunSnapshotItem | null {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  let best: RunSnapshotItem | null = null;
+  let bestRunning = -1;
+  let bestTs = -1;
+  let bestId = -1;
+  for (const snap of items) {
+    if (!snap || typeof snap !== "object") continue;
+    const isRunning = String(snap.status || "").toLowerCase() === "running" ? 1 : 0;
+    const ts = Math.max(Number(snap.started_at || 0), Number(snap.created_at || 0));
+    const id = Number(snap.id || 0);
+    if (
+      !best ||
+      isRunning > bestRunning ||
+      (isRunning === bestRunning && (ts > bestTs || (ts === bestTs && id > bestId)))
+    ) {
+      best = snap;
+      bestRunning = isRunning;
+      bestTs = ts;
+      bestId = id;
+    }
+  }
+  return best;
+}
+
+function getSnapshotFreshTimestamp(snapshot: RunSnapshotItem): number {
+  return Math.max(
+    Number(snapshot.finished_at || 0),
+    Number(snapshot.started_at || 0),
+    Number(snapshot.created_at || 0)
+  );
+}
+
+function isMessageEligibleForReplayOverlay(msg: ChatMessage): boolean {
+  if (msg.locked) return false;
+  const meta = msg.meta || {};
+  if (meta.edited) return false;
+  if (meta.replayable === false) return false;
+  const origin = String(msg.actor?.origin || "").toLowerCase();
+  const proto = String(msg.actor?.protocol || "").toUpperCase();
+  if (origin === "echo" || origin === "mcp" || proto === "ECHO" || proto === "MCP") {
+    return false;
+  }
+  return true;
+}
 
 function normalizeActor(raw: unknown, kind: "user" | "agent"): ChatActor {
   if (raw && typeof raw === "object") {
@@ -108,7 +170,7 @@ function normalizeSnapshotBaseMessage(
 function overlayReplayedStep(
   base: ChatMessage,
   rm: SnapshotReplayedMessage,
-  snapshot: RunSnapshotItem
+  seedHint?: number | null
 ): ChatMessage {
   const nextMeta: ChatMessageMeta = { ...(base.meta || {}) };
   if (rm.meta && typeof rm.meta === "object") {
@@ -122,8 +184,8 @@ function overlayReplayedStep(
     delete nextMeta.load_ms;
     delete nextMeta.gen_ms;
     delete nextMeta.cached_in_vram;
-    if (base.kind === "user" && Number.isFinite(Number(snapshot.seed))) {
-      nextMeta.params_summary = `随机种子 ${snapshot.seed}`;
+    if (base.kind === "user" && seedHint !== undefined && seedHint !== null && Number.isFinite(Number(seedHint))) {
+      nextMeta.params_summary = `随机种子 ${seedHint}`;
     }
   }
   nextMeta.snapshot_replayed = true;
@@ -156,6 +218,121 @@ function overlayReplayedStep(
         : base.attachments,
     meta: nextMeta,
   };
+}
+
+function buildEchoMessagesFromSnapshot(
+  snapshot: RunSnapshotItem,
+  existingMessages: ChatMessage[]
+): ChatMessage[] {
+  const echoMedia = Array.isArray(snapshot.echo_media) ? snapshot.echo_media : [];
+  if (echoMedia.length === 0) return [];
+
+  const existingEchoFiles = new Set<string>();
+  const snapPid = String(snapshot.prompt_id || "").trim();
+  for (const m of existingMessages) {
+    const isEcho =
+      m.actor?.origin === "echo" ||
+      String(m.actor?.protocol || "").toUpperCase() === "ECHO";
+    if (!isEcho) continue;
+    const msgPid = String(m.meta?.prompt_id || "").trim();
+    const msgSnapId = Number(m.meta?.snapshot_id || 0);
+    if (
+      snapPid &&
+      msgPid &&
+      msgPid !== snapPid &&
+      (!msgSnapId || msgSnapId !== Number(snapshot.id))
+    ) {
+      continue;
+    }
+    for (const att of m.attachments || []) {
+      const key = String(att.filename || att.url || "").trim();
+      if (key) existingEchoFiles.add(key);
+    }
+  }
+
+  type EchoGroup = {
+    roleName: string;
+    caption: string;
+    nodeId: string;
+    createdAt: number;
+    items: AttachmentMeta[];
+  };
+  const groups: EchoGroup[] = [];
+
+  echoMedia.forEach((rawItem: SnapshotEchoMedia, origIdx: number) => {
+    if (!rawItem || typeof rawItem !== "object") return;
+    const fileKey = String(rawItem.filename || rawItem.url || "").trim();
+    if (fileKey && existingEchoFiles.has(fileKey)) return;
+
+    const roleName = String(rawItem.role_name || "工作流回流").trim() || "工作流回流";
+    const caption = String(rawItem.caption || "").trim();
+    const nodeId = String(rawItem.node_id || "").trim();
+    const createdAt = Number(
+      rawItem.created_at || snapshot.finished_at || snapshot.created_at || 0
+    );
+    const att: AttachmentMeta = {
+      ...rawItem,
+      filename: String(rawItem.filename || rawItem.url || `echo_${origIdx}`),
+      name: String(rawItem.name || rawItem.filename || `echo_${origIdx + 1}`),
+      snapshot_echo_index: origIdx,
+    };
+
+    const prev = groups[groups.length - 1];
+    if (
+      prev &&
+      prev.roleName === roleName &&
+      prev.nodeId === nodeId &&
+      prev.caption === caption
+    ) {
+      prev.items.push(att);
+    } else {
+      groups.push({
+        roleName,
+        caption,
+        nodeId,
+        createdAt,
+        items: [att],
+      });
+    }
+  });
+
+  if (groups.length === 0) return [];
+  let nextSeq = existingMessages.reduce((acc, m) => Math.max(acc, Number(m.seq) || 0), 0);
+  const snapIdBase = Math.max(0, Number(snapshot.id) || 0);
+  return groups.map((grp, gIdx) => {
+    nextSeq += 1;
+    return {
+      id: 910_000_000 + snapIdBase * 100 + gIdx,
+      session_id: snapshot.session_id,
+      seq: nextSeq,
+      kind: "agent" as const,
+      actor: {
+        id: `echo:${grp.nodeId || gIdx}`,
+        name: grp.roleName,
+        origin: "echo",
+        protocol: "ECHO",
+      },
+      locked: true,
+      reply_to: null,
+      input_binding: null,
+      raw_text: grp.caption,
+      rendered_text: grp.caption,
+      text: grp.caption,
+      attachments: grp.items,
+      muted_from_ctx: true,
+      starred: false,
+      pinned_order: null,
+      meta: {
+        replayable: false,
+        source: "snapshot_echo",
+        snapshot_id: snapshot.id,
+        prompt_id: snapshot.prompt_id || "",
+        echo_role: grp.roleName,
+      },
+      created_at: grp.createdAt,
+      updated_at: grp.createdAt,
+    };
+  });
 }
 
 /**
@@ -219,7 +396,7 @@ export function buildSnapshotDisplayMessages(
     seenSeqs.add(seq);
     const rm = replayedBySeq.get(seq);
     if (rm) {
-      return overlayReplayedStep(msg, rm, snapshot);
+      return overlayReplayedStep(msg, rm, snapshot.seed);
     }
     if (replayedSeqSet.has(seq)) {
       return {
@@ -277,106 +454,197 @@ export function buildSnapshotDisplayMessages(
   mergedMessages.sort((a, b) => a.seq - b.seq);
 
   // Append snapshot echo outputs as authentic Echo agent chat bubbles
-  const echoMedia = Array.isArray(snapshot.echo_media) ? snapshot.echo_media : [];
-  if (echoMedia.length > 0) {
-    const existingEchoFiles = new Set<string>();
-    const snapPid = String(snapshot.prompt_id || "").trim();
-    for (const m of mergedMessages) {
-      const isEcho =
-        m.actor?.origin === "echo" ||
-        String(m.actor?.protocol || "").toUpperCase() === "ECHO";
-      if (!isEcho) continue;
-      const msgPid = String(m.meta?.prompt_id || "").trim();
-      if (snapPid && msgPid && msgPid !== snapPid) continue;
-      for (const att of m.attachments || []) {
-        const key = String(att.filename || att.url || "").trim();
-        if (key) existingEchoFiles.add(key);
-      }
-    }
-
-    type EchoGroup = {
-      roleName: string;
-      caption: string;
-      nodeId: string;
-      createdAt: number;
-      items: AttachmentMeta[];
-    };
-    const groups: EchoGroup[] = [];
-
-    echoMedia.forEach((rawItem: SnapshotEchoMedia, origIdx: number) => {
-      if (!rawItem || typeof rawItem !== "object") return;
-      const fileKey = String(rawItem.filename || rawItem.url || "").trim();
-      if (fileKey && existingEchoFiles.has(fileKey)) return;
-
-      const roleName = String(rawItem.role_name || "工作流回流").trim() || "工作流回流";
-      const caption = String(rawItem.caption || "").trim();
-      const nodeId = String(rawItem.node_id || "").trim();
-      const createdAt = Number(
-        rawItem.created_at || snapshot.finished_at || snapshot.created_at || 0
-      );
-      const att: AttachmentMeta = {
-        ...rawItem,
-        filename: String(rawItem.filename || rawItem.url || `echo_${origIdx}`),
-        name: String(rawItem.name || rawItem.filename || `echo_${origIdx + 1}`),
-        snapshot_echo_index: origIdx,
-      };
-
-      const prev = groups[groups.length - 1];
-      if (
-        prev &&
-        prev.roleName === roleName &&
-        prev.nodeId === nodeId &&
-        prev.caption === caption
-      ) {
-        prev.items.push(att);
-      } else {
-        groups.push({
-          roleName,
-          caption,
-          nodeId,
-          createdAt,
-          items: [att],
-        });
-      }
-    });
-
-    let nextSeq = mergedMessages.reduce((acc, m) => Math.max(acc, Number(m.seq) || 0), 0);
-    const snapIdBase = Math.max(0, Number(snapshot.id) || 0);
-    groups.forEach((grp, gIdx) => {
-      nextSeq += 1;
-      mergedMessages.push({
-        id: 910_000_000 + snapIdBase * 100 + gIdx,
-        session_id: snapshot.session_id,
-        seq: nextSeq,
-        kind: "agent",
-        actor: {
-          id: `echo:${grp.nodeId || gIdx}`,
-          name: grp.roleName,
-          origin: "echo",
-          protocol: "ECHO",
-        },
-        locked: true,
-        reply_to: null,
-        input_binding: null,
-        raw_text: grp.caption,
-        rendered_text: grp.caption,
-        text: grp.caption,
-        attachments: grp.items,
-        muted_from_ctx: true,
-        starred: false,
-        pinned_order: null,
-        meta: {
-          replayable: false,
-          source: "snapshot_echo",
-          snapshot_id: snapshot.id,
-          prompt_id: snapshot.prompt_id || "",
-          echo_role: grp.roleName,
-        },
-        created_at: grp.createdAt,
-        updated_at: grp.createdAt,
-      });
-    });
+  const echoMsgs = buildEchoMessagesFromSnapshot(snapshot, mergedMessages);
+  if (echoMsgs.length > 0) {
+    mergedMessages.push(...echoMsgs);
   }
 
   return mergedMessages;
+}
+
+/**
+ * Builds the editable live-session message stream reflecting the latest run snapshot
+ * (or an even newer local trial computation):
+ * 1. Always preserves every real live DB message (including new sends, edits, and deletions)
+ * 2. Overlays replayed outputs onto matching unlocked & unmodified bubbles
+ * 3. Appends the latest run snapshot's Echo outputs as authentic Echo chat bubbles at the bottom
+ */
+export function buildLiveSessionDisplayMessages(
+  liveMessages: ChatMessage[],
+  latestSnapshot: RunSnapshotItem | null,
+  trialOverlay?: LiveTrialOverlay | null
+): ChatMessage[] {
+  const activeTrial =
+    trialOverlay && Array.isArray(trialOverlay.replayedMessages) && trialOverlay.replayedMessages.length > 0
+      ? trialOverlay
+      : null;
+
+  const snapReplayedList =
+    !activeTrial &&
+    latestSnapshot &&
+    Array.isArray(latestSnapshot.replayed_messages) &&
+    latestSnapshot.replayed_messages.length > 0
+      ? latestSnapshot.replayed_messages
+      : [];
+
+  const replayedList = activeTrial ? activeTrial.replayedMessages : snapReplayedList;
+  const snapTs = latestSnapshot ? getSnapshotFreshTimestamp(latestSnapshot) : 0;
+
+  let resultMessages = liveMessages;
+  if (replayedList.length > 0 && liveMessages.length > 0) {
+    const rmById = new Map<number, SnapshotReplayedMessage>();
+    const rmBySeq = new Map<number, SnapshotReplayedMessage>();
+    for (const rm of replayedList) {
+      if (!rm || typeof rm !== "object") continue;
+      if (rm.id !== undefined && rm.id !== null && Number.isFinite(Number(rm.id))) {
+        rmById.set(Number(rm.id), rm);
+      }
+      if (rm.seq !== undefined && rm.seq !== null && Number.isFinite(Number(rm.seq))) {
+        rmBySeq.set(Number(rm.seq), rm);
+      }
+    }
+
+    resultMessages = liveMessages.map((msg) => {
+      if (!isMessageEligibleForReplayOverlay(msg)) return msg;
+      if (!activeTrial && snapTs > 0 && Number(msg.updated_at || 0) > snapTs + 0.001) {
+        return msg;
+      }
+      let rm = rmById.get(Number(msg.id));
+      if (!rm) {
+        const cand = rmBySeq.get(Number(msg.seq));
+        if (cand && (!cand.kind || cand.kind === msg.kind)) {
+          rm = cand;
+        }
+      }
+      if (!rm) return msg;
+      const overlaid = overlayReplayedStep(
+        msg,
+        rm,
+        activeTrial ? activeTrial.seed : latestSnapshot?.seed
+      );
+      return {
+        ...overlaid,
+        meta: {
+          ...(overlaid.meta || {}),
+          snapshot_replayed: true,
+          live_overlay_source: activeTrial ? "trial" : "snapshot",
+          ...(activeTrial ? {} : latestSnapshot ? { live_snapshot_id: latestSnapshot.id } : {}),
+        },
+      };
+    });
+  }
+
+  if (latestSnapshot) {
+    const echoMsgs = buildEchoMessagesFromSnapshot(latestSnapshot, resultMessages);
+    if (echoMsgs.length > 0) {
+      return [...resultMessages, ...echoMsgs];
+    }
+  }
+
+  return resultMessages;
+}
+
+/**
+ * Resolves live OutputPatchbay previews so a freshly arrived latest snapshot updates outputs
+ * immediately (0ms) even before the background `/assemble` round-trip finishes, while always
+ * letting an explicit Trial result or newer user edits win.
+ */
+export function resolveLiveOutputsWithSnapshot(
+  assembled: AssembledOutput | null | undefined,
+  latestSnapshot: RunSnapshotItem | null,
+  sessionUpdatedAt: number,
+  opts?: { trialActive?: boolean }
+): ResolvedOutput[] | undefined {
+  const baseOutputs = assembled?.outputs;
+  if (opts?.trialActive || assembled?.trial_cached) return baseOutputs;
+  if (
+    !latestSnapshot ||
+    !Array.isArray(latestSnapshot.outputs) ||
+    latestSnapshot.outputs.length === 0
+  ) {
+    return baseOutputs;
+  }
+  if (
+    latestSnapshot.status === "running" &&
+    latestSnapshot.cached_from_prev &&
+    (!Array.isArray(latestSnapshot.replayed_messages) ||
+      latestSnapshot.replayed_messages.length === 0)
+  ) {
+    return baseOutputs;
+  }
+  if (assembled?.latest_snapshot_id === latestSnapshot.id) {
+    return baseOutputs;
+  }
+  const snapTs = getSnapshotFreshTimestamp(latestSnapshot);
+  if (snapTs > 0 && Number(sessionUpdatedAt || 0) > snapTs + 0.001) {
+    return baseOutputs;
+  }
+
+  const snapRawList = latestSnapshot.outputs.filter(
+    (o): o is Record<string, unknown> => Boolean(o && typeof o === "object")
+  );
+  if (snapRawList.length === 0) return baseOutputs;
+
+  if (!baseOutputs || baseOutputs.length === 0) {
+    return snapRawList.map((o, idx) => {
+      const kind = String(o.kind || "string").toLowerCase();
+      if (kind === "image") {
+        const isMissing = Boolean(o.missing);
+        const name = String(o.name || `image_${idx + 1}`);
+        return {
+          id: String(o.id || `out_img_${idx}`),
+          name,
+          kind: "image" as const,
+          source: (String(o.source || "unbound") as "attachment" | "wired" | "unbound"),
+          filename: String(o.filename || ""),
+          image_name: String(o.image_name || ""),
+          url: String(o.url || ""),
+          exists: !isMissing,
+          missing: isMissing,
+          label: String(o.label || o.image_name || name),
+          width: typeof o.width === "number" ? o.width : null,
+          height: typeof o.height === "number" ? o.height : null,
+        };
+      }
+      const val = String(o.value || "");
+      const name = String(o.name || (idx === 0 ? "prompt" : `text_${idx + 1}`));
+      return {
+        id: String(o.id || `out_${idx}`),
+        name,
+        kind: "string" as const,
+        items: [],
+        value: val,
+        raw_value: String(o.raw_value ?? val),
+        char_count: val.length,
+        mode: String(o.mode || "snapshot"),
+        label: String(o.label || name),
+      };
+    });
+  }
+
+  const snapById = new Map<string, Record<string, unknown>>();
+  for (const so of snapRawList) {
+    const id = String(so.id || "").trim();
+    if (id) snapById.set(id, so);
+  }
+
+  return baseOutputs.map((bo, idx) => {
+    if (bo.kind !== "string") return bo;
+    const match =
+      snapById.get(bo.id) ||
+      (snapRawList[idx] && String(snapRawList[idx].kind || "string").toLowerCase() === "string"
+        ? snapRawList[idx]
+        : undefined);
+    if (!match || String(match.kind || "string").toLowerCase() !== "string") {
+      return bo;
+    }
+    const val = String(match.value ?? bo.value ?? "");
+    const rawVal = String(match.raw_value ?? val);
+    return {
+      ...bo,
+      value: val,
+      raw_value: rawVal,
+      char_count: val.length,
+    };
+  });
 }

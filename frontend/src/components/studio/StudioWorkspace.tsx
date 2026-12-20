@@ -77,6 +77,7 @@ import { HistoryTab } from "./HistoryTab";
 import { ProjectSidebar, type SessionSnapshotsBucket } from "./ProjectSidebar";
 import { RolesSettingsTab } from "./RolesSettingsTab";
 import type { NodeBinding } from "./StudioDialog";
+import { findLatestRunSnapshot } from "@/lib/snapshot-messages";
 
 const COMFY_CLIENT_ID =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -251,12 +252,15 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     Record<string, SessionSnapshotsBucket>
   >({});
   const inFlightSnapshotsRef = React.useRef<Set<string>>(new Set());
+  const snapshotLoadSeqRef = React.useRef<Record<string, number>>({});
   const [snapshotActionBusy, setSnapshotActionBusy] = React.useState(false);
 
   const loadSessionSnapshots = React.useCallback(async (sid: string, force = false) => {
     const clean = String(sid || "").trim();
     if (!clean) return;
     if (!force && inFlightSnapshotsRef.current.has(clean)) return;
+    const reqSeq = (snapshotLoadSeqRef.current[clean] || 0) + 1;
+    snapshotLoadSeqRef.current[clean] = reqSeq;
     inFlightSnapshotsRef.current.add(clean);
     setSnapshotsBySession((prev) => {
       const existing = prev[clean];
@@ -273,6 +277,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     });
     try {
       const res = await xcnApi.listSessionRunSnapshots(clean, 40);
+      if (snapshotLoadSeqRef.current[clean] !== reqSeq) return;
       setSnapshotsBySession((prev) => ({
         ...prev,
         [clean]: {
@@ -282,6 +287,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         },
       }));
     } catch {
+      if (snapshotLoadSeqRef.current[clean] !== reqSeq) return;
       setSnapshotsBySession((prev) => ({
         ...prev,
         [clean]: {
@@ -291,7 +297,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         },
       }));
     } finally {
-      inFlightSnapshotsRef.current.delete(clean);
+      if (snapshotLoadSeqRef.current[clean] === reqSeq) {
+        inFlightSnapshotsRef.current.delete(clean);
+      }
     }
   }, []);
 
@@ -344,6 +352,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     if (!bucket) return null;
     return bucket.items.find((s) => s.id === viewingSnapshotId) || null;
   }, [activeSessionId, viewingSnapshotId, snapshotsBySession]);
+
+  const latestSessionSnapshot = React.useMemo<RunSnapshotItem | null>(() => {
+    if (!activeSessionId) return null;
+    const bucket = snapshotsBySession[activeSessionId];
+    if (!bucket) return null;
+    return findLatestRunSnapshot(bucket.items);
+  }, [activeSessionId, snapshotsBySession]);
 
   const shellLayout = useDefaultLayout({
     id: "xcn-workspace-shell-v1",
@@ -774,14 +789,20 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     void refreshProjectsAndSessions();
   }, [isOpen, openSeq, refreshMeta, refreshComfyRuntime, refreshProjectsAndSessions]);
 
-  const lastRealtimeEventRef = React.useRef<{ key: string; ts: number }>({ key: "", ts: 0 });
+  const realtimeEventTimestampsRef = React.useRef<Map<string, number>>(new Map());
   const isDuplicateRealtimeEvent = React.useCallback((key: string, windowMs = 200) => {
     const now = Date.now();
-    const prev = lastRealtimeEventRef.current;
-    if (prev.key === key && now - prev.ts < windowMs) {
+    const map = realtimeEventTimestampsRef.current;
+    const prevTs = map.get(key) ?? 0;
+    if (prevTs > 0 && now - prevTs < windowMs) {
       return true;
     }
-    lastRealtimeEventRef.current = { key, ts: now };
+    map.set(key, now);
+    if (map.size > 64) {
+      for (const [k, ts] of map.entries()) {
+        if (now - ts > 5000) map.delete(k);
+      }
+    }
     return false;
   }, []);
 
@@ -1153,6 +1174,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
         const runSeed = seedRef.current;
         const snapshotFix = runOpts?.snapshotFix ?? null;
+        if (!snapshotFix && viewingSnapshotId !== null) {
+          // Top-right "运行" always executes the live session; return to live view so user sees the replay & output directly.
+          setViewingSnapshotId(null);
+          setViewingSnapshotUnlockSeed(false);
+        }
         const res = await submitComfyPrompt(targetPrompt, {
           clientId: COMFY_CLIENT_ID,
           sessionId: activeSessionIdRef.current || "default",
@@ -1192,6 +1218,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
       comfySubmitting,
       bindSession,
       handleSeedChange,
+      viewingSnapshotId,
       switchTab,
       scheduleComfyRefresh,
     ]
@@ -1712,6 +1739,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 selectedSessionId={activeSessionId}
                 activeProject={activeProject}
                 selectedSnapshot={selectedSnapshotObject}
+                latestSnapshot={latestSessionSnapshot}
                 snapshotUnlockSeed={viewingSnapshotUnlockSeed}
                 snapshotActionBusy={snapshotActionBusy}
                 canRunSelectedSnapshot={canRunCurrentWorkflow}
@@ -1763,6 +1791,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 onPinSelectedSnapshotEcho={
                   selectedSnapshotObject
                     ? (mediaIdx) => handlePinSnapshotEcho(selectedSnapshotObject, mediaIdx)
+                    : undefined
+                }
+                onPinLatestSnapshotEcho={
+                  latestSessionSnapshot
+                    ? (mediaIdx) => handlePinSnapshotEcho(latestSessionSnapshot, mediaIdx)
                     : undefined
                 }
                 onActiveSessionChange={handleActiveSessionChange}

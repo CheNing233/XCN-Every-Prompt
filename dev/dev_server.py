@@ -1340,6 +1340,15 @@ def run_worker(args: argparse.Namespace) -> None:
                 {"status": {"exec_info": {"queue_remaining": len(queue_running_rows) + len(queue_pending_rows)}}},
             )
             await broadcast_comfy("execution_start", {"prompt_id": prompt_id})
+            from xcn_every_prompt.run_lifecycle import get_run_lifecycle_manager
+
+            run_lc = get_run_lifecycle_manager()
+            await asyncio.to_thread(
+                run_lc.on_execution_start,
+                prompt_id,
+                prompt_graph=graph,
+                pipeline=pipeline,
+            )
             node_outputs: Dict[str, Any] = {}
             ui_outputs: Dict[str, Any] = {}
             exec_err_msg = ""
@@ -1484,10 +1493,11 @@ def run_worker(args: argparse.Namespace) -> None:
                         echo_imgs = _resolve_wired_value(inps.get("images"))
                         echo_vid = _resolve_wired_value(inps.get("video"))
                         echo_cap = _resolve_wired_value(inps.get("caption"))
+                        echo_sid_val = _resolve_wired_value(inps.get("session_id"))
                         from xcn_every_prompt.echo import record_echo_message, resolve_echo_session_id
 
                         target_sid = resolve_echo_session_id(
-                            str(inps.get("session_id", "auto")),
+                            "" if echo_sid_val is None else str(echo_sid_val),
                             prompt_graph=graph,
                             extra_pnginfo=extra_pnginfo,
                             db=db,
@@ -1499,10 +1509,15 @@ def run_worker(args: argparse.Namespace) -> None:
                             images=echo_imgs,
                             video=echo_vid,
                             caption="" if echo_cap is None else str(echo_cap),
-                            filename_prefix=str(inps.get("filename_prefix", "XCN_Echo")),
+                            output_path=str(inps.get("path", "")),
+                            filename=str(inps.get("filename") or inps.get("filename_prefix") or "XCN_Echo"),
                             save_to_output=bool(inps.get("save_to_output", True)),
+                            save_metadata_to_output=bool(inps.get("save_metadata_to_output", True)),
+                            prompt_graph=graph,
+                            extra_pnginfo=extra_pnginfo,
                             node_id=str(nid),
                             prompt_id=prompt_id,
+                            target_mode="snapshot",
                             pipeline=pipeline,
                             comfy_output_dir=dev_outputs_dir,
                             emit_event=True,
@@ -1510,7 +1525,8 @@ def run_worker(args: argparse.Namespace) -> None:
                         out_payload: Dict[str, Any] = {
                             "xcn_echo": [{
                                 "session_id": echo_res["session_id"],
-                                "message_id": echo_res["message"]["id"],
+                                "snapshot_id": echo_res["snapshot"]["id"] if echo_res.get("snapshot") else None,
+                                "message_id": echo_res["message"]["id"] if echo_res.get("message") else None,
                                 "actor": echo_res["actor"],
                                 "count": len(echo_res["attachments"]),
                             }]
@@ -1532,10 +1548,23 @@ def run_worker(args: argparse.Namespace) -> None:
                         "messages": [["execution_success", {"prompt_id": prompt_id, "timestamp": ts_ms}]],
                     },
                 }
+                await asyncio.to_thread(
+                    run_lc.on_execution_end,
+                    prompt_id,
+                    status="completed",
+                    pipeline=pipeline,
+                )
                 await broadcast_comfy("executing", {"node": None, "prompt_id": prompt_id})
                 await broadcast_comfy("execution_success", {"prompt_id": prompt_id})
             except Exception as exc:
                 exec_err_msg = str(exc)
+                await asyncio.to_thread(
+                    run_lc.on_execution_end,
+                    prompt_id,
+                    status="interrupted" if isinstance(exc, InterruptedError) else "error",
+                    error_message=exec_err_msg,
+                    pipeline=pipeline,
+                )
                 ts_ms = int(time.time() * 1000)
                 err_payload: Dict[str, Any] = {
                     "prompt_id": prompt_id,

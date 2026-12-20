@@ -596,6 +596,8 @@ export interface ChatMessageMeta {
   stream_stage?: string;
   stream_id?: string;
   snapshot_replayed?: boolean;
+  live_snapshot_id?: number;
+  live_overlay_source?: "snapshot" | "trial";
   [key: string]: unknown;
 }
 
@@ -666,6 +668,10 @@ export interface AssembledOutput {
   negative_prompt: string;
   trial_cached?: boolean;
   trial_seed?: number;
+  trial_replayed_messages?: SnapshotReplayedMessage[];
+  trial_replayed_seqs?: number[];
+  latest_snapshot_id?: number;
+  latest_snapshot_seed?: number;
   [key: string]: unknown;
 }
 
@@ -1627,7 +1633,17 @@ export const xcnApi = {
         }),
       }
     ),
-  lockAllMessages: (sessionId: string) =>
+  lockAllMessages: (
+    sessionId: string,
+    payload?: {
+      commit_messages?: Array<{
+        id: number;
+        text?: string;
+        rendered_text?: string;
+        meta?: Record<string, unknown>;
+      }>;
+    }
+  ) =>
     request<{
       ok: boolean;
       session?: ChatSession;
@@ -1636,7 +1652,7 @@ export const xcnApi = {
       assembled: AssembledOutput;
     }>(`/sessions/${encodeURIComponent(sessionId)}/lock_all`, {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(payload || {}),
     }),
   sendMessages: (sessionId: string, payload: SendMessagesPayload) =>
     request<SendMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
@@ -1658,6 +1674,7 @@ export const xcnApi = {
     patch: {
       text?: string;
       raw_text?: string;
+      rendered_text?: string;
       locked?: boolean;
       muted_from_ctx?: boolean;
       starred?: boolean;
@@ -1666,6 +1683,8 @@ export const xcnApi = {
       input_binding?: InputBinding | null;
       fallback_policy?: "fail_fast" | "fallback_to_cache";
       max_retries?: number;
+      meta?: Record<string, unknown>;
+      mark_edited?: boolean;
       composer_state?: Record<string, unknown> | string;
     }
   ) =>
@@ -2086,6 +2105,7 @@ export const xcnApi = {
       raw_prompt: string;
       replayed_seqs: number[];
       fallback_seqs: number[];
+      replayed_messages?: SnapshotReplayedMessage[];
       trial_cached?: boolean;
       trial_seed?: number;
       trial_revision?: string;

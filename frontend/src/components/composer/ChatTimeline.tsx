@@ -921,23 +921,44 @@ const UserMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
               </Badge>
             ) : null
           ) : (
-            showRenderLock && (
-              <StepLockButton
-                msg={msg}
-                variant="render"
-                busy={isBusy}
-                dependencySeqs={depSeqs}
-                referencedByExcerpt={ctx.referencedMessageIds.has(msg.id)}
-                onToggle={async (nextLocked) => {
-                  ctx.setBusyMessageId(msg.id);
-                  try {
-                    await ctx.onUpdateMessage(msg.id, { locked: nextLocked });
-                  } finally {
-                    ctx.setBusyMessageId(null);
+            <>
+              {showRenderLock && (
+                <StepLockButton
+                  msg={msg}
+                  variant="render"
+                  busy={isBusy}
+                  dependencySeqs={depSeqs}
+                  referencedByExcerpt={ctx.referencedMessageIds.has(msg.id)}
+                  onToggle={async (nextLocked) => {
+                    ctx.setBusyMessageId(msg.id);
+                    try {
+                      await ctx.onUpdateMessage(msg.id, { locked: nextLocked });
+                    } finally {
+                      ctx.setBusyMessageId(null);
+                    }
+                  }}
+                />
+              )}
+              {meta.snapshot_replayed && meta.live_overlay_source && (
+                <Badge
+                  variant="secondary"
+                  className="border border-primary/35 bg-primary/12 px-1.5 py-0 text-[10px] font-medium text-primary tabular-nums"
+                  title={
+                    meta.live_overlay_source === "trial"
+                      ? "当前展示本次试算结果"
+                      : meta.live_snapshot_id
+                      ? `当前展示最新快照 #${meta.live_snapshot_id} 的重放结果`
+                      : "当前展示最新运行的重放结果"
                   }
-                }}
-              />
-            )
+                >
+                  {meta.live_overlay_source === "trial"
+                    ? "试算结果"
+                    : meta.live_snapshot_id
+                    ? `快照 #${meta.live_snapshot_id}`
+                    : "最新重放"}
+                </Badge>
+              )}
+            </>
           )}
 
           {meta.params_summary ? <span className="tabular-nums">{String(meta.params_summary)}</span> : null}
@@ -1084,6 +1105,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
     : msg.pinned_order !== null && msg.pinned_order !== undefined;
 
   const isEcho = isEchoMessage(msg);
+  const isSnapshotEcho = isEcho && meta.source === "snapshot_echo";
   const hasText = Boolean(String(msg.text || "").trim());
   const actorDot = resolveActorDotClass(msg);
   const speaker = formatSpeakerParts(msg);
@@ -1216,7 +1238,7 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
             : isPinned
             ? "border-input"
             : "border-border",
-          msg.muted_from_ctx && "opacity-65"
+          msg.muted_from_ctx && !isEcho && "opacity-65"
         )}
       >
         {/* Header: Speaker + Telemetry + Lock + Step Config */}
@@ -1283,8 +1305,51 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
                   </Button>
                 )}
               </div>
+            ) : isSnapshotEcho ? (
+              <div className="flex flex-wrap items-center gap-1">
+                {typeof meta.snapshot_id === "number" && (
+                  <Badge
+                    variant="secondary"
+                    className="border border-primary/30 bg-primary/10 px-1.5 py-0 text-[10px] font-medium text-primary tabular-nums"
+                    title={`来自最新运行快照 #${meta.snapshot_id} 的回流结果（点击图片下方保存按钮可保留到会话中）`}
+                  >
+                    快照 #{meta.snapshot_id}
+                  </Badge>
+                )}
+                {hasText && !isError && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={handleCopy}
+                    title="复制内容"
+                    aria-label="复制内容"
+                    className="h-5.5 w-5.5 p-0 text-muted-foreground hover:text-foreground"
+                  >
+                    <Copy className="h-3 w-3" />
+                  </Button>
+                )}
+              </div>
             ) : !isEcho ? (
           <div className="flex flex-wrap items-center gap-1">
+            {meta.snapshot_replayed && meta.live_overlay_source && !isFallback && (
+              <Badge
+                variant="secondary"
+                className="border border-primary/35 bg-primary/12 px-1.5 py-0 text-[10px] font-medium text-primary tabular-nums"
+                title={
+                  meta.live_overlay_source === "trial"
+                    ? "当前展示本次试算结果"
+                    : meta.live_snapshot_id
+                    ? `当前展示最新快照 #${meta.live_snapshot_id} 的重放结果`
+                    : "当前展示最新运行的重放结果"
+                }
+              >
+                {meta.live_overlay_source === "trial"
+                  ? "试算结果"
+                  : meta.live_snapshot_id
+                  ? `快照 #${meta.live_snapshot_id}`
+                  : "最新重放"}
+              </Badge>
+            )}
             <StepLockButton
               msg={msg}
               busy={isBusy}
@@ -1811,8 +1876,8 @@ const AgentMessageCard: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
           </div>
         )}
 
-        {/* Action Bar (for normal non-error, non-streaming agent bubbles in live mode) */}
-        {!ctx.readOnly && !isError && !isStreaming && (
+        {/* Action Bar (for normal non-error, non-streaming DB agent bubbles in live mode) */}
+        {!ctx.readOnly && !isSnapshotEcho && !isError && !isStreaming && (
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
             <div className="flex flex-wrap items-center gap-1">
               {(!isEcho || hasText) && (
