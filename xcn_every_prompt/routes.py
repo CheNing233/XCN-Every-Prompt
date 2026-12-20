@@ -22,6 +22,7 @@ from .database import (
     get_database,
     is_temp_project_id,
     is_temp_session_id,
+    sanitize_json_value,
 )
 from .echo import _get_comfy_dirs, record_echo_message
 from .image_meta import (
@@ -76,6 +77,14 @@ from .workflows_fs import (
 from .run_lifecycle import get_run_lifecycle_manager
 
 logger = logging.getLogger("xcn_every_prompt.routes")
+
+
+def _strict_json_dumps(data: Any) -> str:
+    """Serialize strict RFC 8259 JSON so NaN/Infinity never break browser `res.json()`."""
+    try:
+        return json.dumps(data, allow_nan=False)
+    except ValueError:
+        return json.dumps(sanitize_json_value(data), allow_nan=False)
 
 _ROUTES_REGISTERED = False
 _realtime_broadcaster: Optional[Callable[..., None]] = None
@@ -524,6 +533,24 @@ def _rerun_single_message(
                     meta["load_ms"] = int(out_res_meta["load_ms"])
                 if out_res_meta.get("gen_ms") is not None:
                     meta["gen_ms"] = int(out_res_meta["gen_ms"])
+                for timing_key in ("first_token_ms", "free_vram_ms", "image_prepare_ms"):
+                    if out_res_meta.get(timing_key) is not None:
+                        meta[timing_key] = int(out_res_meta[timing_key])
+                    else:
+                        meta.pop(timing_key, None)
+                        clear_keys.append(timing_key)
+                if out_res_meta.get("load_mode"):
+                    meta["load_mode"] = str(out_res_meta["load_mode"])
+                if out_res_meta.get("device"):
+                    meta["device"] = str(out_res_meta["device"])
+                else:
+                    meta.pop("device", None)
+                    clear_keys.append("device")
+                if "vram_released" in out_res_meta:
+                    meta["vram_released"] = bool(out_res_meta["vram_released"])
+                else:
+                    meta.pop("vram_released", None)
+                    clear_keys.append("vram_released")
                 if out_res_meta.get("cached_in_vram"):
                     meta["cached_in_vram"] = True
                 else:
@@ -657,11 +684,24 @@ def register_routes(
     injected_workflows_dir: Optional[Path] = Path(extra_comfy_workflows_dir) if extra_comfy_workflows_dir else None
 
     try:
-        from aiohttp import web  # type: ignore
+        from aiohttp import web as _aiohttp_web  # type: ignore
         from server import PromptServer  # type: ignore
     except Exception as e:
         logger.debug("PromptServer/aiohttp unavailable (running outside ComfyUI): %s", e)
         return False
+
+    class _SafeWeb:
+        FileResponse = _aiohttp_web.FileResponse
+        Request = _aiohttp_web.Request
+        Response = _aiohttp_web.Response
+        StreamResponse = _aiohttp_web.StreamResponse
+
+        @staticmethod
+        def json_response(data: Any = None, **kwargs: Any) -> Any:
+            kwargs.setdefault("dumps", _strict_json_dumps)
+            return _aiohttp_web.json_response(data, **kwargs)
+
+    web = _SafeWeb
 
     server_inst = getattr(PromptServer, "instance", None)
     if server_inst is None or not hasattr(server_inst, "routes"):
@@ -1571,9 +1611,10 @@ def register_routes(
             return denied
         cfg_mgr = get_config_manager()
         cfg = cfg_mgr.get()
+        models = await asyncio.to_thread(cfg_mgr.discover_llm_models)
         return web.json_response({
             "ok": True,
-            "models": cfg_mgr.discover_llm_models(),
+            "models": models,
             "profiles": _redact_profiles_for_response(cfg["llm"]["profiles"], is_loopback=_is_local_host_client(request)),
             "default_profile": cfg["llm"]["default_profile"],
         })
@@ -1584,9 +1625,10 @@ def register_routes(
         if denied is not None:
             return denied
         cfg_mgr = get_config_manager()
+        models = await asyncio.to_thread(cfg_mgr.discover_tagger_models)
         return web.json_response({
             "ok": True,
-            "models": cfg_mgr.discover_tagger_models(),
+            "models": models,
             "settings": cfg_mgr.get()["tagger"],
         })
 

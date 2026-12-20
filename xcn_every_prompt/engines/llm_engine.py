@@ -41,6 +41,90 @@ from ..prompt_ops import ThinkingStreamParser, strip_thinking_tags
 logger = logging.getLogger("xcn_every_prompt.llm")
 
 _PREFETCH_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB sequential read buffer (zero per-chunk heap churn)
+_CLI_CAPS_LOCK = threading.Lock()
+_CLI_CAPS_CACHE: Dict[Tuple[str, int, int], Dict[str, bool]] = {}
+
+
+def _probe_cli_capabilities(
+    binary_path: str,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, bool]:
+    """Detect supported `llama-server` CLI flags once per binary version (cached by path + mtime + size)."""
+    fallback = {
+        "load_mode": False,
+        "no_mmap": True,
+        "no_warmup": False,
+        "fit": False,
+        "cache_ram": False,
+    }
+    if not binary_path:
+        return fallback
+    try:
+        resolved = Path(binary_path).resolve()
+        st = resolved.stat()
+        cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return fallback
+
+    with _CLI_CAPS_LOCK:
+        cached = _CLI_CAPS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+    proc: Optional[subprocess.Popen] = None
+    try:
+        exe_prefix, cwd, env = _exe_launch_spec(binary_path)
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "cwd": cwd,
+            "env": env,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen([*exe_prefix, "--help"], **popen_kwargs)
+        deadline = time.monotonic() + 2.0
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                proc.wait(timeout=2)
+                return dict(fallback)
+            if cancel_event is None and _is_comfy_interrupted():
+                proc.kill()
+                proc.wait(timeout=2)
+                _raise_comfy_interrupted()
+            if time.monotonic() >= deadline:
+                proc.kill()
+                proc.wait(timeout=2)
+                return dict(fallback)
+            time.sleep(0.05)
+        raw_out = proc.stdout.read() if proc.stdout is not None else b""
+        help_text = raw_out.decode("utf-8", errors="replace")
+        caps = {
+            "load_mode": "--load-mode" in help_text,
+            "no_mmap": "--no-mmap" in help_text,
+            "no_warmup": "--no-warmup" in help_text,
+            "fit": "--fit" in help_text,
+            "cache_ram": "--cache-ram" in help_text,
+        }
+        if not any(caps.values()) and not help_text.strip():
+            caps = dict(fallback)
+    except InterruptedError:
+        raise
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        caps = dict(fallback)
+
+    with _CLI_CAPS_LOCK:
+        _CLI_CAPS_CACHE[cache_key] = dict(caps)
+    return caps
 
 
 def _is_comfy_interrupted() -> bool:
@@ -116,6 +200,8 @@ def _exe_launch_spec(binary_path: str) -> Tuple[List[str], str, Dict[str, str]]:
     if existing_path:
         path_parts.append(existing_path)
     env["PATH"] = os.pathsep.join(path_parts)
+    # Avoid eager CUDA fatbin module loading across unused kernels at startup.
+    env.setdefault("CUDA_MODULE_LOADING", "LAZY")
     if os.name != "nt":
         ld_parts = list(path_parts[:-1] if existing_path else path_parts)
         if env.get("LD_LIBRARY_PATH"):
@@ -178,6 +264,7 @@ class _ManagedLlamaServer:
         self._loaded_mmproj: str = ""
         self._loaded_model_name: str = ""
         self._loaded_device: str = ""
+        self._loaded_load_mode: str = ""
         self._log_tail: deque[str] = deque(maxlen=80)
         self._log_thread: Optional[threading.Thread] = None
 
@@ -221,7 +308,14 @@ class _ManagedLlamaServer:
         if n_threads <= 0:
             n_threads = _default_thread_count()
         flash_attn = bool(payload.get("flash_attn", True))
-        use_mmap = bool(payload.get("use_mmap", True))
+        raw_lm = str(payload.get("load_mode") or "").strip().lower()
+        if raw_lm in ("auto", "dio", "none", "mmap"):
+            load_mode = raw_lm
+        else:
+            load_mode = "mmap" if bool(payload.get("use_mmap", True)) else "none"
+        warmup = bool(payload.get("warmup", False))
+        raw_cache_ram = payload.get("cache_ram_mb")
+        cache_ram_mb = max(0, int(raw_cache_ram)) if raw_cache_ram is not None else None
         return (
             str(Path(binary_path).resolve()),
             str(payload["model_path"]),
@@ -230,7 +324,9 @@ class _ManagedLlamaServer:
             n_batch,
             n_threads,
             flash_attn,
-            use_mmap,
+            load_mode,
+            warmup,
+            cache_ram_mb,
         )
 
     @staticmethod
@@ -276,18 +372,18 @@ class _ManagedLlamaServer:
         base_key = self._base_key_from_payload(binary_path, payload)
         if self.is_alive() and self._base_key == base_key:
             if not need_vision or (self._loaded_vision and self._loaded_mmproj == mmproj_path):
-                status, _ = self._probe_health(self._port, timeout=1.5)
-                if status == 200:
-                    return True, 0, self._loaded_vision
+                for _attempt in range(2):
+                    status, _ = self._probe_health(self._port, timeout=1.5)
+                    if status == 200:
+                        return True, 0, self._loaded_vision
+                    if not self.is_alive():
+                        break
+                    time.sleep(0.05)
 
         self._shutdown_locked()
         self._check_abort(cancel_event)
 
-        if on_event is not None:
-            on_event({"type": "stage", "stage": "starting_worker"})
-            on_event({"type": "stage", "stage": "loading_vram", "model": Path(model_path).name})
-
-        _, _, n_ctx, n_gpu_layers, n_batch, n_threads, flash_attn, use_mmap = base_key
+        _, _, n_ctx, n_gpu_layers, n_batch, n_threads, flash_attn, load_mode, warmup, cache_ram_mb = base_key
         n_threads_batch = min(max(n_threads, os.cpu_count() or n_threads), 16)
         ngl_arg = "999" if n_gpu_layers < 0 else str(n_gpu_layers)
         port = _pick_free_loopback_port()
@@ -313,6 +409,7 @@ class _ManagedLlamaServer:
             pin_device = manifest_device_ids[0]
             target_device_label = manifest_devices[0] if manifest_devices else pin_device
 
+        caps = _probe_cli_capabilities(binary_path, cancel_event=cancel_event)
         exe_prefix, cwd, env = _exe_launch_spec(binary_path)
         cmd = [
             *exe_prefix,
@@ -332,8 +429,17 @@ class _ManagedLlamaServer:
             cmd.extend(["--device", pin_device])
         if need_vision and mmproj_path:
             cmd.extend(["--mmproj", mmproj_path])
-        if not use_mmap:
+        if caps.get("load_mode"):
+            if load_mode in ("dio", "none", "mmap"):
+                cmd.extend(["--load-mode", load_mode])
+        elif load_mode in ("none", "dio") and caps.get("no_mmap"):
             cmd.append("--no-mmap")
+        if caps.get("no_warmup") and not warmup:
+            cmd.append("--no-warmup")
+        if caps.get("fit"):
+            cmd.extend(["--fit", "off"])
+        if caps.get("cache_ram") and cache_ram_mb is not None:
+            cmd.extend(["--cache-ram", str(cache_ram_mb)])
 
         popen_kwargs: Dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -345,11 +451,15 @@ class _ManagedLlamaServer:
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+        if on_event is not None:
+            on_event({"type": "stage", "stage": "starting_worker"})
         self._log_tail = deque(maxlen=80)
         t0 = time.perf_counter()
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._proc = proc
         self._port = port
+        if on_event is not None:
+            on_event({"type": "stage", "stage": "loading_vram", "model": Path(model_path).name, "load_mode": load_mode})
         self._log_thread = threading.Thread(
             target=self._drain_logs,
             args=(proc, self._log_tail),
@@ -379,6 +489,7 @@ class _ManagedLlamaServer:
                 self._loaded_mmproj = mmproj_path if need_vision else ""
                 self._loaded_model_name = Path(model_path).name
                 self._loaded_device = target_device_label
+                self._loaded_load_mode = load_mode
                 load_ms = round((time.perf_counter() - t0) * 1000)
                 return False, load_ms, need_vision
             if status is not None and status != 503:
@@ -415,6 +526,7 @@ class _ManagedLlamaServer:
                 "used_vision": vision_ready,
                 "model": self._loaded_model_name,
                 "device": self._loaded_device,
+                "load_mode": self._loaded_load_mode,
             }
         except _WorkerCancelled:
             self._shutdown_locked(force=True)
@@ -456,9 +568,7 @@ class _ManagedLlamaServer:
 
             image_paths = [str(p) for p in (payload.get("image_paths") or []) if p]
             use_vision = bool(image_paths and vision_ready)
-            if on_event is not None:
-                on_event({"type": "stage", "stage": "prefill", "load_ms": load_ms, "cached_in_vram": was_cached})
-
+            t_prep = time.perf_counter()
             messages = _build_openai_messages(
                 str(payload.get("system_prompt") or ""),
                 str(payload.get("user_text") or ""),
@@ -480,6 +590,9 @@ class _ManagedLlamaServer:
                 body["seed"] = int(seed) & 0x7FFFFFFF
 
             req_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            image_prepare_ms = round((time.perf_counter() - t_prep) * 1000) if use_vision else 0
+            if on_event is not None:
+                on_event({"type": "stage", "stage": "prefill", "load_ms": load_ms, "cached_in_vram": was_cached})
             port = self._port
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
             ev_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -533,6 +646,7 @@ class _ManagedLlamaServer:
             saw_sse = False
             saw_done = False
             finish_reason: Optional[str] = None
+            first_token_ms: Optional[int] = None
 
             while True:
                 self._check_abort(cancel_event)
@@ -577,9 +691,12 @@ class _ManagedLlamaServer:
                         "used_vision": use_vision,
                         "model": data.get("model") or resolved_model,
                         "device": self._loaded_device,
+                        "load_mode": self._loaded_load_mode,
                         "usage": data.get("usage") or {},
                         "load_ms": load_ms,
                         "gen_ms": round((time.perf_counter() - t_gen) * 1000),
+                        "first_token_ms": round((time.perf_counter() - t_gen) * 1000),
+                        "image_prepare_ms": image_prepare_ms,
                         "cached_in_vram": was_cached,
                         "cancelled": False,
                     }
@@ -620,6 +737,8 @@ class _ManagedLlamaServer:
                     c_delta = str(delta.get("content") or "")
                     r_delta = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
                     if c_delta or r_delta:
+                        if first_token_ms is None:
+                            first_token_ms = round((time.perf_counter() - t_gen) * 1000)
                         stage, budget = "generating", idle_budget
                         deadline = time.monotonic() + idle_budget
                         if r_delta:
@@ -650,9 +769,12 @@ class _ManagedLlamaServer:
                     "used_vision": use_vision,
                     "model": data.get("model") or resolved_model,
                     "device": self._loaded_device,
+                    "load_mode": self._loaded_load_mode,
                     "usage": data.get("usage") or usage,
                     "load_ms": load_ms,
                     "gen_ms": round((time.perf_counter() - t_gen) * 1000),
+                    "first_token_ms": round((time.perf_counter() - t_gen) * 1000),
+                    "image_prepare_ms": image_prepare_ms,
                     "cached_in_vram": was_cached,
                     "cancelled": False,
                 }
@@ -667,9 +789,12 @@ class _ManagedLlamaServer:
                 "used_vision": use_vision,
                 "model": resolved_model,
                 "device": self._loaded_device,
+                "load_mode": self._loaded_load_mode,
                 "usage": usage,
                 "load_ms": load_ms,
                 "gen_ms": round((time.perf_counter() - t_gen) * 1000),
+                "first_token_ms": first_token_ms if first_token_ms is not None else round((time.perf_counter() - t_gen) * 1000),
+                "image_prepare_ms": image_prepare_ms,
                 "cached_in_vram": was_cached,
                 "cancelled": False,
             }
@@ -699,6 +824,7 @@ class _ManagedLlamaServer:
         self._loaded_mmproj = ""
         self._loaded_model_name = ""
         self._loaded_device = ""
+        self._loaded_load_mode = ""
         if proc is None:
             return
         try:
@@ -955,31 +1081,97 @@ class LLMEngine:
             "size_mb": total_mb,
         }
 
+    def _resolve_effective_load_mode(
+        self,
+        profile: Dict[str, Any],
+        info: Dict[str, Any],
+        *,
+        binary_path: str = "",
+        use_vision: bool = False,
+        on_stream: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> str:
+        """Resolve optimal `llama-server` load mode (`dio` / `none` / `mmap`) for current OS & RAM.
+
+        On Windows + GPU offload, `mmap` causes severe 4 KB demand-paging stalls and leaves
+        `token_embd` in `CPU_Mapped` (causing ~10 s first-token latency under RAM pressure),
+        whereas `--load-mode dio` (tight RAM) and `--load-mode none` (abundant RAM) stream via
+        4x pinned-memory async CUDA DMA at 3–4x the speed without Python pre-reading overhead.
+        """
+        vcfg = self.config_manager.get().get("vram", {})
+        allow_ram_warm = (
+            bool(profile["preload_to_ram"])
+            if profile.get("preload_to_ram") is not None
+            else bool(vcfg.get("preload_to_ram", False))
+        )
+        raw_mmap = profile.get("use_mmap", "auto")
+        mmproj = (info.get("mmproj_path") or "") if use_vision else ""
+        caps = _probe_cli_capabilities(binary_path, cancel_event=cancel_event) if binary_path else {
+            "load_mode": False,
+            "no_mmap": True,
+        }
+
+        if raw_mmap is False or (isinstance(raw_mmap, str) and raw_mmap.strip().lower() in ("false", "none")):
+            load_mode = "none"
+        elif raw_mmap is True or (isinstance(raw_mmap, str) and raw_mmap.strip().lower() in ("true", "mmap")):
+            load_mode = "mmap"
+        elif isinstance(raw_mmap, str) and raw_mmap.strip().lower() == "dio":
+            load_mode = "dio" if caps.get("load_mode") else "none"
+        else:
+            # Auto mode
+            n_gpu_layers = int(profile.get("n_gpu_layers", -1))
+            if os.name == "nt" and n_gpu_layers != 0:
+                total_bytes = 0
+                for fp in (info.get("path"), mmproj):
+                    if fp and Path(str(fp)).is_file():
+                        try:
+                            total_bytes += Path(str(fp)).stat().st_size
+                        except OSError:
+                            pass
+                total_mb = total_bytes / (1024 * 1024)
+                reserve_mb = float(vcfg.get("ram_reserve_gb", 6.0)) * 1024.0
+                avail_mb = float(get_ram_info().get("available_mb") or 0)
+                tight_ram = avail_mb > 0 and (avail_mb - total_mb) < reserve_mb
+                if caps.get("load_mode"):
+                    load_mode = "dio" if tight_ram else "none"
+                else:
+                    load_mode = "mmap" if tight_ram else ("none" if caps.get("no_mmap") else "mmap")
+            else:
+                load_mode = "mmap"
+
+        # Only run automatic Python sequential RAM pre-warming when mmap is explicitly active
+        # AND the server is not already hot in VRAM.
+        if (
+            load_mode == "mmap"
+            and allow_ram_warm
+            and os.name == "nt"
+            and not self._llama_server.is_alive()
+        ):
+            self.warm_model_to_ram(info["path"], mmproj, on_stream=on_stream, cancel_event=cancel_event)
+        return load_mode
+
     def _resolve_effective_mmap(
         self,
         profile: Dict[str, Any],
         info: Dict[str, Any],
         *,
-        use_vision: bool,
+        binary_path: str = "",
+        use_vision: bool = False,
         on_stream: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> bool:
-        """Resolve optimal `use_mmap` flag and optionally pre-warm RAM on Windows to avoid 4KB cold page faults."""
-        vcfg = self.config_manager.get().get("vram", {})
-        allow_ram_warm = (
-            bool(profile["preload_to_ram"])
-            if profile.get("preload_to_ram") is not None
-            else bool(vcfg.get("preload_to_ram", True))
+        """Backward-compatible boolean wrapper over `_resolve_effective_load_mode`."""
+        return (
+            self._resolve_effective_load_mode(
+                profile,
+                info,
+                binary_path=binary_path,
+                use_vision=use_vision,
+                on_stream=on_stream,
+                cancel_event=cancel_event,
+            )
+            == "mmap"
         )
-        raw_mmap = profile.get("use_mmap", "auto")
-        mmproj = (info.get("mmproj_path") or "") if use_vision else ""
-
-        # Prefetch and mapping are independent. Skipping a warm-up must not force a
-        # private model-sized allocation, particularly when RAM is already scarce.
-        use_mmap = raw_mmap if isinstance(raw_mmap, bool) else True
-        if use_mmap and allow_ram_warm and os.name == "nt":
-            self.warm_model_to_ram(info["path"], mmproj, on_stream=on_stream, cancel_event=cancel_event)
-        return use_mmap
 
     def _resolve_keep_alive_policy(
         self,
@@ -1011,7 +1203,8 @@ class LLMEngine:
         history_messages: List[Dict[str, str]],
         seed: Optional[int],
         *,
-        use_mmap: bool,
+        use_mmap: bool = True,
+        load_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         n_ctx = int(profile.get("n_ctx", 4096))
         n_batch = int(profile.get("n_batch") or min(2048, max(512, n_ctx)))
@@ -1020,6 +1213,9 @@ class LLMEngine:
         mmproj = info.get("mmproj_path") or ""
         if image_paths and not info.get("supports_vision"):
             raise ValueError("当前 GGUF 未找到可用的 mmproj 视觉模型，请检查角色设置。")
+        eff_load_mode = load_mode if load_mode in ("dio", "none", "mmap", "auto") else ("mmap" if use_mmap else "none")
+        ctx_policy = str(profile.get("context_policy") or "").strip().lower()
+        cache_ram_mb = 0 if ctx_policy == "single_turn" else 512
         # Budget cold disk I/O separately from prefill and token inactivity.
         size = sum(Path(f).stat().st_size for f in (info["path"], mmproj) if f and Path(f).is_file())
         return {
@@ -1036,7 +1232,10 @@ class LLMEngine:
             "n_batch": n_batch,
             "n_threads": n_threads,
             "flash_attn": bool(profile.get("flash_attn", True)),
-            "use_mmap": bool(use_mmap),
+            "use_mmap": eff_load_mode == "mmap",
+            "load_mode": eff_load_mode,
+            "warmup": bool(profile.get("warmup", False)),
+            "cache_ram_mb": cache_ram_mb,
             "temperature": float(profile.get("temperature", 0.75)),
             "top_p": float(profile.get("top_p", 0.90)),
             "max_tokens": int(profile.get("max_tokens", 512)),
@@ -1104,8 +1303,12 @@ class LLMEngine:
             self.lifecycle.acquire(self.SLOT_NAME, label, free_comfy_vram=free_comfy)
             try:
                 self._evict_other_providers_vram(provider)
-                use_mmap = self._resolve_effective_mmap(prof, info, use_vision=bool(info.get("supports_vision")))
-                payload = self._build_gguf_payload(prof, info, "", "", [], [], None, use_mmap=use_mmap)
+                load_mode = self._resolve_effective_load_mode(
+                    prof, info, binary_path=binary_path, use_vision=bool(info.get("supports_vision"))
+                )
+                payload = self._build_gguf_payload(
+                    prof, info, "", "", [], [], None, use_mmap=(load_mode == "mmap"), load_mode=load_mode
+                )
                 payload["preload_vision"] = bool(info.get("supports_vision"))
                 res = self._llama_server.preload(
                     binary_path,
@@ -1300,14 +1503,23 @@ class LLMEngine:
 
         label = f"{provider}:{profile.get('id', 'custom')}"
         cancelled = {"ok": True, "cancelled": True, "text": "", "provider": provider, "vram_released": True}
+        free_vram_ms = 0
         if is_local_vram:
             emit_stage("waiting_vram")
+            t_free = {"start": 0.0}
+
+            def _on_before_free() -> None:
+                t_free["start"] = time.perf_counter()
+                emit_stage("freeing_vram")
+
             if self.lifecycle.acquire(
                 self.SLOT_NAME, label, free_comfy_vram=free_comfy, cancel_event=cancel_event,
-                before_free=lambda: emit_stage("freeing_vram"),
+                before_free=_on_before_free,
             ) is False:
                 cancelled["vram_released"] = not self._is_provider_resident_in_vram(provider)
                 return cancelled
+            if t_free["start"] > 0.0:
+                free_vram_ms = round((time.perf_counter() - t_free["start"]) * 1000)
         succeeded = False
         try:
             if is_local_vram:
@@ -1356,6 +1568,8 @@ class LLMEngine:
             raw["provider"] = provider
             raw["profile_id"] = profile.get("id", "")
             raw["task"] = effective_task
+            if free_vram_ms > 0:
+                raw["free_vram_ms"] = free_vram_ms
             if cancel_event is not None and cancel_event.is_set():
                 raw["cancelled"] = True
             succeeded = not raw.get("cancelled")
@@ -1446,12 +1660,32 @@ class LLMEngine:
             raise
         timeout_sec = int(profile.get("timeout_sec", 180))
         use_vision = bool(image_paths and info.get("supports_vision"))
-        use_mmap = self._resolve_effective_mmap(
-            profile, info, use_vision=use_vision, on_stream=on_event, cancel_event=cancel_event
+        preload_vision = bool(
+            info.get("supports_vision")
+            and info.get("mmproj_path")
+            and str(profile.get("context_policy") or "").strip().lower() == "single_turn"
+        )
+        load_mode = self._resolve_effective_load_mode(
+            profile,
+            info,
+            binary_path=binary_path,
+            use_vision=bool(use_vision or preload_vision),
+            on_stream=on_event,
+            cancel_event=cancel_event,
         )
         payload = self._build_gguf_payload(
-            profile, info, system_prompt, user_text, image_paths, history_messages, seed, use_mmap=use_mmap
+            profile,
+            info,
+            system_prompt,
+            user_text,
+            image_paths,
+            history_messages,
+            seed,
+            use_mmap=(load_mode == "mmap"),
+            load_mode=load_mode,
         )
+        if preload_vision:
+            payload["preload_vision"] = True
         result = self._llama_server.generate(
             binary_path,
             payload,
@@ -1463,11 +1697,16 @@ class LLMEngine:
             raise RuntimeError(f"llama-server inference error: {result.get('error', 'unknown error')}")
         if result.get("cancelled"):
             return result
-        try:
-            size_mb = round(Path(info["path"]).stat().st_size / (1024 * 1024), 1)
-            self.lifecycle.mark_ram_warm(info["path"], info["name"], size_mb)
-        except OSError:
-            pass
+        if load_mode != "dio":
+            try:
+                size_mb = round(Path(info["path"]).stat().st_size / (1024 * 1024), 1)
+                self.lifecycle.mark_ram_warm(info["path"], info["name"], size_mb)
+                mmproj_path = str(info.get("mmproj_path") or "")
+                if (use_vision or preload_vision) and mmproj_path and Path(mmproj_path).is_file():
+                    mm_mb = round(Path(mmproj_path).stat().st_size / (1024 * 1024), 1)
+                    self.lifecycle.mark_ram_warm(mmproj_path, Path(mmproj_path).name, mm_mb)
+            except OSError:
+                pass
         return result
 
     def _run_transformers_local(

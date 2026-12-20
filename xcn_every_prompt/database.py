@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import re
 import sqlite3
@@ -27,6 +28,36 @@ from .resource_files import (
 from .workflows_fs import normalize_workflow_key, workflow_display_name
 
 logger = logging.getLogger("xcn_every_prompt.database")
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for RFC 8259 JSON safety."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [sanitize_json_value(v) for v in value]
+    return value
+
+
+def sanitize_api_prompt_graph(graph: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a clean deep-copied ComfyUI API prompt stripped of runtime-only keys like `is_changed`."""
+    cleaned: Dict[str, Any] = {}
+    for nid, spec in graph.items():
+        if not isinstance(spec, dict):
+            continue
+        node_out: Dict[str, Any] = {}
+        if "class_type" in spec:
+            node_out["class_type"] = spec["class_type"]
+        if "inputs" in spec:
+            node_out["inputs"] = sanitize_json_value(spec["inputs"])
+        if isinstance(spec.get("_meta"), dict):
+            node_out["_meta"] = sanitize_json_value(spec["_meta"])
+        cleaned[str(nid)] = node_out
+    return cleaned
 
 def normalize_active_snapshot_ref(val: Any) -> Optional[int]:
     """Normalize an active snapshot Fix reference: None | positive snapshot int ID."""
@@ -2663,7 +2694,7 @@ class PromptDatabase:
                 if not isinstance(parsed, dict):
                     return None
                 self._validate_cached_prompt(conn, parsed, pid, str(row["workflow_key"] or ""), reading=True)
-                return parsed
+                return sanitize_api_prompt_graph(parsed)
             except (TypeError, ValueError):
                 return None
 
@@ -2766,7 +2797,10 @@ class PromptDatabase:
                 cap = patch.get("cached_api_prompt")
                 if isinstance(cap, dict):
                     self._validate_cached_prompt(conn, cap, pid, wf_key)
-                cached_json = json.dumps(cap, ensure_ascii=False) if isinstance(cap, dict) else ""
+                    cap = sanitize_api_prompt_graph(cap)
+                    cached_json = json.dumps(cap, ensure_ascii=False, allow_nan=False)
+                else:
+                    cached_json = ""
             conn.execute(
                 """
                 UPDATE workflow_projects

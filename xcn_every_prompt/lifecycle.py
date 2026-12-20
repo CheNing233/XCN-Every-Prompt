@@ -128,29 +128,40 @@ def get_vram_info() -> Dict[str, Any]:
 
 
 def free_cuda_memory(*, unload_comfy_models: bool = False) -> None:
-    """Reclaim Python/PyTorch/ComfyUI CUDA memory deterministically."""
-    if unload_comfy_models:
-        mm = _get_comfy_mm()
-        if mm is not None:
-            try:
-                fn = getattr(mm, "_xcn_orig_unload_all_models", mm.unload_all_models)
-                fn()
-            except Exception as e:
-                logger.warning("ComfyUI unload_all_models failed: %s", e)
-    gc.collect()
+    """Reclaim Python/PyTorch/ComfyUI CUDA memory deterministically without redundant GC/sync passes."""
+    mm = _get_comfy_mm()
+    if unload_comfy_models and mm is not None:
+        try:
+            fn = getattr(mm, "_xcn_orig_unload_all_models", mm.unload_all_models)
+            fn()
+        except Exception as e:
+            logger.warning("ComfyUI unload_all_models failed: %s", e)
+
     torch = _get_torch()
+    if mm is not None:
+        if unload_comfy_models:
+            gc.collect()
+            try:
+                # ComfyUI's soft_empty_cache already calls torch.cuda.empty_cache() + ipc_collect(),
+                # and third-party ComfyUI plugins may also wrap it with GC; avoid calling both back-to-back.
+                mm.soft_empty_cache()
+            except Exception:
+                pass
+        elif torch is not None and torch.cuda.is_available():
+            try:
+                if torch.cuda.memory_reserved() > 0:
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        return
+
+    gc.collect()
     if torch is not None and torch.cuda.is_available():
         try:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
-        except Exception:
-            pass
-    mm = _get_comfy_mm()
-    if mm is not None:
-        try:
-            mm.soft_empty_cache()
         except Exception:
             pass
 

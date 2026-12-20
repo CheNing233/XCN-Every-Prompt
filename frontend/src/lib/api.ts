@@ -104,7 +104,7 @@ export interface LlmProfile {
   system_prompt?: string;
   auto_unload?: boolean;
   keep_alive_sec?: number | null;
-  use_mmap?: "auto" | boolean;
+  use_mmap?: "auto" | "dio" | boolean;
   flash_attn?: boolean;
   n_batch?: number;
   n_threads?: number;

@@ -139,9 +139,10 @@ const MCP_PERMISSIONS = [
 ] as const;
 
 const MMAP_MODES = [
-  ["auto", "自动（运存热态启用 mmap，冷盘按需回退）"],
-  ["true", "始终启用 mmap"],
-  ["false", "禁用 mmap（顺序直读进显存）"],
+  ["auto", "自动（Windows GPU 优先 DirectIO / 异步直读，推荐）"],
+  ["dio", "DirectIO 直读（dio，不占系统内存缓存）"],
+  ["false", "非 mmap 异步上传（none，内存充足时最快）"],
+  ["true", "内存映射（mmap）"],
 ] as const;
 
 const LLM_DEFAULTS = {
@@ -157,7 +158,7 @@ const LLM_DEFAULTS = {
   flash_attn: true,
   n_batch: 2048,
   n_threads: 0,
-  preload_to_ram: true,
+  preload_to_ram: false,
 };
 const TAGGER_DEFAULTS = {
   enabled: true,
@@ -435,7 +436,14 @@ function LlmRoleEditor({
   const provider = normalizeLlmProvider(profile.provider);
   const isGguf = provider === "llama_server";
   const isLocal = isGguf || provider === "transformers_local";
-  const mmapValue = profile.use_mmap === true ? "true" : profile.use_mmap === false ? "false" : "auto";
+  const mmapValue =
+    profile.use_mmap === true
+      ? "true"
+      : profile.use_mmap === false
+        ? "false"
+        : profile.use_mmap === "dio"
+          ? "dio"
+          : "auto";
   const localChoices: Option[] = [[AUTO, "自动选择本地模型"]];
   const seenPaths = new Set<string>();
   for (const model of models) {
@@ -551,7 +559,16 @@ function LlmRoleEditor({
                   disabled={disabled || testing}
                   portalContainer={portalContainer}
                   onValueChange={(value) =>
-                    onChange({ use_mmap: value === "true" ? true : value === "false" ? false : "auto" })
+                    onChange({
+                      use_mmap:
+                        value === "true"
+                          ? true
+                          : value === "false"
+                            ? false
+                            : value === "dio"
+                              ? "dio"
+                              : "auto",
+                    })
                   }
                 />
               )}
@@ -578,8 +595,8 @@ function LlmRoleEditor({
             </div>
             <div className="flex flex-wrap gap-x-5 gap-y-1">
               <SettingsSwitch
-                label="冷启动前预热权重至运存页缓存 (L1)"
-                checked={profile.preload_to_ram !== false}
+                label="mmap 模式下冷启动前预热权重至运存页缓存 (L1)"
+                checked={Boolean(profile.preload_to_ram)}
                 onChange={(preload_to_ram) => onChange({ preload_to_ram })}
               />
               {isGguf && (
@@ -1474,8 +1491,8 @@ function RuntimeSettings({
             onChange={(ram_reserve_gb) => patch("vram", { ram_reserve_gb: ram_reserve_gb ?? 6.0 })}
           />
           <SettingsSwitch
-            label="启动前预载模型权重到内存"
-            checked={vram.preload_to_ram !== false}
+            label="mmap 模式下启动前预载模型权重到内存（dio/none 模式自动跳过）"
+            checked={Boolean(vram.preload_to_ram)}
             onChange={(preload_to_ram) => patch("vram", { preload_to_ram })}
           />
           <SettingsSwitch

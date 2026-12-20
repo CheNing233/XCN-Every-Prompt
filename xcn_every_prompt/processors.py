@@ -861,9 +861,11 @@ class _BaseLLMProcessor(BaseProcessor):
             "provider": llm_res.get("provider", ""),
             "task": llm_res.get("task", inp.llm_task),
         }
-        for key in ("load_ms", "gen_ms"):
+        for key in ("load_ms", "gen_ms", "first_token_ms", "free_vram_ms", "image_prepare_ms"):
             if key in llm_res and llm_res[key] is not None:
                 out_meta[key] = llm_res[key]
+        if llm_res.get("load_mode"):
+            out_meta["load_mode"] = str(llm_res["load_mode"])
         for key in ("cached_in_vram", "cancelled"):
             if bool(llm_res.get(key)):
                 out_meta[key] = True

@@ -716,7 +716,7 @@ def default_config() -> Dict[str, Any]:
             "strict_serial_unload": True,
             "keep_alive_sec": 300,
             "unload_before_comfy_queue": True,
-            "preload_to_ram": True,
+            "preload_to_ram": False,
             "ram_reserve_gb": 6.0,
         },
         "tagger": {
@@ -1143,9 +1143,16 @@ class ConfigManager:
                     raw_mm = prof.get("use_mmap")
                     if isinstance(raw_mm, bool):
                         prof["use_mmap"] = raw_mm
-                    elif isinstance(raw_mm, str) and raw_mm.strip().lower() in ("auto", "true", "false"):
+                    elif isinstance(raw_mm, str):
                         low_mm = raw_mm.strip().lower()
-                        prof["use_mmap"] = "auto" if low_mm == "auto" else (low_mm == "true")
+                        if low_mm in ("auto", "dio"):
+                            prof["use_mmap"] = low_mm
+                        elif low_mm in ("true", "mmap"):
+                            prof["use_mmap"] = True
+                        elif low_mm in ("false", "none"):
+                            prof["use_mmap"] = False
+                        else:
+                            prof["use_mmap"] = "auto"
                     else:
                         prof["use_mmap"] = "auto"
                 if "flash_attn" in prof:
@@ -1198,7 +1205,7 @@ class ConfigManager:
             "strict_serial_unload": bool(vram_cfg.get("strict_serial_unload", True)),
             "keep_alive_sec": ka_sec,
             "unload_before_comfy_queue": bool(vram_cfg.get("unload_before_comfy_queue", True)),
-            "preload_to_ram": bool(vram_cfg.get("preload_to_ram", True)),
+            "preload_to_ram": bool(vram_cfg.get("preload_to_ram", False)),
             "ram_reserve_gb": ram_res_gb,
         }
 
@@ -1464,7 +1471,7 @@ class ConfigManager:
             "flash_attn": True,
             "n_batch": 2048,
             "n_threads": 0,
-            "preload_to_ram": True,
+            "preload_to_ram": False,
             "timeout_sec": 90,
         }
 

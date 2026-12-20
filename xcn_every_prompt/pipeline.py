@@ -3003,6 +3003,24 @@ class PromptPipeline:
                         meta["load_ms"] = int(out_res_meta["load_ms"])
                     if out_res_meta.get("gen_ms") is not None:
                         meta["gen_ms"] = int(out_res_meta["gen_ms"])
+                    for timing_key in ("first_token_ms", "free_vram_ms", "image_prepare_ms"):
+                        if out_res_meta.get(timing_key) is not None:
+                            meta[timing_key] = int(out_res_meta[timing_key])
+                        else:
+                            meta.pop(timing_key, None)
+                            clear_keys.append(timing_key)
+                    if out_res_meta.get("load_mode"):
+                        meta["load_mode"] = str(out_res_meta["load_mode"])
+                    if out_res_meta.get("device"):
+                        meta["device"] = str(out_res_meta["device"])
+                    else:
+                        meta.pop("device", None)
+                        clear_keys.append("device")
+                    if "vram_released" in out_res_meta:
+                        meta["vram_released"] = bool(out_res_meta["vram_released"])
+                    else:
+                        meta.pop("vram_released", None)
+                        clear_keys.append("vram_released")
                     if out_res_meta.get("cached_in_vram"):
                         meta["cached_in_vram"] = True
                     else:

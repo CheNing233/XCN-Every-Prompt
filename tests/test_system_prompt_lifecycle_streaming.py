@@ -303,8 +303,25 @@ def _write_fake_llama_server(
     *,
     counter_file: Optional[Path] = None,
     argv_log_file: Optional[Path] = None,
+    modern_cli: bool = False,
 ) -> Path:
     script_path.parent.mkdir(parents=True, exist_ok=True)
+    cli_args_block = (
+        """
+parser.add_argument("--load-mode", default="auto")
+parser.add_argument("--no-warmup", action="store_true")
+parser.add_argument("--fit", default="on")
+parser.add_argument("--cache-ram", type=int, default=8192)
+if "--no-mmap" in sys.argv:
+    sys.stderr.write("error: invalid argument: --no-mmap\\n")
+    sys.exit(1)
+"""
+        if modern_cli
+        else """
+parser.add_argument("--no-mmap", action="store_true")
+"""
+    )
+    ver_tag = "b13548" if modern_cli else "b5500"
     script_path.write_text(
         f"""
 import argparse, json, os, sys, threading, time
@@ -312,7 +329,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if "--version" in sys.argv:
-    print("version: b5500 (fake-llama-server)", flush=True)
+    print("version: {ver_tag} (fake-llama-server)", flush=True)
     sys.exit(0)
 
 parser = argparse.ArgumentParser()
@@ -328,7 +345,7 @@ parser.add_argument("--threads-batch", type=int, default=4)
 parser.add_argument("--parallel", type=int, default=1)
 parser.add_argument("--no-webui", action="store_true")
 parser.add_argument("--flash-attn", default="on")
-parser.add_argument("--no-mmap", action="store_true")
+{cli_args_block}
 args, _unknown = parser.parse_known_args()
 
 COUNTER = {str(counter_file) if counter_file else ''!r}
@@ -1177,20 +1194,22 @@ def test_keep_alive_policy_real_preload_signature_empty_cancel_and_sse_error(
     assert rep_deleted["fallback_seqs"] == [first_agent["seq"]]
 
 
-def test_llama_server_low_ram_keeps_mmap_and_passes_no_mmap_when_disabled(
+def test_llama_server_modern_load_mode_and_legacy_no_mmap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """When system RAM is tighter than model + reserve (`insufficient_ram`), `_resolve_effective_mmap`
-    must keep `use_mmap=True` (no `--no-mmap` flag), whereas explicit `use_mmap=False` passes `--no-mmap`.
-    """
-    argv_log = tmp_path / "argv_log.json"
-    fake_srv = _write_fake_llama_server(tmp_path / "mmap_srv.py", argv_log_file=argv_log)
-    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(fake_srv))
-
+    """Verify both modern `llama.cpp b13548` (`--load-mode dio|none|mmap`, `--no-warmup`,
+    `--fit off`, `--cache-ram`) and legacy `--no-mmap` binary compatibility."""
     model_file = tmp_path / "big-demo.gguf"
     model_file.write_bytes(b"GGUF" + b"\x00" * 65536)
 
-    cfg = ConfigManager(data_dir=tmp_path / "data")
+    # --- A) Modern b13548 CLI (rejects removed `--no-mmap`) ---
+    modern_argv = tmp_path / "modern_argv.json"
+    modern_srv = _write_fake_llama_server(
+        tmp_path / "modern_srv.py", argv_log_file=modern_argv, modern_cli=True
+    )
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(modern_srv))
+
+    cfg = ConfigManager(data_dir=tmp_path / "data_modern")
     cfg.update({
         "paths": {"auto_discover_comfy_assets": False},
         "vram": {
@@ -1206,6 +1225,7 @@ def test_llama_server_low_ram_keeps_mmap_and_passes_no_mmap_when_disabled(
                 "model_path": str(model_file),
                 "auto_unload": True,
                 "use_mmap": "auto",
+                "context_policy": "single_turn",
                 "timeout_sec": 15,
             }],
         },
@@ -1213,40 +1233,89 @@ def test_llama_server_low_ram_keeps_mmap_and_passes_no_mmap_when_disabled(
     lc = ModelLifecycleManager()
     eng = LLMEngine(config_manager=cfg, lifecycle=lc)
 
-    # 1) Tight RAM (`insufficient_ram`) must keep use_mmap=True (do NOT pass --no-mmap)
-    monkeypatch.setattr(
-        llm_engine_mod,
-        "get_ram_info",
-        lambda: {"total_mb": 32768, "available_mb": 4000, "used_mb": 28768, "used_percent": 88},
-    )
-    eff_mmap = eng._resolve_effective_mmap(
-        cfg.get_llm_profile("win-gguf"),
-        {"path": str(model_file), "name": model_file.name, "mmproj_path": ""},
-        use_vision=False,
-    )
-    assert eff_mmap is True
+    # Track that automatic Python warm_model_to_ram is NOT called when using dio/none
+    warm_calls: List[str] = []
+    monkeypatch.setattr(eng, "warm_model_to_ram", lambda *a, **kw: warm_calls.append("called") or {"warmed": True})
 
-    events: List[Dict[str, Any]] = []
     try:
-        res = eng.generate(user_text="probe", profile_id="win-gguf", on_stream=events.append)
-        assert res["ok"] is True
-        assert any(e.get("type") == "stage" and e.get("stage") == "loading_vram" for e in events)
-        calls = json.loads(argv_log.read_text(encoding="utf-8"))
-        assert "--no-mmap" not in calls[-1]
-        assert "--flash-attn" in calls[-1]
+        # 1) Tight RAM on Windows GPU + modern binary -> `--load-mode dio`, `--no-warmup`, `--fit off`, `--cache-ram 0`
+        monkeypatch.setattr(
+            llm_engine_mod,
+            "get_ram_info",
+            lambda: {"total_mb": 32768, "available_mb": 4000, "used_mb": 28768, "used_percent": 88},
+        )
+        res_dio = eng.generate(user_text="probe-dio", profile_id="win-gguf")
+        assert res_dio["ok"] is True
+        calls = json.loads(modern_argv.read_text(encoding="utf-8"))
+        argv_dio = calls[-1]
+        assert "--no-mmap" not in argv_dio
+        assert "--no-warmup" in argv_dio
+        assert argv_dio[argv_dio.index("--fit") + 1] == "off"
+        assert argv_dio[argv_dio.index("--cache-ram") + 1] == "0"
+        if os.name == "nt":
+            assert argv_dio[argv_dio.index("--load-mode") + 1] == "dio"
+            assert warm_calls == []
 
-        res2 = eng.generate(
-            user_text="probe2",
+        # 2) Abundant RAM on Windows GPU + modern binary -> `--load-mode none`
+        monkeypatch.setattr(
+            llm_engine_mod,
+            "get_ram_info",
+            lambda: {"total_mb": 65536, "available_mb": 40000, "used_mb": 25536, "used_percent": 39},
+        )
+        res_none = eng.generate(user_text="probe-none", profile_id="win-gguf")
+        assert res_none["ok"] is True
+        calls = json.loads(modern_argv.read_text(encoding="utf-8"))
+        argv_none = calls[-1]
+        assert "--no-mmap" not in argv_none
+        if os.name == "nt":
+            assert argv_none[argv_none.index("--load-mode") + 1] == "none"
+
+        # 3) Explicit `use_mmap=False` on modern binary -> `--load-mode none` (NEVER `--no-mmap`)
+        res_off = eng.generate(
+            user_text="probe-off",
             profile_id="win-gguf",
             profile_override={"use_mmap": False, "flash_attn": False},
         )
-        assert res2["ok"] is True
-        calls = json.loads(argv_log.read_text(encoding="utf-8"))
+        assert res_off["ok"] is True
+        calls = json.loads(modern_argv.read_text(encoding="utf-8"))
+        argv_off = calls[-1]
+        assert "--no-mmap" not in argv_off
+        assert argv_off[argv_off.index("--load-mode") + 1] == "none"
+        assert argv_off[argv_off.index("--flash-attn") + 1] == "off"
+    finally:
+        eng.unload()
+
+    # --- B) Legacy binary (no `--load-mode`, supports `--no-mmap`) ---
+    legacy_argv = tmp_path / "legacy_argv.json"
+    legacy_srv = _write_fake_llama_server(
+        tmp_path / "legacy_srv.py", argv_log_file=legacy_argv, modern_cli=False
+    )
+    monkeypatch.setenv("XCN_LLAMA_SERVER_PATH", str(legacy_srv))
+    eng2 = LLMEngine(config_manager=cfg, lifecycle=ModelLifecycleManager())
+    try:
+        monkeypatch.setattr(
+            llm_engine_mod,
+            "get_ram_info",
+            lambda: {"total_mb": 32768, "available_mb": 4000, "used_mb": 28768, "used_percent": 88},
+        )
+        res_leg1 = eng2.generate(user_text="leg1", profile_id="win-gguf")
+        assert res_leg1["ok"] is True
+        calls = json.loads(legacy_argv.read_text(encoding="utf-8"))
+        assert "--no-mmap" not in calls[-1]
+        assert "--load-mode" not in calls[-1]
+
+        res_leg2 = eng2.generate(
+            user_text="leg2",
+            profile_id="win-gguf",
+            profile_override={"use_mmap": False, "flash_attn": False},
+        )
+        assert res_leg2["ok"] is True
+        calls = json.loads(legacy_argv.read_text(encoding="utf-8"))
         assert "--no-mmap" in calls[-1]
         fa_idx = calls[-1].index("--flash-attn")
         assert calls[-1][fa_idx + 1] == "off"
     finally:
-        eng.unload()
+        eng2.unload()
 
 
 @pytest.fixture
@@ -1338,8 +1407,9 @@ def test_gguf_waiter_cancel_does_not_evict_owner_and_low_memory_auto_maps(tmp_pa
     profile = {"provider": "llama_server", "model_path": noisy_vlm["model_path"],
                "mmproj_path": noisy_vlm["mmproj_path"], "use_mmap": "auto", "preload_to_ram": False}
     info = {"path": profile["model_path"], "mmproj_path": profile["mmproj_path"], "supports_vision": True}
-    assert engine._resolve_effective_mmap(profile, info, use_vision=True)
+    assert engine._resolve_effective_mmap(dict(profile, use_mmap=True), info, use_vision=True)
     assert not engine._resolve_effective_mmap(dict(profile, use_mmap=False), info, use_vision=True)
+    assert engine._resolve_effective_load_mode(dict(profile, use_mmap="auto", n_gpu_layers=0), info, use_vision=True) == "mmap"
     lc.acquire("other", "current job", free_comfy_vram=False)
     cancel = threading.Event()
     results = []

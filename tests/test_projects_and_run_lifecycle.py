@@ -1191,3 +1191,69 @@ def test_clientless_queue_errors_and_closed_workflow_session_delete(tmp_path, mo
             response = await client.delete("/xcn_every_prompt/sessions/" + session["id"])
             assert (await response.json())["next_session_id"] == ""
     asyncio.run(verify())
+
+
+def test_cached_api_prompt_strips_comfy_is_changed_nan_and_heals_legacy_rows(tmp_path: Path, monkeypatch):
+    """ComfyUI stamps `is_changed: [float('nan')]` onto queued graphs (e.g. TRTUpscaler).
+    Both live capture and legacy SQLite rows must emit strict RFC 8259 JSON without NaN."""
+    cfg, db, _, pipe, folder = _make_isolated_env(tmp_path)
+    (folder / "anima-t2.json").write_text("{}", encoding="utf-8")
+    app, _, lc = _install_fake_routes(monkeypatch, cfg, db, pipe, folder)
+    project = db.create_project("anima-t2.json", name="anima-t2")
+    session = db.create_session(title="图生图", project_id=project["id"])
+
+    def _strict_parse(raw_text: str):
+        def _reject_const(tok: str):
+            raise ValueError(f"Non-RFC8259 JSON constant: {tok}")
+        return json.loads(raw_text, parse_constant=_reject_const)
+
+    graph = _bound_graph(project, session)
+    graph["9:2"]["is_changed"] = ["0f708602"]
+    graph["246:71"] = {
+        "class_type": "TRTUpscaler",
+        "inputs": {"tile_size": 512, "threshold": float("nan"), "scale_inf": float("inf")},
+        "_meta": {"title": "TRT Upscaler"},
+        "is_changed": [float("nan")],
+    }
+
+    # 1) Full-run lifecycle capture must strip `is_changed` and sanitize non-finite floats.
+    lc.on_execution_start("run-nan-1", prompt_graph=graph, pipeline=pipe)
+    lc.on_execution_end("run-nan-1", status="completed", pipeline=pipe)
+    cached = db.get_project_cached_api_prompt(project["id"])
+    assert cached is not None
+    assert "is_changed" not in cached["9:2"]
+    assert "is_changed" not in cached["246:71"]
+    assert cached["246:71"]["inputs"]["threshold"] is None
+    assert cached["246:71"]["inputs"]["scale_inf"] is None
+    assert cached["246:71"]["_meta"] == {"title": "TRT Upscaler"}
+
+    # Stored raw SQLite JSON must also be strict RFC 8259 JSON.
+    with db._tx(temp=False) as conn:
+        raw_stored = conn.execute(
+            "SELECT cached_api_prompt_json FROM workflow_projects WHERE id = ?",
+            (project["id"],),
+        ).fetchone()[0]
+    _strict_parse(raw_stored)
+
+    # 2) Simulate an existing legacy SQLite row already poisoned with `is_changed: [NaN]`.
+    poisoned_json = json.dumps(graph, ensure_ascii=False, allow_nan=True)
+    assert "NaN" in poisoned_json
+    with db._tx(temp=False) as conn:
+        conn.execute(
+            "UPDATE workflow_projects SET cached_api_prompt_json = ? WHERE id = ?",
+            (poisoned_json, project["id"]),
+        )
+
+    async def verify():
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get(f"/xcn_every_prompt/projects/{project['id']}?include_api_prompt=1")
+            assert resp.status == 200
+            raw_body = await resp.text()
+            data = _strict_parse(raw_body)
+            assert data["ok"] is True
+            api_prompt = data["project"]["cached_api_prompt"]
+            assert "246:71" in api_prompt
+            assert "is_changed" not in api_prompt["246:71"]
+            assert api_prompt["246:71"]["inputs"]["threshold"] is None
+            assert api_prompt["246:71"]["inputs"]["scale_inf"] is None
+    asyncio.run(verify())

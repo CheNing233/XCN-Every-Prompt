@@ -10,13 +10,16 @@ Binds Snapshot lifecycle strictly to a complete ComfyUI execution (`prompt_id`):
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .database import DEFAULT_SNAPSHOT_RETENTION_LIMIT, is_temp_session_id
+from .database import (
+    DEFAULT_SNAPSHOT_RETENTION_LIMIT,
+    is_temp_session_id,
+    sanitize_api_prompt_graph,
+)
 from .workflows_fs import normalize_workflow_key
 
 logger = logging.getLogger("xcn_every_prompt.run_lifecycle")
@@ -246,14 +249,15 @@ class ComfyRunLifecycleManager:
                 logger.warning("Ignoring conflicting XCN bindings for prompt %s", pid_run)
                 return []
             self._active_prompt_sessions[pid_run] = list(dict.fromkeys(t["session_id"] for t in targets))
-            # Nodes mutate PROMPT in place to embed PNG snapshots. Capture the clean
-            # graph now, but only publish it after a successful full execution.
+            # Nodes mutate PROMPT in place to embed PNG snapshots, and ComfyUI attaches
+            # runtime-only `is_changed` entries (often `[float("nan")]`) onto queued graphs.
+            # Capture a sanitized deep copy now, and publish it only after a successful full run.
             if any(owners) and all(
                 t["composer_state"].get("xcn_run_source", "canvas") == "canvas"
                 and not t["composer_state"].get("active_snapshot_override")
                 for t in targets
             ):
-                self._cached_graphs[pid_run] = copy.deepcopy(graph)
+                self._cached_graphs[pid_run] = sanitize_api_prompt_graph(graph)
 
         opened: List[Dict[str, Any]] = []
         sids: List[str] = []
